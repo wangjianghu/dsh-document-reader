@@ -20,9 +20,9 @@ function run(args) {
   execFileSync(esbuild, args, { stdio: 'inherit' });
 }
 
-function wrapChunk(chunkName, globalName) {
+function wrapChunk(chunkName, globalName, note = 'built from the vscode-doc-reader 0.0.6 VSIX (Apache-2.0 pdfjs-dist; MIT markdown-it, jszip, docx-preview)') {
   const body = fs.readFileSync(path.join(buildDir, `${chunkName}.bundle.js`), 'utf8');
-  const out = `/* doc-reader ${chunkName} — built from the vscode-doc-reader 0.0.6 VSIX (Apache-2.0 pdfjs-dist; MIT markdown-it, jszip, docx-preview). */\n${body}\n;window.__ModuleLoader__.load({\n\tid: ${JSON.stringify(PKG)},\n\tchunk: ${JSON.stringify(chunkName)},\n\tfactory() {\n\t\treturn globalThis.${globalName};\n\t}\n});\n`;
+  const out = `/* doc-reader ${chunkName} — ${note}. */\n${body}\n;window.__ModuleLoader__.load({\n\tid: ${JSON.stringify(PKG)},\n\tchunk: ${JSON.stringify(chunkName)},\n\tfactory() {\n\t\treturn globalThis.${globalName};\n\t}\n});\n`;
   fs.writeFileSync(path.join(outDir, chunkName), out);
   console.log(chunkName, (out.length / 1024).toFixed(0) + ' KiB');
 }
@@ -85,6 +85,27 @@ run([
   '--bundle', '--format=iife', '--platform=browser',
   `--outfile=${path.join(buildDir, 'client.pdfjs.js.bundle.js')}`,
 ]);
+
+// --- chunk 3: KaTeX (formulas, v1.0.110) + its stylesheet, from node_modules/katex ---
+// The fonts stay in node_modules/katex/dist/fonts and are served by the Host at /katex-fonts/<name>;
+// the stylesheet's relative font URLs are rewritten by the client when it injects the CSS.
+const katexDist = path.join(outDir, 'node_modules', 'katex', 'dist');
+if (fs.existsSync(path.join(katexDist, 'katex.mjs'))) {
+  fs.writeFileSync(path.join(buildDir, 'katex-entry.mjs'), [
+    `import katex from ${JSON.stringify(path.join(katexDist, 'katex.mjs'))};`,
+    `import css from ${JSON.stringify(path.join(katexDist, 'katex.min.css'))};`,
+    'globalThis.__DR_KATEX__ = { katex, css };',
+    '',
+  ].join('\n'));
+  run([
+    path.join(buildDir, 'katex-entry.mjs'),
+    '--bundle', '--format=iife', '--platform=browser', '--minify', '--loader:.css=text',
+    `--outfile=${path.join(buildDir, 'client.katex.js.bundle.js')}`,
+  ]);
+  wrapChunk('client.katex.js', '__DR_KATEX__', 'KaTeX 0.19 (MIT) with its stylesheet');
+} else {
+  console.log('katex not installed — client.katex.js not built (run npm install)');
+}
 
 wrapChunk('client.vendor.js', '__DR_VENDOR__');
 wrapChunk('client.pdfjs.js', '__DR_PDFJS__');

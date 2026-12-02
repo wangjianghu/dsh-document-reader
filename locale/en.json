@@ -1,10 +1,10 @@
 {
   "meta": {
-    "title": "Document Reader",
-    "description": "A dedicated reader panel for local files: PDF, DOCX, EPUB, HTML, Markdown, text, images and Office decks/sheets, with in-document search, selection translation (Bing / Google / your DSH model), editing, rename, recent files, and a doc_reader agent tool plus chat context injection."
+    "title": "Notes Reader",
+    "description": "A dedicated reading & notes panel for local files: PDF, DOCX, EPUB, HTML, Markdown, text, images and Office decks/sheets, with in-document search, selection translation (Bing / Google / your DSH model), editing, rename, recent files; a \"My notes\" tree with note/folder creation, drag & drop arranging and 3-level folders; plus a doc_reader agent tool and chat context injection."
   },
   "panel": {
-    "title": "Reader",
+    "title": "Notes Reader",
     "placeholder": "Type an absolute local file path and press Enter…",
     "open": "Open",
     "browse": "Browse files",

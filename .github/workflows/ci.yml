@@ -15,7 +15,7 @@ jobs:
           node-version: 22
       - name: Syntax-check plugin sources
         run: |
-          for f in index.js client.js client.vendor.js client.pdfjs.js; do
+          for f in index.js client.js client.vendor.js client.pdfjs.js client.katex.js; do
             node --check "$f"
           done
       - name: Validate package manifest and declared files
@@ -34,11 +34,11 @@ jobs:
         run: npm install --no-audit --no-fund --ignore-scripts
       - name: Host regression suite
         run: node tools/host-test.mjs
-      - name: Client test vendor environment (jsdom + react + jszip)
+      - name: Client test vendor environment (jsdom + react + jszip + markdown-it)
         run: |
           mkdir -p /tmp/vendor && cd /tmp/vendor
           npm init -y >/dev/null
-          npm i jsdom@24 react@18 react-dom@18 jszip >/dev/null
+          npm i jsdom@24 react@18 react-dom@18 jszip markdown-it@14.1.1 >/dev/null
       - name: Client regression suite
         run: cd /tmp/vendor && node "$GITHUB_WORKSPACE/tools/client-test.mjs"
       - name: Smoke suite

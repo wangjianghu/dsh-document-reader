@@ -1,8 +1,8 @@
 {
   "name": "dsh-document-reader",
-  "version": "1.0.3",
+  "version": "2.0.0",
   "type": "module",
-  "description": "Document & image reader panel for DeepSeek Harness — PDF/DOCX/EPUB/HTML/Markdown/text/images/Office, selection translate (Bing / Google / your DSH model), doc_reader agent tool, chat context injection, /doc command.",
+  "description": "Document & image reader and Markdown notes editor for DeepSeek Harness — PDF/DOCX/EPUB/HTML/Markdown/Office, lossless WYSIWYG editing, selection translate (Bing / Google / your DSH model), doc_reader and note agent tools, chat context injection, /doc and /note commands.",
   "license": "MIT",
   "author": "wangjianghu",
   "repository": {
@@ -13,18 +13,25 @@
   "homepage": "https://github.com/wangjianghu/dsh-document-reader#readme",
   "keywords": [
     "dsh",
+    "dsh-plugin",
     "deepseek-harness",
     "reader",
+    "document-reader",
     "pdf",
     "docx",
     "epub",
-    "translate"
+    "markdown",
+    "notes",
+    "wysiwyg",
+    "translate",
+    "ai"
   ],
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
     "./client.vendor.js": "./client.vendor.js",
     "./client.pdfjs.js": "./client.pdfjs.js",
+    "./client.katex.js": "./client.katex.js",
     "./locale/*.json": "./locale/*.json",
     "./icon": "./icon.svg"
   },
@@ -33,9 +40,11 @@
     "client.js",
     "client.vendor.js",
     "client.pdfjs.js",
+    "client.katex.js",
     "cordis.patch.yml",
     "locale/*.json",
-    "icon.svg"
+    "icon.svg",
+    "THIRD-PARTY-NOTICES.md"
   ],
   "dsh": {
     "bundle": {
@@ -44,10 +53,15 @@
     "client": {
       "platform": "web",
       "immediately": true,
-      "inject": []
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-sidebar-right",
+        "@deepseek-ai/dsh-client-ui-context-menu",
+        "@deepseek-ai/dsh-client-ui-settings-general"
+      ]
     }
   },
   "dependencies": {
+    "katex": "^0.19.1",
     "pdfjs-dist": "^4.10.38"
   }
 }

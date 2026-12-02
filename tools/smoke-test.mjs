@@ -196,7 +196,7 @@ if (fails.length) { console.error('SMOKE FAIL:', fails.join(', ')); process.exit
 	if (!art || !art.textContent?.includes('第一章')) fails.push('epub render');
 	if (art?.querySelector('script')) fails.push('epub sanitize');
 	if (!(art?.querySelector('img')?.getAttribute('src') || '').startsWith('blob:')) fails.push('epub image');
-	const nextBtn = [...rootEl.querySelectorAll('.dr-btn')].find((b) => b.getAttribute('title') === 'panel.nextPage');
+	const nextBtn = [...rootEl.querySelectorAll('.dr-btn')].find((b) => (b.getAttribute('aria-label') || b.getAttribute('title')) === 'panel.nextPage'); // v1.0.125: a view bar button is named, not titled
 	if (nextBtn) {
 		await act(async () => { nextBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
 		await act(async () => { await new Promise((r) => setTimeout(r, 120)); });

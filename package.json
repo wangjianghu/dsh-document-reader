@@ -1,6 +1,6 @@
 {
   "name": "dsh-document-reader",
-  "version": "2.0.0",
+  "version": "2.0.2",
   "type": "module",
   "description": "Document & image reader and Markdown notes editor for DeepSeek Harness — PDF/DOCX/EPUB/HTML/Markdown/Office, lossless WYSIWYG editing, selection translate (Bing / Google / your DSH model), doc_reader and note agent tools, chat context injection, /doc and /note commands.",
   "license": "MIT",

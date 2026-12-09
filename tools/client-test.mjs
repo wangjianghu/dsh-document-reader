@@ -242,6 +242,55 @@ const pressEnter = async (shift = false) => {
 	await act(async () => { await sleep(20); });
 };
 
+// ---------- v2.0.2: one driver for every "copy" entry ----------
+// Each used to light its "Copied" at the click — before navigator.clipboard.writeText had answered, without
+// it, and against its refusal. The driver presses one entry six times: a clipboard that answers late (nothing
+// may be claimed before it does), one that REFUSES (a rejected promise), one that THROWS synchronously, no
+// Clipboard API at all — and a working one between them, so that every failure is seen as a change from a
+// success just shown, never as a message left over from the case before. `shown()` is the text of the place
+// the entry's feedback appears in; `success` / `failed` recognise the two messages in it.
+const nav = dom.window.navigator;
+const copyEntrance = async (name, press, expect, shown, success, failed) => {
+	const clipboardBefore = nav.clipboard;
+	const settle = (ms) => act(async () => { await sleep(ms); });
+	const working = { writeText: async () => {} };
+	try {
+		for (let i = 0; i < 25 && (success(shown()) || failed(shown())); i += 1) await settle(200); // an earlier entry's message may still be up
+		check(`${name}: no message is up before anything is pressed`, !success(shown()) && !failed(shown()), JSON.stringify(shown()));
+		let written = null;
+		let release = null;
+		nav.clipboard = { writeText: (text) => { written = text; return new Promise((ok) => { release = ok; }); } };
+		await press();
+		await settle(15);
+		check(`${name}: the clipboard has the text but has not answered — nothing claims a copy yet (every entry said "Copied" at the click)`, expect(written) && !success(shown()) && !failed(shown()), JSON.stringify([written, shown()]));
+		release();
+		await settle(30);
+		check(`${name}: … and the success message comes once it has, for the right text`, expect(written) && success(shown()) && !failed(shown()), JSON.stringify([written, shown()]));
+		nav.clipboard = { writeText: async () => { throw new Error('NotAllowedError: Document is not focused'); } };
+		await press();
+		await settle(30);
+		check(`${name}: a clipboard that REFUSES (a rejected promise) gets the failure message — never "Copied"`, failed(shown()) && !success(shown()), JSON.stringify(shown()));
+		nav.clipboard = working;
+		await press();
+		await settle(30);
+		check(`${name}: … the next copy succeeds again (a failure leaves nothing stuck)`, success(shown()) && !failed(shown()), JSON.stringify(shown()));
+		nav.clipboard = { writeText: () => { throw new TypeError('Cannot read properties of undefined'); } };
+		await press();
+		await settle(30);
+		check(`${name}: one that THROWS synchronously — the failure message, not "Copied"`, failed(shown()) && !success(shown()), JSON.stringify(shown()));
+		nav.clipboard = working;
+		await press();
+		await settle(30);
+		check(`${name}: … recovered again`, success(shown()) && !failed(shown()), JSON.stringify(shown()));
+		nav.clipboard = undefined;
+		await press();
+		await settle(30);
+		check(`${name}: no Clipboard API at all (navigator.clipboard is undefined) — the failure message, not "Copied"`, failed(shown()) && !success(shown()), JSON.stringify(shown()));
+	} finally {
+		nav.clipboard = clipboardBefore;
+	}
+};
+
 // ---------- 1. markdown basics ----------
 files.set('/tmp/r1.md', { status: 200, body: '# Title One\n\nhello world hello' });
 await typeIntoPath('/tmp/r1.md');
@@ -1009,13 +1058,19 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 	await act(async () => { retryBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
 	await act(async () => { await sleep(80); });
 	check('translate: retry refetches', rootEl.querySelector('[data-doc-reader-translate]')?.textContent.includes('重试后的译文'));
-	// copy feedback: button text flips to 已复制
+	// copy feedback: button text flips to 已复制 — v2.0.2: only once the clipboard has ANSWERED (the mock answers at once);
+	// this used to read the label straight out of the click, which is the defect (it said "Copied" before any answer)
 	const copyBtn = rootEl.querySelector('[data-doc-reader-translate-copy]');
 	check('translate: copy button present', !!copyBtn);
+	const navTr = dom.window.navigator;
+	const clipboardTr = navTr.clipboard;
+	navTr.clipboard = { writeText: async () => {} };
 	await act(async () => { copyBtn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
+	await act(async () => { await sleep(20); });
 	check('translate: copy feedback shows', copyBtn.textContent.trim() === 'panel.copied', copyBtn.textContent);
 	await act(async () => { await sleep(1700); });
 	check('translate: copy feedback resets', copyBtn.textContent.trim() === 'panel.translateCopy', copyBtn.textContent);
+	navTr.clipboard = clipboardTr;
 	routeHandlers.delete('/translate');
 	sel.removeAllRanges();
 	const closeBtn2 = [...rootEl.querySelectorAll('button')].find((b) => (b.getAttribute('aria-label') || b.getAttribute('title')) === 'panel.close');
@@ -2516,6 +2571,125 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 			check('notes (multi): Esc clears the selection', selRows().length === 0, String(selRows().length));
 			dom.window.confirm = confirmBefore;
 			routeHandlers.delete('/delete');
+		}
+		// v2.0.1: the images inside assets/ are rows of this tree too (v1.0.35) — the ✕ and the multi-select delete
+		// work for them. Each used to be posted to a Host that answered 403: six selected, six refusals, nothing moved.
+		{
+			const work = '/tmp/notes/工作';
+			const assetsDir = `${work}/assets`;
+			const imgs = ['image-20261120-220722.png', 'image-20261120-220733.png', 'image-20261120-220744.png', 'image-20261120-220755.png', 'image-20261120-220806.png', 'image-20261120-220817.png'];
+			const imgPath = (n) => `${assetsDir}/${n}`;
+			const csvPath = `${work}/数据.csv`;
+			const logPath = `${work}/备忘.log`;
+			const kept = treeDirs.get(work); // restored below: later checks read 周报.md from this folder
+			treeDirs.set(work, [...kept, { path: assetsDir, name: 'assets', directory: true, size: 0 }, { path: csvPath, name: '数据.csv', directory: false, size: 2, birth: 1 }, { path: logPath, name: '备忘.log', directory: false, size: 2, birth: 1 }, { path: `${work}/手册.pdf`, name: '手册.pdf', directory: false, size: 9 }, { path: `${work}/乙.md`, name: '乙.md', directory: false, size: 0, birth: 1 }, { path: `${work}/丙.md`, name: '丙.md', directory: false, size: 0, birth: 1 }]);
+			treeDirs.set(assetsDir, [...imgs.map((n) => ({ path: imgPath(n), name: n, directory: false, size: 3, birth: 1 })), { path: `${assetsDir}/report.pdf`, name: 'report.pdf', directory: false, size: 9 }]); // a dropped document inside assets/ is not a row
+			const forget = (p) => { for (const [dir, list] of treeDirs) { const at = list.findIndex((e) => e.path === p); if (at >= 0) { list.splice(at, 1); treeDirs.set(dir, list); } } };
+			const posted = [];
+			let answer = null; // a check's own Host behaviour; null = the real shape (an image → the Trash, a note → the orphan count)
+			routeHandlers.set('/delete', async (url, opts) => {
+				const body = JSON.parse(opts.body);
+				posted.push(body.path);
+				if (answer) return answer(body.path);
+				forget(body.path);
+				return respond(200, JSON.stringify(/\.png$/u.test(body.path) ? { ok: true, trashed: true } : { ok: true, cleaned: 0 }));
+			});
+			const confirmBefore2 = dom.window.confirm;
+			let confirmMsg2 = '';
+			let confirmAnswer = true;
+			let asks = 0;
+			dom.window.confirm = (m) => { asks += 1; confirmMsg2 = String(m ?? ''); return confirmAnswer; };
+			const rowOfPath = (p) => treeRows().find((r) => r.getAttribute('data-path') === p);
+			const xOf = (p) => [...(rowOfPath(p)?.querySelectorAll('button') ?? [])].find((b) => b.getAttribute('aria-label') === 'panel.deleteNote');
+			const selRows2 = () => treeRows().filter((r) => r.classList.contains('dr-tree-multi'));
+			const click2 = async (el, init) => { await act(async () => { el?.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true, ...init })); }); await act(async () => { await sleep(60); }); };
+			const esc = async () => { await act(async () => { treeRows()[0]?.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); }); await act(async () => { await sleep(40); }); };
+			const resync = async () => { await act(async () => { dom.window.dispatchEvent(new dom.window.CustomEvent('dsh-doc-reader:fs-change', { detail: { dir: work } })); }); await act(async () => { await sleep(120); }); };
+			await resync(); // an upload's fs-change re-reads the note folder: the fresh assets/ shows without a manual refresh
+			check('notes (rows): a fresh assets/ folder shows in the tree — a pdf beside it stays hidden', !!rowOfPath(assetsDir) && !rowOfPath(`${work}/手册.pdf`), treeRows().map((r) => r.getAttribute('data-path')).join(','));
+			await click2(rowOfPath(assetsDir), {});
+			check('notes (rows): its images are rows with the same ✕ as a note — a document dropped into assets/ is not a row', imgs.every((n) => !!xOf(imgPath(n))) && !rowOfPath(`${assetsDir}/report.pdf`), treeRows().map((r) => r.getAttribute('data-path')).join(','));
+			// the reported case: six images selected, one ✕ — ONE confirmation, which also says where non-note files go
+			await click2(rowOfPath(imgPath(imgs[0])), { metaKey: true });
+			await click2(rowOfPath(imgPath(imgs[5])), { shiftKey: true });
+			check('notes (rows): ⇧-click takes the six images', selRows2().length === 6, String(selRows2().length));
+			confirmMsg2 = ''; asks = 0;
+			await click2(xOf(imgPath(imgs[5])), {});
+			await act(async () => { await sleep(80); });
+			check('notes (rows): six selected images — ONE confirmation, carrying the count and where non-note files go', asks === 1 && confirmMsg2.includes('panel.deleteManyConfirm') && confirmMsg2.includes('panel.deleteManyTrashNote') && !confirmMsg2.includes('panel.deleteConfirm'), `${asks} | ${confirmMsg2}`);
+			check('notes (rows): … all six are posted (one /delete each), the rows leave, the selection clears, the count and the Trash are flashed', posted.length === 6 && imgs.every((n) => posted.includes(imgPath(n))) && imgs.every((n) => !rowOfPath(imgPath(n))) && selRows2().length === 0 && rootEl.textContent.includes('panel.deletedMany') && rootEl.textContent.includes('panel.trashedMany'), `${posted.join(',')} | sel ${selRows2().length}`);
+			// a declined confirmation posts nothing and keeps the row and the selection
+			for (const n of imgs) treeDirs.set(assetsDir, [...(treeDirs.get(assetsDir) ?? []), { path: imgPath(n), name: n, directory: false, size: 3, birth: 1 }]);
+			await resync();
+			await click2(rowOfPath(imgPath(imgs[0])), { metaKey: true });
+			confirmAnswer = false;
+			posted.length = 0;
+			await click2(xOf(imgPath(imgs[0])), {});
+			await act(async () => { await sleep(60); });
+			check('notes (rows): a declined confirmation posts nothing and keeps the row and the selection', posted.length === 0 && !!rowOfPath(imgPath(imgs[0])) && selRows2().length === 1, `${posted.length} | sel ${selRows2().length}`);
+			confirmAnswer = true;
+			await esc();
+			// notes only: the confirmation is the one it always was — no word of the Trash
+			await click2(rowOfPath(`${work}/周报.md`), { metaKey: true });
+			await click2(rowOfPath(`${work}/丙.md`), { metaKey: true });
+			confirmMsg2 = ''; confirmAnswer = false;
+			await click2(xOf(`${work}/丙.md`), {});
+			await act(async () => { await sleep(40); });
+			check('notes (rows): a selection of notes alone asks as before — no word of the Trash', confirmMsg2.includes('panel.deleteManyConfirm') && !confirmMsg2.includes('panel.deleteManyTrashNote') && posted.length === 0, confirmMsg2);
+			confirmAnswer = true;
+			await esc();
+			// one image through its own ✕: asked with the image's wording, answered with where it went
+			confirmMsg2 = ''; posted.length = 0;
+			await click2(xOf(imgPath(imgs[1])), {});
+			await act(async () => { await sleep(60); });
+			check('notes (rows): the ✕ of one image asks with the image wording (not "this note") and flashes that it went to the Trash', confirmMsg2.includes('panel.deleteImageConfirm') && !confirmMsg2.includes('panel.deleteConfirm') && posted.length === 1 && posted[0] === imgPath(imgs[1]) && !rowOfPath(imgPath(imgs[1])) && rootEl.textContent.includes('panel.deletedTrashed'), `${confirmMsg2} | ${posted.join(',')}`);
+			// a textual file that is not a note: its own wording
+			confirmMsg2 = ''; posted.length = 0;
+			await click2(xOf(csvPath), {});
+			await act(async () => { await sleep(60); });
+			check('notes (rows): the ✕ of a textual file that is not a note asks with the file wording', confirmMsg2.includes('panel.deleteFileConfirm') && !confirmMsg2.includes('panel.deleteConfirm') && !confirmMsg2.includes('panel.deleteImageConfirm') && posted.length === 1 && posted[0] === csvPath && !rowOfPath(csvPath), `${confirmMsg2} | ${posted.join(',')}`);
+			// a Host that is not on macOS says so: "Deleted", no word of the Trash
+			answer = (p) => { forget(p); return respond(200, JSON.stringify({ ok: true, trashed: false })); };
+			await click2(xOf(imgPath(imgs[2])), {});
+			await act(async () => { await sleep(60); });
+			check('notes (rows): a Host that deleted it outright (not macOS) is flashed as a plain delete', !rowOfPath(imgPath(imgs[2])) && rootEl.textContent.includes('panel.deleted') && !rootEl.textContent.includes('panel.deletedTrashed') && !rootEl.textContent.includes('panel.trashedMany'), rootEl.textContent.slice(-120));
+			answer = null;
+			// refused by the Host: the row stays and the reason is shown as the Host gave it
+			answer = () => respond(403, JSON.stringify({ error: 'only notes, images inside an assets folder or folders can be deleted here' }));
+			await click2(xOf(imgPath(imgs[3])), {});
+			await act(async () => { await sleep(60); });
+			check('notes (rows): an image the Host refuses stays, and the status line carries the Host\'s reason', !!rowOfPath(imgPath(imgs[3])) && rootEl.textContent.includes('panel.opFailed') && rootEl.textContent.includes('only notes, images inside an assets folder'), rootEl.textContent.slice(-160));
+			answer = null;
+			// notes and images in ONE selection: one confirmation carries both sentences, every path is posted in order
+			await click2(rowOfPath(imgPath(imgs[0])), { metaKey: true });
+			await click2(rowOfPath(`${work}/乙.md`), { metaKey: true });
+			await click2(rowOfPath(logPath), { metaKey: true });
+			confirmMsg2 = ''; asks = 0; posted.length = 0;
+			await click2(xOf(`${work}/乙.md`), {});
+			await act(async () => { await sleep(80); });
+			check('notes (rows): notes and files in one selection — one confirmation with both sentences, every path posted', asks === 1 && confirmMsg2.includes('panel.deleteManyConfirm') && confirmMsg2.includes('panel.deleteManyTrashNote') && JSON.stringify(posted) === JSON.stringify([imgPath(imgs[0]), `${work}/乙.md`, logPath]) && selRows2().length === 0 && rootEl.textContent.includes('panel.deletedMany') && rootEl.textContent.includes('panel.trashedMany'), `${asks} | ${confirmMsg2} | ${posted.join(',')}`);
+			// one of several fails: the others still go, and the failure names its file with the reason in the interface language
+			answer = (p) => (p === imgPath(imgs[5]) ? respond(500, JSON.stringify({ error: `cannot delete ${imgs[5]}: EPERM` })) : (forget(p), respond(200, JSON.stringify({ ok: true, trashed: true }))));
+			await click2(rowOfPath(imgPath(imgs[4])), { metaKey: true });
+			await click2(rowOfPath(imgPath(imgs[5])), { metaKey: true });
+			await click2(xOf(imgPath(imgs[4])), {});
+			await act(async () => { await sleep(80); });
+			check('notes (rows): when one of several fails the others still go — the failure is reported with its file name and the translated reason, its row stays', !rowOfPath(imgPath(imgs[4])) && !!rowOfPath(imgPath(imgs[5])) && selRows2().length === 0 && rootEl.textContent.includes(`panel.opFailed: ${imgs[5]}: panel.errDeleteFailed`) && !rootEl.textContent.includes('cannot delete'), rootEl.textContent.slice(-200));
+			answer = null;
+			// the sentences exist in all three languages; the reason renders one sentence with the name and the code (the suite's t() returns bare keys, so the substitution is asserted on the tables and on the wiring)
+			{ const L = registeredLocales;
+				const keys = ['deleteManyTrashNote', 'deleteImageConfirm', 'deleteFileConfirm', 'deletedTrashed', 'trashedMany', 'errDeleteFailed'];
+				check('notes (rows): the six new sentences exist in en / zh / zh-tw', keys.every((k) => ['en', 'zh', 'zh-tw'].every((l) => typeof L[l]?.[`panel.${k}`] === 'string' && L[l][`panel.${k}`].length > 0)), ['en', 'zh', 'zh-tw'].map((l) => keys.map((k) => L[l]?.[`panel.${k}`] ?? '∅').join(' | ')).join(' / '));
+				check('notes (rows): … {n} in the count, {name} and {code} in the reason, and nothing else to fill', ['en', 'zh', 'zh-tw'].every((l) => L[l]['panel.trashedMany'].includes('{n}') && L[l]['panel.errDeleteFailed'].includes('{name}') && L[l]['panel.errDeleteFailed'].includes('{code}') && !/\{[a-z]+\}/u.test(L[l]['panel.deleteManyTrashNote'] + L[l]['panel.deleteImageConfirm'] + L[l]['panel.deleteFileConfirm'] + L[l]['panel.deletedTrashed'])));
+				check('notes (rows): the real zh reason reads as one sentence with the name and the error code — worded for every system (only macOS has a Trash: no 废纸篓, no 访达)', L.zh['panel.errDeleteFailed'].replace('{name}', () => 'a$&b.png').replace('{code}', () => 'EXDEV') === '无法删除「a$&b.png」(EXDEV),文件未动——请到文件管理器里删除' && !/废纸篓|访达/u.test(L.zh['panel.errDeleteFailed']) && !/Trash|Finder/u.test(L.en['panel.errDeleteFailed']) && !/廢紙簍|訪達/u.test(L['zh-tw']['panel.errDeleteFailed']), `${L.zh['panel.errDeleteFailed']} | ${L.en['panel.errDeleteFailed']} | ${L['zh-tw']['panel.errDeleteFailed']}`);
+				check('notes (rows): … the wiring substitutes through functions, so a "$&" in a name stays literal — and takes the name as everything before the error code, so a ": " inside a name stays whole', /return m \? t\('panel\.errDeleteFailed'\)\.replace\('\{name\}', \(\) => m\[1\]\)\.replace\('\{code\}', \(\) => m\[2\]\) : message;/u.test(source) && source.includes('^cannot delete (.+): ([A-Z0-9]+|it did not leave its folder)$') && /^cannot delete (.+): ([A-Z0-9]+|it did not leave its folder)$/u.exec('cannot delete a: b.png: EPERM').slice(1).join('|') === 'a: b.png|EPERM'); }
+			// leave the tree as the later checks of this section expect it
+			if (rowOfPath(assetsDir)) await click2(rowOfPath(assetsDir), {}); // collapse it: the expanded set is persisted
+			dom.window.confirm = confirmBefore2;
+			routeHandlers.delete('/delete');
+			treeDirs.set(work, kept);
+			treeDirs.delete(assetsDir);
+			await resync();
 		}
 		files.delete('/tmp/notes/工作/冲突.md');
 		// header folder icon targets the selected folder; title click resets selection to root
@@ -6159,15 +6333,85 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 	check('menus: "quote" reports the outcome in the panel status bar', rootEl.querySelector('.dr-status')?.textContent.includes('panel.quotedToChat'), rootEl.querySelector('.dr-status')?.textContent);
 	await act(async () => { bRoot.render(React.createElement('div')); });
 	bHost.remove();
-	// "copy": the clipboard, and a note in the status bar
+	// "copy": the clipboard, and a note in the status bar (v2.0.2: the note comes when the clipboard has answered)
 	const nav = dom.window.navigator;
 	const origClipboard = nav.clipboard;
 	const copiedTexts = [];
 	nav.clipboard = { writeText: async (t) => { copiedTexts.push(t); } };
-	await act(async () => { five[1].run(); });
+	await act(async () => { await five[1].run(); });
 	await act(async () => { await sleep(30); });
 	nav.clipboard = origClipboard;
 	check('menus: "copy" copies the bare selection and reports it', copiedTexts.length === 1 && copiedTexts[0] === 'ctx target words here' && rootEl.querySelector('.dr-status')?.textContent.includes('panel.copied'), JSON.stringify(copiedTexts));
+	// v2.0.2: the same entry through every way the clipboard can answer — it said "Copied" for all of them
+	{
+		const l4 = layoutCalls2.length;
+		// (pressed without awaiting `run`: the menu service fires its actions — and the entry must not be awaited
+		// by the test either while the clipboard is deliberately silent)
+		await copyEntrance('menu copy', () => act(async () => { void five[1].run(); }), (w) => w === 'ctx target words here',
+			() => rootEl.querySelector('.dr-status-msg')?.textContent ?? '', (s) => s.includes('panel.copied'), (s) => s.includes('panel.copyFailed'));
+		check('menu copy: a copy that does not happen still leaves the panel alone (only the reader was activated, as for any action)', layoutCalls2.slice(l4).every((id) => id === 'doc-reader'), JSON.stringify(layoutCalls2.slice(l4)));
+	}
+	// third review: the standard menu's copy and the panel's own copies share ONE "last copy only" ticket, and a copy that
+	// answers after its panel closed says nothing — neither then nor at the panel's next mount (its request used to be parked)
+	{ const status = () => rootEl.querySelector('.dr-status-msg')?.textContent ?? '';
+		const menuCopy = () => act(async () => { void five[1].run(); });
+		const toolbarCopy = () => act(async () => { rootEl.querySelector('[data-doc-reader-copy-path]').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
+		const settle = (ms) => act(async () => { await sleep(ms); });
+		// (a) the menu's copy is pending, the panel closes, the clipboard answers: no message, no timer — and none when the panel is back
+		{ let late = null; let armed = 0;
+			const realSetTimeout = global.setTimeout;
+			global.setTimeout = function (fn, ms, ...rest) { if (ms === 3200) armed += 1; return realSetTimeout.call(this, fn, ms, ...rest); }; // the status line's flash timer, counted
+			try {
+				await settle(3300); // the status line of the checks above is clear
+				nav.clipboard = { writeText: () => new Promise((ok) => { late = ok; }) };
+				await menuCopy();
+				await settle(20);
+				await act(async () => { root.render(React.createElement('div')); }); // the panel closes while the menu's copy is pending…
+				late(); // …and the clipboard answers after that
+				await settle(40);
+				const whileClosed = armed;
+				await act(async () => { root.render(React.createElement(componentRefs2.main, { key: 'ctx-remount' })); }); // the panel comes back
+				await settle(200);
+				check('menu copy (race): a copy of the standard menu that answers after its panel closed says nothing — no timer, and no message when the panel is back (its request used to wait for the next mount)', whileClosed === 0 && armed === 0 && !status().includes('panel.copied') && !status().includes('panel.copyFailed'), JSON.stringify([whileClosed, armed, status()]));
+			} finally { global.setTimeout = realSetTimeout; nav.clipboard = undefined; }
+		}
+		// …and one that answers after its panel was closed and OPENED AGAIN says nothing on the new panel either: the panel back
+		// is another panel (a count of mounted panels went 1 → 0 → 1 and let the old request through)
+		{ let late = null; let armed = 0;
+			const realSetTimeout = global.setTimeout;
+			global.setTimeout = function (fn, ms, ...rest) { if (ms === 3200) armed += 1; return realSetTimeout.call(this, fn, ms, ...rest); };
+			try {
+				nav.clipboard = { writeText: () => new Promise((ok) => { late = ok; }) };
+				await menuCopy();
+				await settle(20);
+				await act(async () => { root.render(React.createElement('div')); }); // closed while the copy is pending…
+				await act(async () => { root.render(React.createElement(componentRefs2.main, { key: 'ctx-remount-2' })); }); // …and opened again before it answers
+				await settle(200);
+				late(); // the clipboard answers now, to the new panel
+				await settle(40);
+				check('menu copy (race): a copy that answers after its panel was closed and opened again says nothing on the new panel — no timer, no message (the panel back is another panel)', armed === 0 && !status().includes('panel.copied') && !status().includes('panel.copyFailed'), JSON.stringify([armed, status()]));
+			} finally { global.setTimeout = realSetTimeout; nav.clipboard = undefined; }
+		}
+		// (b) the menu's copy is refused after the toolbar's has landed, and (c) the other way round: the one that landed last is the one shown
+		const pair = async (name, first, second) => {
+			const pending = [];
+			nav.clipboard = { writeText: () => new Promise((ok, fail) => { pending.push({ ok, fail }); }) };
+			await first();
+			await settle(10); // in flight…
+			await second();
+			await settle(10); // …then the other one
+			pending[1].ok(); // the later one lands first
+			await settle(30);
+			const afterSecond = status();
+			pending[0].fail(new Error('NotAllowedError')); // …and the earlier one is refused after it
+			await settle(30);
+			nav.clipboard = undefined;
+			check(`${name}: the copy started first is refused after the one started second has landed — the status line keeps "Copied" and never shows the failure`, pending.length === 2 && afterSecond.includes('panel.copied') && status().includes('panel.copied') && !status().includes('panel.copyFailed'), JSON.stringify([pending.length, afterSecond, status()]));
+		};
+		await openFile(docPath, '# CtxDoc\n\nctx target words here\n\nmore text\n'); // the panel is back with its document: the toolbar's copy-path is enabled
+		await pair('menu copy + copy path', menuCopy, toolbarCopy);
+		await pair('copy path + menu copy', toolbarCopy, menuCopy);
+	}
 	// "reveal": the Host's reveal route
 	const reveals = [];
 	routeHandlers.set('/reveal', async (url) => { reveals.push(decodeURIComponent(url.split('path=')[1] ?? '')); return respond(200, '{}'); });
@@ -11928,6 +12172,317 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 		}
 		localStorage.removeItem('dsh-doc-reader:settings');
 		for (const p of ['/tmp/be-other.md', '/tmp/be-evict.md', '/tmp/be-o1.md', '/tmp/be-o2.md', '/tmp/be-o3.md', '/tmp/be-o4.md', '/tmp/be-o5.md', '/tmp/be-o6.md', '/tmp/be-crlf.md', '/tmp/be-next.md', '/tmp/be-limit.md']) files.delete(p);
+		for (const k of Object.keys(localStorage)) if (k.startsWith('dsh-doc-reader:draft:')) localStorage.removeItem(k);
+	}
+
+	// ---------- BF. v2.0.2: an emptied draft is a draft, and a copy that did not happen is not "Copied" ----------
+	{
+		const statusMsg = () => rootEl.querySelector('.dr-status-msg')?.textContent ?? '';
+		const saveOn = () => btnByTitle('panel.save')?.disabled === false;
+		const stashOf = (p) => JSON.parse(localStorage.getItem(`dsh-doc-reader:draft:${p}`) ?? 'null');
+		// `enter` took an empty stash for "no stash": the disk text came back, Save was off, the status only said
+		// "editing" — and a disk that had changed meanwhile raised no conflict bar. The write side always stored it.
+		// ---- the first write path: the switch (the stash is written the moment the document changes under the editor) ----
+		await scene('alpha\nbeta\n', false);
+		await setInput(src(), '');
+		check('BF-empty: emptied to the last character, the note is dirty — Save is on', src()?.value === '' && saveOn(), JSON.stringify([src()?.value, btnByTitle('panel.save')?.disabled]));
+		await openFile('/tmp/bf-other.md', 'other'); // switched away, unsaved
+		check('BF-empty (switch): the stash written on the switch holds the EMPTY draft and its baseline', stashOf('/tmp/qw.md')?.text === '' && stashOf('/tmp/qw.md')?.base === 'alpha\nbeta\n' && typeof stashOf('/tmp/qw.md')?.at === 'number', JSON.stringify(stashOf('/tmp/qw.md')));
+		await openFile('/tmp/qw.md', 'alpha\nbeta\n');
+		await enterEdit();
+		// (review) the status is the restore note ALONE — `includes` also matched panel.draftRestoredChanged — and no conflict bar is up
+		check('BF-empty (switch): back in the editor it is EMPTY — not the disk text — Save is on, the status is the restore note alone, and no conflict bar', src()?.value === '' && saveOn() && statusMsg() === 'panel.draftRestored' && !rootEl.querySelector('.dr-external'), JSON.stringify([src()?.value, btnByTitle('panel.save')?.disabled, statusMsg(), !!rootEl.querySelector('.dr-external')]));
+		const bfPosts = [];
+		saveHandler = (body) => { bfPosts.push(body); return respond(200, JSON.stringify({ ok: true })); };
+		const bfSaved = await saveNow();
+		saveHandler = null;
+		check('BF-empty (switch): Save writes the emptied text — an empty file — and the draft is gone', bfSaved === '' && !localStorage.getItem('dsh-doc-reader:draft:/tmp/qw.md'), JSON.stringify(bfPosts));
+		await leaveEdit();
+		// the disk changed meanwhile: the empty draft comes back WITH the conflict bar, exactly as a longer one does
+		await scene('v1 line\n', false);
+		await setInput(src(), '');
+		await openFile('/tmp/bf-other.md', 'other');
+		await openFile('/tmp/qw.md', 'v2 line\nWRITTEN BY THE AGENT\n');
+		await enterEdit();
+		check('BF-empty (switch, disk changed): the empty draft comes back over the changed file WITH the conflict bar and the status that says why', src()?.value === '' && saveOn() && !!rootEl.querySelector('.dr-external') && statusMsg() === 'panel.draftRestoredChanged', JSON.stringify([src()?.value, !!rootEl.querySelector('.dr-external'), statusMsg()]));
+		const bfPosts2 = [];
+		saveHandler = (body) => { bfPosts2.push(body); return respond(409, JSON.stringify({ error: 'file changed on disk — reopen it first' })); };
+		await clickBtn(btnByTitle('panel.save'));
+		await act(async () => { await sleep(80); });
+		saveHandler = null;
+		check('BF-empty (switch, disk changed): a save carries the STASH\'S baseline, so the Host answers 409 — nothing is covered silently', bfPosts2.length === 1 && bfPosts2[0].baseContent === 'v1 line\n' && bfPosts2[0].content === '' && src()?.value === '', JSON.stringify(bfPosts2));
+		await leaveEdit();
+		// ---- the second write path: the 800 ms debounce (the crash net) ----
+		// This panel STAYS UP while a second one comes back from the stash, so no unmount writes in between: what
+		// the second one restores is what the debounce wrote. The file changes on disk in the meantime.
+		await scene('first line\nsecond line\n', false);
+		await setInput(src(), '');
+		await act(async () => { await sleep(950); });
+		check('BF-empty (debounce): the 800 ms debounce stashes the EMPTY draft with its baseline', stashOf('/tmp/qw.md')?.text === '' && stashOf('/tmp/qw.md')?.base === 'first line\nsecond line\n', JSON.stringify(stashOf('/tmp/qw.md')));
+		files.set('/tmp/qw.md', { status: 200, body: 'rewritten on disk meanwhile\n' });
+		localStorage.setItem('dsh-doc-reader:session', JSON.stringify({ path: '/tmp/qw.md', editing: true })); // what the panel that "crashed" had been doing
+		const crashHost = document.createElement('div');
+		document.body.appendChild(crashHost);
+		const crashRoot = createRoot(crashHost);
+		await act(async () => { crashRoot.render(React.createElement(Panel, { key: 'bf-crash' })); });
+		await act(async () => { await sleep(400); });
+		{ const editor = crashHost.querySelector('.dr-editor');
+			const save = [...crashHost.querySelectorAll('.dr-btn')].find((b) => (b.getAttribute('aria-label') || b.getAttribute('title')) === 'panel.save');
+			const said = crashHost.querySelector('.dr-status-msg')?.textContent ?? '';
+			check('BF-empty (debounce): a panel that comes back while the first is still up restores the stashed EMPTY draft — editor empty, Save on, the conflict bar up because the disk changed, the status says why', editor?.value === '' && save?.disabled === false && !!crashHost.querySelector('.dr-external') && said === 'panel.draftRestoredChanged', JSON.stringify([editor?.value, save?.disabled, !!crashHost.querySelector('.dr-external'), said])); }
+		await act(async () => { crashRoot.render(null); });
+		crashHost.remove();
+		check('BF-empty (debounce): the first panel is unharmed — still editing its empty draft', src()?.value === '' && saveOn(), JSON.stringify([src()?.value, btnByTitle('panel.save')?.disabled]));
+		await leaveEdit();
+		// ---- the WYSIWYG editor (review): the whole document deleted — soft select-all, Backspace — leaves the draft "".
+		// (A paragraph box merely emptied leaves "\n", which always came back.)
+		const wwEmpty = () => { const blocksOf = [...rootEl.querySelectorAll('.dr-ww-block')]; return blocksOf.length > 0 && blocksOf.every((b) => (b.querySelector('textarea') ? b.querySelector('textarea').value : b.textContent).trim() === ''); }; // an emptied document: every row empty (the caret row shows its empty textarea)
+		await scene('一\n\n二\n', true);
+		await clickBtn(rootEl.querySelector('article.dr-ww [data-ww-unit="0"]')); // (click / q are the copy section's helpers, defined below)
+		await act(async () => { await sleep(30); });
+		{ const box = rootEl.querySelector('.dr-ww-edit');
+			box.setSelectionRange(0, box.value.length);
+			await act(async () => { box.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'a', metaKey: true, bubbles: true, cancelable: true })); });
+			await act(async () => { await sleep(30); });
+			check('BF-empty (WYSIWYG): the whole document is soft-selected', !!rootEl.querySelector('.dr-ww.dr-ww-selecting'), box.value);
+			await act(async () => { dom.window.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Backspace', bubbles: true, cancelable: true })); });
+			await act(async () => { await sleep(40); });
+			check('BF-empty (WYSIWYG): deleted to nothing — every row empty — and Save is on', wwEmpty() && saveOn(), JSON.stringify([rows(), btnByTitle('panel.save')?.disabled])); }
+		await openFile('/tmp/bf-other.md', 'other'); // switched away, unsaved
+		check('BF-empty (WYSIWYG): … the stash written on the switch holds the empty draft', stashOf('/tmp/qw.md')?.text === '' && stashOf('/tmp/qw.md')?.base === '一\n\n二\n', JSON.stringify(stashOf('/tmp/qw.md')));
+		await openFile('/tmp/qw.md', '一\n\n二\n');
+		await enterEdit();
+		check('BF-empty (WYSIWYG): … and it comes back EMPTY — no row of the disk text, Save on, the restore note alone, no conflict bar', !!rootEl.querySelector('article.dr-ww') && wwEmpty() && saveOn() && statusMsg() === 'panel.draftRestored' && !rootEl.querySelector('.dr-external'), JSON.stringify([rows(), btnByTitle('panel.save')?.disabled, statusMsg(), !!rootEl.querySelector('.dr-external')]));
+		await leaveEdit();
+		// ---- the text view (a .txt) is the second caller of the same edit mode: the same restoration, the same words
+		await scene('seed\n', false);
+		await leaveEdit();
+		await openFile('/tmp/bf-t1.txt', 'line one\nline two\n');
+		await enterEdit();
+		await setInput(src(), '');
+		await openFile('/tmp/bf-other.md', 'other'); // switched away at once, unsaved
+		await openFile('/tmp/bf-t1.txt', 'line one\nline two\n');
+		await enterEdit();
+		check('BF-empty (.txt): the text view restores the emptied draft the same way — editor empty, Save on, the restore note alone, no conflict bar', src()?.value === '' && saveOn() && statusMsg() === 'panel.draftRestored' && !rootEl.querySelector('.dr-external'), JSON.stringify([src()?.value, btnByTitle('panel.save')?.disabled, statusMsg(), !!rootEl.querySelector('.dr-external')]));
+		await leaveEdit();
+		// ---- how long the note stays: as long as EVERY status message does (3.2 s) — no less. An independent repro read the line
+		// ~7.5 s after entering edit (its own wait for the editor cannot succeed on an empty textarea, and runs its full 5 s), by
+		// which time any status message is gone; so the moment of return and the duration are both pinned here, for an empty draft
+		// and for a non-empty one in the same breath
+		const stays = async (draft, label) => {
+			await scene('alpha\n', false);
+			await setInput(src(), draft);
+			await openFile('/tmp/bf-other.md', 'other');
+			await openFile('/tmp/qw.md', 'alpha\n');
+			await enterEdit();
+			const atReturn = statusMsg();
+			await act(async () => { await sleep(2800); });
+			const beforeEnd = statusMsg();
+			await act(async () => { await sleep(600); });
+			const afterEnd = statusMsg();
+			check(`BF-duration (${label}): the restore note is up the moment the editor is back, still up just before 3.2 s, and gone after — the life of every status message`, atReturn === 'panel.draftRestored' && beforeEnd === 'panel.draftRestored' && afterEnd === '', JSON.stringify([atReturn, beforeEnd, afterEnd]));
+			await leaveEdit();
+		};
+		await stays('', 'an emptied note');
+		await stays('alpha\nMY EDIT', 'a non-empty draft');
+		// ---- the third write path (review): the panel CLOSES while the draft is pending — its unmount write — and is opened again
+		await scene('close me\n', false);
+		await setInput(src(), '');
+		await act(async () => { root.render(React.createElement('div')); }); // closed at once: neither the debounce nor a switch wrote it
+		check('BF-empty (close): the stash written when the panel closes holds the empty draft and its baseline', stashOf('/tmp/qw.md')?.text === '' && stashOf('/tmp/qw.md')?.base === 'close me\n', JSON.stringify(stashOf('/tmp/qw.md')));
+		await remount('bf-reopen');
+		await act(async () => { await sleep(300); });
+		check('BF-empty (close): … and opening the panel again is back in the editor, EMPTY — Save on, the restore note alone, no conflict bar', !!src() && src().value === '' && saveOn() && statusMsg() === 'panel.draftRestored' && !rootEl.querySelector('.dr-external'), JSON.stringify([src()?.value, btnByTitle('panel.save')?.disabled, statusMsg(), !!rootEl.querySelector('.dr-external')]));
+		await leaveEdit();
+
+		// ---- every "copy" entry: the feedback follows the clipboard (copyEntrance, defined at the top of the suite) ----
+		const msg = () => rootEl.querySelector('.dr-status-msg')?.textContent ?? '';
+		const isCopied = (s) => s.includes('panel.copied');
+		const isFailed = (s) => s.includes('panel.copyFailed');
+		const click = (el) => act(async () => { el.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
+		const q = (sel) => rootEl.querySelector(sel);
+		const closeDialog = () => click([...rootEl.querySelectorAll('button')].find((b) => (b.getAttribute('aria-label') || b.getAttribute('title')) === 'panel.close'));
+		const selectRange = async (area, from, to) => {
+			area.focus();
+			area.setSelectionRange(from, to);
+			await act(async () => { document.dispatchEvent(new dom.window.Event('selectionchange')); });
+			await act(async () => { await sleep(230); });
+		};
+		const leafWith = (text) => [...rootEl.querySelectorAll('.dr-content *')].filter((el) => el.textContent.includes(text) && el.children.length === 0).pop();
+		const selectRendered = (text) => {
+			const range = document.createRange();
+			range.selectNodeContents(leafWith(text));
+			const sel = document.getSelection();
+			sel.removeAllRanges();
+			sel.addRange(range);
+		};
+		/** the reader's OWN context menu (no menu service at load time) → its "Copy" entry, on a fresh selection */
+		const ownMenuCopy = async () => {
+			await selectRendered('two words here');
+			await act(async () => { q('.dr-content').dispatchEvent(new dom.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 44, clientY: 44 })); });
+			await click([...(q('[data-doc-reader-menu]')?.querySelectorAll('button') ?? [])].find((b) => b.textContent.includes('panel.menuCopy')));
+		};
+		// 1. the toolbar's copy-path button
+		await scene('copy scene\n', false);
+		await copyEntrance('copy path', () => click(q('[data-doc-reader-copy-path]')), (w) => w === '/tmp/qw.md', msg, isCopied, isFailed);
+		// 2. the selection bar's copy button (edit mode)
+		await selectRange(src(), 0, 4);
+		check('selection-bar copy: the bar is up over the selection', !!q('[data-selbar-action="copy"]'), !!q('[data-doc-reader-selbar]'));
+		await copyEntrance('selection-bar copy', () => click(q('[data-selbar-action="copy"]')), (w) => w === 'copy', msg, isCopied, isFailed);
+		// 3. the AI dialog's copy button (a run has to answer first)
+		{
+			const aiBefore = routeHandlers.get('/ai');
+			routeHandlers.set('/ai', async () => respond(200, JSON.stringify({ ok: true, text: 'AI RESULT' })));
+			await click(q('[data-selbar-action="ai"]'));
+			await act(async () => { await sleep(40); });
+			await click(q('[data-doc-reader-ai-run]'));
+			await act(async () => { await sleep(80); });
+			const row = () => q('[data-doc-reader-ai-copy]')?.parentElement?.textContent ?? '';
+			await copyEntrance('AI-dialog copy', () => click(q('[data-doc-reader-ai-copy]')), (w) => w === 'AI RESULT', row, isCopied, isFailed);
+			// both notices last about 1.6 s, as the success label always did: up at a second, gone under two
+			nav.clipboard = { writeText: async () => {} };
+			await click(q('[data-doc-reader-ai-copy]'));
+			await act(async () => { await sleep(1000); });
+			const stillCopied = row();
+			await act(async () => { await sleep(750); });
+			const afterCopied = row();
+			nav.clipboard = { writeText: async () => { throw new Error('NotAllowedError'); } };
+			await click(q('[data-doc-reader-ai-copy]'));
+			await act(async () => { await sleep(1000); });
+			const stillFailed = row();
+			await act(async () => { await sleep(750); });
+			check('AI-dialog copy: the success label shows for about 1.6 s and returns to the button\'s own name (as before)', isCopied(stillCopied) && !isFailed(stillCopied) && !isCopied(afterCopied) && !isFailed(afterCopied) && afterCopied.includes('panel.translateCopy'), JSON.stringify([stillCopied, afterCopied]));
+			check('AI-dialog copy: the failure notice lasts as long, then goes', isFailed(stillFailed) && !isCopied(stillFailed) && !isCopied(row()) && !isFailed(row()), JSON.stringify([stillFailed, row()]));
+			// review: two copies in flight answer out of order — only the one started LAST shows; and a dialog that closes while
+			// its copy is pending is neither changed nor left with a timer when the clipboard answers late
+			{ const pending = [];
+				nav.clipboard = { writeText: () => new Promise((ok, fail) => { pending.push({ ok, fail }); }) };
+				await click(q('[data-doc-reader-ai-copy]'));
+				await act(async () => { await sleep(10); });
+				await click(q('[data-doc-reader-ai-copy]'));
+				await act(async () => { await sleep(10); });
+				pending[1].ok(); // the second copy lands first
+				await act(async () => { await sleep(30); });
+				const afterSecond = row();
+				pending[0].fail(new Error('NotAllowedError')); // …and the first is refused after it
+				await act(async () => { await sleep(30); });
+				check('AI-dialog copy (race): two copies in flight — the second lands first and the first is refused after it: the button stays "Copied" and never shows the failure (it flipped to failed)', pending.length === 2 && isCopied(afterSecond) && isCopied(row()) && !isFailed(row()), JSON.stringify([pending.length, afterSecond, row()]));
+				nav.clipboard = undefined;
+				await act(async () => { await sleep(1700); }); // the label is back to the button's own name
+			}
+			{ let armed = 0; // the 1.6 s feedback timers the bundle starts, counted
+				let late = null;
+				const realSetTimeout = global.setTimeout;
+				global.setTimeout = function (fn, ms, ...rest) { if (ms === 1600) armed += 1; return realSetTimeout.call(this, fn, ms, ...rest); };
+				try {
+					nav.clipboard = { writeText: async () => {} };
+					await click(q('[data-doc-reader-ai-copy]'));
+					await act(async () => { await sleep(30); });
+					const control = armed; // a copy that lands while the dialog is open arms one timer
+					await act(async () => { await sleep(1700); });
+					nav.clipboard = { writeText: () => new Promise((ok) => { late = ok; }) };
+					await click(q('[data-doc-reader-ai-copy]'));
+					await act(async () => { await sleep(10); });
+					await closeDialog(); // the dialog goes while its copy is pending…
+					late(); // …and the clipboard answers after that
+					await act(async () => { await sleep(40); });
+					check('AI-dialog copy (race): a dialog that closed while its copy was pending changes nothing and arms no timer when the clipboard answers late (a copy in the open dialog arms exactly one)', control === 1 && armed === control && !q('[data-doc-reader-ai]'), JSON.stringify([control, armed, !!q('[data-doc-reader-ai]')]));
+				} finally { global.setTimeout = realSetTimeout; nav.clipboard = undefined; }
+			}
+			if (q('[data-doc-reader-ai]')) await closeDialog(); // the race test above closed it already
+			if (aiBefore) routeHandlers.set('/ai', aiBefore); else routeHandlers.delete('/ai');
+			await leaveEdit();
+		}
+		// 4. the translation dialog's copy button
+		{
+			const trBefore = routeHandlers.get('/translate');
+			routeHandlers.set('/translate', async () => respond(200, JSON.stringify({ ok: true, text: 'TRANSLATED TEXT' })));
+			await selectRendered('copy scene');
+			await act(async () => { document.dispatchEvent(new dom.window.Event('selectionchange')); });
+			await act(async () => { await sleep(200); });
+			await click(q('[data-selbar-action="translate"]'));
+			await act(async () => { await sleep(80); });
+			const row = () => q('[data-doc-reader-translate-copy]')?.parentElement?.textContent ?? '';
+			await copyEntrance('translation-dialog copy', () => click(q('[data-doc-reader-translate-copy]')), (w) => w === 'TRANSLATED TEXT', row, isCopied, isFailed);
+			await closeDialog();
+			if (trBefore) routeHandlers.set('/translate', trBefore); else routeHandlers.delete('/translate');
+		}
+		// 5. the diff dialog's copy button (a refused save over a changed disk opens the conflict bar)
+		{
+			await scene('line one\nline two\n', false);
+			await setInput(src(), 'line one\nline two (mine)\n');
+			files.set('/tmp/qw.md', { status: 200, body: 'line one\nline two (disk)\n' });
+			saveHandler = () => respond(409, JSON.stringify({ error: 'file changed on disk — reopen it first' }));
+			await clickBtn(btnByTitle('panel.save'));
+			await act(async () => { await sleep(80); });
+			saveHandler = null;
+			const viewDiff = [...rootEl.querySelectorAll('.dr-external button')].find((b) => (b.getAttribute('aria-label') || b.textContent).includes('panel.viewDiff'));
+			await clickBtn(viewDiff);
+			await act(async () => { await sleep(80); });
+			const row = () => q('[data-doc-reader-diff-copy]')?.parentElement?.textContent ?? '';
+			check('diff-dialog copy: the dialog is open and ready, its copy button up', q('[data-doc-reader-diff]')?.getAttribute('data-doc-reader-diff') === 'ready' && !!q('[data-doc-reader-diff-copy]'), q('[data-doc-reader-diff]')?.outerHTML?.slice(0, 120));
+			await copyEntrance('diff-dialog copy', () => click(q('[data-doc-reader-diff-copy]')), (w) => typeof w === 'string' && w.includes('line two (mine)') && w.includes('line two (disk)'), row, isCopied, isFailed);
+			await closeDialog();
+			await leaveEdit();
+		}
+		// 6. the reader's own context menu, "Copy"
+		await scene('two words here\n', false);
+		await leaveEdit();
+		await selectRendered('two words here');
+		await act(async () => { q('.dr-content').dispatchEvent(new dom.window.MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: 44, clientY: 44 })); });
+		check('own-menu copy: the own menu offers Copy for the selection', !!q('[data-doc-reader-menu]') && q('[data-doc-reader-menu]').textContent.includes('panel.menuCopy'), q('[data-doc-reader-menu]')?.textContent ?? 'no menu');
+		await act(async () => { rootEl.dispatchEvent(new dom.window.MouseEvent('mousedown', { bubbles: true })); }); // the probe's menu closes on a press outside
+		await copyEntrance('own-menu copy', ownMenuCopy, (w) => w === 'two words here', msg, isCopied, isFailed);
+		// ---- third review: the entries that report in the STATUS LINE take the two guards a dialog's button has — only the copy
+		// started last reports (an earlier one that lands after it is dropped), and nothing reports once the panel is gone ----
+		{ const laterFirst = async (name, press) => {
+			const pending = [];
+			nav.clipboard = { writeText: () => new Promise((ok, fail) => { pending.push({ ok, fail }); }) };
+			await press();
+			await act(async () => { await sleep(10); });
+			await press();
+			await act(async () => { await sleep(10); });
+			pending[1].ok(); // the second copy lands first
+			await act(async () => { await sleep(30); });
+			const afterSecond = msg();
+			pending[0].fail(new Error('NotAllowedError')); // …and the first is refused after it
+			await act(async () => { await sleep(30); });
+			nav.clipboard = undefined;
+			check(`${name} (race): two copies in flight — the second lands first and the first is refused after it: the status line keeps "Copied" and never shows the failure (it flipped to failed)`, pending.length === 2 && isCopied(afterSecond) && isCopied(msg()) && !isFailed(msg()), JSON.stringify([pending.length, afterSecond, msg()]));
+			await act(async () => { await sleep(3300); }); // the status line's flash (3.2 s) is gone before the next entry
+		};
+		const barCopy = () => click(q('[data-selbar-action="copy"]'));
+		await laterFirst('copy path', () => click(q('[data-doc-reader-copy-path]')));
+		await enterEdit();
+		await selectRange(src(), 0, 4);
+		check('selection-bar copy (race): the bar is up over the selection', !!q('[data-selbar-action="copy"]'));
+		await laterFirst('selection-bar copy', barCopy);
+		await leaveEdit();
+		await laterFirst('own-menu copy', ownMenuCopy);
+		}
+		{ let armed = 0; // the 3.2 s flash timers the bundle starts, counted
+			let late = null;
+			const realSetTimeout = global.setTimeout;
+			global.setTimeout = function (fn, ms, ...rest) { if (ms === 3200) armed += 1; return realSetTimeout.call(this, fn, ms, ...rest); };
+			try {
+				nav.clipboard = { writeText: async () => {} };
+				await click(q('[data-doc-reader-copy-path]'));
+				await act(async () => { await sleep(30); });
+				const control = armed; // a copy that lands while the panel is up arms one flash timer
+				nav.clipboard = { writeText: () => new Promise((ok) => { late = ok; }) };
+				await click(q('[data-doc-reader-copy-path]'));
+				await act(async () => { await sleep(10); });
+				await act(async () => { root.render(React.createElement('div')); }); // the panel closes while its copy is pending…
+				late(); // …and the clipboard answers after that
+				await act(async () => { await sleep(40); });
+				check('copy path (race): a panel that closed while its copy was pending arms no timer when the clipboard answers late (a copy in the open panel arms exactly one)', control === 1 && armed === control, JSON.stringify([control, armed]));
+			} finally { global.setTimeout = realSetTimeout; nav.clipboard = undefined; }
+			await remount('bf-after-unmount'); // the panel is back for what follows
+			await act(async () => { await sleep(120); });
+		}
+		// (7. the standard context menu's copy action runs in the menus scene above, through the same driver)
+		check('copy: the failure message is registered in every language (nine), in Chinese for the Chinese ones', ['de', 'en', 'es', 'fr', 'ja', 'pt', 'ru', 'zh', 'zh-tw'].every((l) => typeof registeredLocales[l]?.['panel.copyFailed'] === 'string' && registeredLocales[l]['panel.copyFailed'].trim().length > 0) && /复制失败/u.test(registeredLocales.zh['panel.copyFailed']) && /複製失敗/u.test(registeredLocales['zh-tw']['panel.copyFailed']) && registeredLocales.zh['panel.copyFailed'] !== registeredLocales.en['panel.copyFailed'], JSON.stringify(['de', 'en', 'zh', 'zh-tw'].map((l) => registeredLocales[l]?.['panel.copyFailed'])));
+		files.delete('/tmp/bf-other.md');
 		for (const k of Object.keys(localStorage)) if (k.startsWith('dsh-doc-reader:draft:')) localStorage.removeItem(k);
 	}
 

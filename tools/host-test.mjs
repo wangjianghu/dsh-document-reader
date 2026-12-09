@@ -5,7 +5,7 @@
 import http from 'node:http';
 import { mkdtempSync, writeFileSync, symlinkSync, rmSync, mkdirSync, readFileSync, readdirSync, existsSync, statSync, unlinkSync, chmodSync } from 'node:fs';
 import { tmpdir, homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, normalize, relative } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import net from 'node:net';
 import { spawnSync } from 'node:child_process';
@@ -300,8 +300,11 @@ check('delete: note removed', r.status === 200 && !existsSync(join(dir, 'd1', 'z
 r = await postJson(`${ROUTE}/delete`, { path: join(dir, 'd1') });
 { const j = JSON.parse(r.text || '{}');
 	check('delete: a folder inside the notes root asks first (phase 1, nothing removed)', r.status === 200 && j.requireConfirm === true && existsSync(join(dir, 'd1', 'aa.md')), r.text); }
-r = await postJson(`${ROUTE}/delete`, { path: join(dir, 'data.csv') });
-check('delete: non-note rejected', r.status === 403);
+// v2.0.1: data.csv used to be THE "non-note" a /delete refused — but the notes tree shows it as a text note, with
+// the same ✕ as a .md, so it now goes (the block after the folder-delete tests covers those rows). What stays
+// refused is a file the tree never shows: no extension here, and below a pdf, an image outside assets/, a hidden name
+r = await postJson(`${ROUTE}/delete`, { path: join(dir, 'secret'), confirm: true });
+check('delete: a file the tree does not show (no extension) is rejected and untouched', r.status === 403 && existsSync(join(dir, 'secret')), r.text);
 
 // folder deletion (v1.0.35): two-phase with counts, confined to the notes root
 const ndir = mkdtempSync(join(tmpdir(), 'dr-notes-del-'));
@@ -322,6 +325,126 @@ r = await postJson(`${ROUTE}/delete`, { path: ndir, confirm: true });
 check('folder delete: the notes root itself rejected', r.status === 403);
 r = await postJson(`${ROUTE}/delete`, { path: join(dir, 'd1'), confirm: true });
 check('folder delete: outside the notes root rejected', r.status === 403);
+
+// ---------- v2.0.1: the other rows the notes tree shows — images inside assets/, textual files that are not notes ----------
+// The tree gives these rows the same ✕ and the same multi-select as a note, but /delete answered 403 for each:
+// a reader who selected six leftover images got six "only note files (md/txt) or folders can be deleted here".
+// They leave for the OS Trash on macOS (recoverable) and are deleted outright elsewhere.
+{
+	const darwin = process.platform === 'darwin';
+	const trashBefore = process.env.DOC_READER_TRASH;
+	const trashDir = mkdtempSync(join(tmpdir(), 'dr-trash-rows-'));
+	process.env.DOC_READER_TRASH = trashDir;
+	const troot = mkdtempSync(join(tmpdir(), 'dr-notes-rows-'));
+	r = await postJson(`${ROUTE}/config`, { notesDir: troot });
+	check('rows: notes dir set for the tree-row delete tests', r.status === 200, r.text);
+	const folder = join(troot, '测试');
+	const assets = join(folder, 'assets');
+	mkdirSync(assets, { recursive: true });
+	// the reported case: six images left in assets/, selected in the tree, deleted — deleteMany posts one /delete per row
+	const six = ['image-20261120-220722.png', 'image-20261120-220733.png', 'image-20261120-220744.png', 'image-20261120-220755.png', 'image-20261120-220806.png', 'image-20261120-220817.png'];
+	for (const n of six) writeFileSync(join(assets, n), 'png');
+	writeFileSync(join(folder, 'note.md'), 'see ![](assets/image-20261120-220722.png)\n');
+	const answers = [];
+	for (const n of six) answers.push(await postJson(`${ROUTE}/delete`, { path: join(assets, n) }));
+	check('rows: six selected images are deleted — one 200 each, none left in assets/', answers.every((a) => a.status === 200 && JSON.parse(a.text).ok === true && JSON.parse(a.text).trashed === darwin) && six.every((n) => !existsSync(join(assets, n))), answers.map((a) => `${a.status} ${a.text}`).join(' | '));
+	check('rows: … each of the six is in the Trash (darwin; elsewhere they were unlinked)', !darwin || six.every((n) => existsSync(join(trashDir, n))), readdirSync(trashDir).join(','));
+	check('rows: … an image a note still references goes too — the note text is not rewritten (Obsidian does not ask either; the Trash keeps it)', readFileSync(join(folder, 'note.md'), 'utf8') === 'see ![](assets/image-20261120-220722.png)\n');
+	// the extension is judged case-insensitively, like the tree's own icon
+	writeFileSync(join(assets, 'UPPER.PNG'), 'png');
+	r = await postJson(`${ROUTE}/delete`, { path: join(assets, 'UPPER.PNG') });
+	check('rows: the extension is not case-sensitive (UPPER.PNG)', r.status === 200 && !existsSync(join(assets, 'UPPER.PNG')), r.text);
+	// a textual file the tree shows as a note but that is not md/txt: the same way
+	for (const [name, label] of [['data.csv', 'csv'], ['draft.markdown', '.markdown'], ['notes.log', '.log'], ['conf.yaml', 'yaml']]) {
+		writeFileSync(join(folder, name), 'x');
+		r = await postJson(`${ROUTE}/delete`, { path: join(folder, name) });
+		check(`rows: a textual file that is not a md/txt note goes the same way (${label})`, r.status === 200 && JSON.parse(r.text).trashed === darwin && !existsSync(join(folder, name)), r.text);
+	}
+	// … and no wider than the tree: what it does not show is refused, each with the file untouched
+	const refused = async (path, label) => {
+		const was = existsSync(path) ? readFileSync(path, 'utf8') : null;
+		const a = await postJson(`${ROUTE}/delete`, { path, confirm: true });
+		check(`rows: ${label} — 403, untouched`, a.status === 403 && (was === null ? !existsSync(path) : existsSync(path) && readFileSync(path, 'utf8') === was), `${a.status} ${a.text}`);
+		return a;
+	};
+	// (under another parent: on a case-insensitive volume "Assets" beside "assets" is the same folder)
+	mkdirSync(join(troot, '丙', 'Assets'), { recursive: true });
+	writeFileSync(join(troot, '丙', 'Assets', 'x.png'), 'x');
+	await refused(join(troot, '丙', 'Assets', 'x.png'), 'an image in a folder merely named like it (丙/Assets/) is not shown by the tree');
+	writeFileSync(join(folder, 'pic.png'), 'x');
+	await refused(join(folder, 'pic.png'), 'an image outside assets/ is not shown by the tree');
+	writeFileSync(join(folder, 'book.pdf'), '%PDF');
+	await refused(join(folder, 'book.pdf'), 'a pdf is not shown by the tree');
+	writeFileSync(join(folder, '.dsh-order.json'), JSON.stringify(['assets', 'note.md', 'later.csv']));
+	await refused(join(folder, '.dsh-order.json'), 'a hidden name — the plugin\'s own order file — is never a target');
+	// … and a hidden FOLDER on the way (the tree lists none: an Obsidian vault keeps its settings under .obsidian/). Review finding: the first rule looked at the file's own name only
+	mkdirSync(join(troot, '.obsidian', 'plugins', 'x'), { recursive: true });
+	writeFileSync(join(troot, '.obsidian', 'app.json'), '{}');
+	writeFileSync(join(troot, '.obsidian', 'plugins', 'x', 'data.json'), '{}');
+	await refused(join(troot, '.obsidian', 'app.json'), 'a textual file under a hidden folder (.obsidian/app.json) — the tree cannot reach it');
+	await refused(join(troot, '.obsidian', 'plugins', 'x', 'data.json'), '… two hidden levels down');
+	mkdirSync(join(troot, '可见', '.cache', 'assets'), { recursive: true });
+	writeFileSync(join(troot, '可见', '.cache', 'assets', 'x.png'), 'x');
+	await refused(join(troot, '可见', '.cache', 'assets', 'x.png'), 'an image in an assets/ folder that sits under a hidden folder');
+	// (a dot INSIDE a visible folder's name is an ordinary character: "我的.notes/data.csv" is a row of the tree)
+	mkdirSync(join(troot, '我的.notes'), { recursive: true });
+	writeFileSync(join(troot, '我的.notes', 'data.csv'), 'x');
+	r = await postJson(`${ROUTE}/delete`, { path: join(troot, '我的.notes', 'data.csv') });
+	check('rows: a dot inside a visible folder\'s name is not a hidden folder (我的.notes/data.csv is deleted)', r.status === 200 && !existsSync(join(troot, '我的.notes', 'data.csv')), r.text);
+	symlinkSync(join(folder, 'pic.png'), join(assets, 'link.png'));
+	await refused(join(assets, 'link.png'), 'a symlink standing in assets/');
+	unlinkSync(join(assets, 'link.png'));
+	const oroot = mkdtempSync(join(tmpdir(), 'dr-rows-outside-'));
+	mkdirSync(join(oroot, 'assets'));
+	writeFileSync(join(oroot, 'assets', 'x.png'), 'x');
+	{ const a = await refused(join(oroot, 'assets', 'x.png'), 'an image inside assets/ but OUTSIDE the notes root');
+		check('rows: … and that one is refused by the root boundary, as before', /inside the notes root/u.test(a.text), a.text); }
+	// a note is deleted as it always was: outright, never through the Trash, and the answer carries no trashed flag
+	writeFileSync(join(folder, 'gone.txt'), 'x');
+	r = await postJson(`${ROUTE}/delete`, { path: join(folder, 'gone.txt') });
+	{ const j = JSON.parse(r.text || '{}');
+		check('rows: a note is deleted as before — outright, no trashed flag, nothing in the Trash', r.status === 200 && !('trashed' in j) && !existsSync(join(folder, 'gone.txt')) && !existsSync(join(trashDir, 'gone.txt')), r.text); }
+	// a delete that fails is reported with its reason and the file stays. darwin: the move to the Trash is real.
+	// Other POSIX systems (the Linux CI): the file is unlinked in place, and a read-only folder makes that fail the
+	// same way (review finding: this used to pass vacuously there). Root ignores the folder mode, so that case skips.
+	writeFileSync(join(assets, 'stuck.png'), 'x');
+	const stuckName = 'rows: a delete that fails is reported with its reason and the file stays';
+	if (darwin) {
+		process.env.DOC_READER_TRASH = join(trashDir, 'no-such-dir');
+		r = await postJson(`${ROUTE}/delete`, { path: join(assets, 'stuck.png') });
+		check(`${stuckName} (darwin: a move to the Trash)`, r.status === 500 && JSON.parse(r.text).error === 'cannot delete stuck.png: ENOENT' && existsSync(join(assets, 'stuck.png')), r.text);
+		process.env.DOC_READER_TRASH = trashDir;
+	} else if (process.getuid?.() === 0 || process.platform === 'win32') {
+		check(`${stuckName} (skipped: root ignores the folder mode / not POSIX)`, true);
+	} else {
+		chmodSync(assets, 0o555);
+		try {
+			r = await postJson(`${ROUTE}/delete`, { path: join(assets, 'stuck.png') });
+			if (r.status === 200) { // a filesystem that ignored the mode: the file did leave — put it back, nothing to assert
+				writeFileSync(join(assets, 'stuck.png'), 'x');
+				check(`${stuckName} (skipped: the folder mode was ignored)`, true);
+			} else {
+				check(`${stuckName} (posix: a read-only folder)`, r.status === 500 && /^cannot delete stuck\.png: (EACCES|EPERM)$/u.test(JSON.parse(r.text).error) && existsSync(join(assets, 'stuck.png')), r.text);
+			}
+		} finally {
+			chmodSync(assets, 0o755);
+		}
+	}
+	// the row's name leaves the folder's manual order file, like a note's
+	writeFileSync(join(folder, 'later.csv'), 'x');
+	r = await postJson(`${ROUTE}/delete`, { path: join(folder, 'later.csv') });
+	check('rows: the deleted row leaves the folder\'s manual order file', r.status === 200 && readFileSync(join(folder, '.dsh-order.json'), 'utf8') === JSON.stringify(['assets', 'note.md']), readFileSync(join(folder, '.dsh-order.json'), 'utf8'));
+	// two folders, one image name: both leave, and the Trash keeps them apart (collision-suffixed)
+	mkdirSync(join(troot, '乙', 'assets'), { recursive: true });
+	writeFileSync(join(assets, 'same.png'), '1');
+	writeFileSync(join(troot, '乙', 'assets', 'same.png'), '2');
+	r = await postJson(`${ROUTE}/delete`, { path: join(assets, 'same.png') });
+	const r2 = await postJson(`${ROUTE}/delete`, { path: join(troot, '乙', 'assets', 'same.png') });
+	check('rows: two images of one name from two folders both leave, and the Trash keeps them apart (darwin)', r.status === 200 && r2.status === 200 && !existsSync(join(assets, 'same.png')) && !existsSync(join(troot, '乙', 'assets', 'same.png')) && (!darwin || readdirSync(trashDir).filter((n) => n === 'same.png' || /^same-\d+\.png$/u.test(n)).length === 2), `${r.status} ${r2.status}`);
+	rmSync(troot, { recursive: true, force: true });
+	rmSync(oroot, { recursive: true, force: true });
+	if (trashBefore === undefined) delete process.env.DOC_READER_TRASH; else process.env.DOC_READER_TRASH = trashBefore;
+}
 
 // ---------- upload (image insert, storage plan A: ./assets) ----------
 r = await postJson(`${ROUTE}/upload`, { dir, name: 'shot.png', data: Buffer.from('pngdata').toString('base64') });
@@ -389,10 +512,26 @@ r = await postJson(`${ROUTE}/delete`, { path: join(mroot, '归档', '工作', '�
 check('cleanup: shared asset kept while another note uses it', r.status === 200 && existsSync(join(mroot, '归档', '工作', 'assets', 'a.png')), r.text);
 r = await postJson(`${ROUTE}/delete`, { path: join(mroot, '归档', '工作', '独占.md') });
 { const j = JSON.parse(r.text || '{}');
+  // v2.0.2: this check pinned the defect ("exclusive asset trashed with its note"). 归档/周报.md still links this image from
+  // ANOTHER folder (`![a](工作/assets/a.png)`, since the folder move above) and 顶层.md links it too — but the cleanup asked the
+  // same-folder siblings only, trashed the image (cleaned: 1) and left those links 404. A reference anywhere in the library keeps it.
+  check('cleanup: an image another note still references is KEPT when its own note is deleted (v2.0.2: 归档/周报.md links it from another folder — the same-folder lookup trashed it)', r.status === 200 && j.cleaned === 0 && existsSync(join(mroot, '归档', '工作', 'assets', 'a.png')), r.text); }
+// …and it leaves only with its LAST reference: one more note in the image's own folder joins, the references go one by one,
+// the image stays while any of them is left and is trashed with the last one
+writeFileSync(join(mroot, '归档', '工作', '末位.md'), '![a](assets/a.png)\n');
+const keptA = () => existsSync(join(mroot, '归档', '工作', 'assets', 'a.png'));
+r = await postJson(`${ROUTE}/delete`, { path: join(mroot, '顶层.md') });
+check('cleanup: the image stays while two referrers are left (顶层.md gone)', r.status === 200 && keptA(), r.text);
+r = await postJson(`${ROUTE}/delete`, { path: join(mroot, '归档', '周报.md') });
+check('cleanup: … and while one is left (归档/周报.md gone)', r.status === 200 && keptA(), r.text);
+// 归档/assets/b.png was 周报.md's own and nobody else linked it — it left with its note; put it back for the checks below
+if (!existsSync(join(mroot, '归档', 'assets', 'b.png'))) writeFileSync(join(mroot, '归档', 'assets', 'b.png'), 'B');
+r = await postJson(`${ROUTE}/delete`, { path: join(mroot, '归档', '工作', '末位.md') });
+{ const j = JSON.parse(r.text || '{}');
   // trashFile moves the file to the OS trash on macOS and deletes it outright elsewhere; both mean it left the notes tree
   const inTrash = existsSync(join(process.env.DOC_READER_TRASH, 'a.png'));
   const trashed = process.platform === 'darwin' ? inTrash : !inTrash;
-  check('cleanup: exclusive asset trashed with its note', r.status === 200 && j.cleaned === 1 && trashed && !existsSync(join(mroot, '归档', '工作', 'assets', 'a.png')), `${r.text} trashed=${trashed}`); }
+  check('cleanup: … and leaves with the last one (cleaned 1)', r.status === 200 && j.cleaned === 1 && trashed && !keptA(), `${r.text} trashed=${trashed}`); }
 // A1 edge: broken refs (image missing at source) stay untouched, no crash
 writeFileSync(join(mroot, '归档', '断链.md'), '![ghost](assets/ghost.png) ![ok](assets/b.png)\n');
 r = await postJson(`${ROUTE}/move`, { path: join(mroot, '归档', '断链.md'), to: join(mroot, '归档', '工作') });
@@ -418,6 +557,669 @@ writeFileSync(join(mroot, '归档', '空引用.md'), '![nothing](assets/nothing.
 r = await postJson(`${ROUTE}/delete`, { path: join(mroot, '归档', '空引用.md') });
 check('cleanup edge: broken refs clean nothing, no crash', r.status === 200 && JSON.parse(r.text || '{}').cleaned === 0, r.text);
 
+// ---------- v2.0.2: a reference anywhere in the library keeps an image, and a moved note's image links keep resolving ----------
+// The cleanup and the move both asked the note's OWN folder who else links an image (listSiblingNoteTexts: same folder, not
+// recursive), and the move only knew links written as `assets/<name>` (collectAssetRefs). A note that had moved away links its
+// image as `../unit/assets/chart.png`: invisible to the first lookup (so deleting the note left beside the image trashed the
+// image the moved note still shows) and no link at all to the second (so the next move left it pointing nowhere).
+// Two review rounds later this is the shape (scanNotes / markReferencedBy for the protection, re pointAssetImages for the move):
+//   • PROTECTION is one rule, conservative by construction: the image's FILE NAME — HTML entities and percent escapes decoded,
+//     whitespace (line breaks included) removed, case and Unicode form folded — appears anywhere in a note's text. Every kind of
+//     reference has to spell the name out somewhere, and one reference too many only keeps one image too many. A note that
+//     cannot be decoded counts as referencing; one that is not UTF-8 is read one byte a character (an ASCII name is spelled
+//     alike in every encoding; a name outside ASCII counts as referenced by such a file); one that cannot be read counts as
+//     referencing everything. Every text type is read, hidden entries and `.canvas` included — only a binary document and the
+//     plugin's own .dsh-order.json (a listing of names) are not. The fixtures below therefore HIDE the name
+//     (entities, percent escapes, line breaks): a fixture with the literal name would pass with any matcher.
+//   • REWRITING is narrowed to the links the plugin itself writes: a relative link to an image directly inside an assets/ folder.
+//     Every other link (to a note, a document, a file outside assets/, out of the library) is left as written, as v2.0.1 left it.
+// The candidate set of the cleanup was never widened: the deleted note's own assets/ folder, linked as `assets/<name>`.
+{
+	const notesDirBefore = mroot;
+	const readNote = (root, rel) => readFileSync(join(root, rel), 'utf8');
+	const has = (root, rel) => existsSync(join(root, rel));
+	/** the `](` destination of the link / image whose text is `alt` */
+	const destOf = (body, alt) => (new RegExp(`!?\\[${alt}\\]\\(([^)]+)\\)`).exec(body) ?? [])[1] ?? null;
+	/** a destination as markdown-it hands it to the reader: angle brackets off, HTML entities decoded (percent escapes stay — the reader's own resolver does not decode them) */
+	const asRendered = (dest) => String(dest).replace(/^<|>$/gu, '').replace(/&#(?:x([0-9a-f]+)|([0-9]+));/giu, (_, hex, dec) => String.fromCodePoint(hex ? parseInt(hex, 16) : Number(dec)));
+	/** where a relative destination of a note resolves — the way the reader resolves it; null when the Host does not serve that file (the 404 of the report) */
+	const resolves = async (root, noteRel, dest) => { const file = normalize(join(root, dirname(noteRel), asRendered(dest).split('#')[0])); return (await req(`${ROUTE}/file/${encodeURIComponent(file)}`)).status === 200 ? file : null; };
+	const put = (root, rel, body) => { const file = join(root, rel); mkdirSync(dirname(file), { recursive: true }); writeFileSync(file, body); return file; };
+	const moveIn = (root, rel, toRel) => postJson(`${ROUTE}/move`, { path: join(root, rel), to: join(root, toRel) });
+	const deleteIn = async (root, rel) => { const res = await postJson(`${ROUTE}/delete`, { path: join(root, rel) }); return { status: res.status, ...JSON.parse(res.text || '{}') }; };
+	const library = async (prefix) => { const root = mkdtempSync(join(tmpdir(), prefix)); await postJson(`${ROUTE}/config`, { notesDir: root }); return root; };
+	/** the report's layout: two notes in one folder share an image; an empty archive/ waits beside them */
+	const share = (root) => { put(root, 'unit/assets/chart.png', 'C'); put(root, 'unit/A.md', '![chart](assets/chart.png)\n'); put(root, 'unit/B.md', '![chart](assets/chart.png)\n'); mkdirSync(join(root, 'archive'), { recursive: true }); };
+	/** a test seam set for the duration of `run` */
+	const withSeam = async (name, value, run) => { const before = process.env[name]; process.env[name] = value; try { await run(); } finally { if (before === undefined) delete process.env[name]; else process.env[name] = before; } };
+
+	// ===== 1. protection: the report's scenario =====
+	// (a) A moves away and keeps a ../ link to the image it shares with B; deleting B answered cleaned: 1 and trashed the image
+	// A still shows
+	const ra = await library('dr-scan-a-');
+	share(ra);
+	r = await moveIn(ra, 'unit/A.md', 'archive');
+	{ const c = readNote(ra, 'archive/A.md');
+		check('scan (a): a note that moved away links the image it shares by ../ (the image stays with the note left beside it)', r.status === 200 && destOf(c, 'chart') === '../unit/assets/chart.png' && has(ra, 'unit/assets/chart.png'), c); }
+	r = await deleteIn(ra, 'unit/B.md');
+	{ const c = readNote(ra, 'archive/A.md');
+		check('scan (a): deleting the note left beside the image does NOT trash it — the moved note still references it (it answered cleaned: 1)', r.status === 200 && r.cleaned === 0 && has(ra, 'unit/assets/chart.png'), JSON.stringify(r));
+		check('scan (a): … and the moved note\'s link still resolves to the image (it was a 404)', (await resolves(ra, 'archive/A.md', destOf(c, 'chart'))) === join(ra, 'unit', 'assets', 'chart.png'), c); }
+	// (c) an INTENTIONAL BOUNDARY, pinned: the moved note goes last. The image it linked by ../ is not a candidate (the cleanup
+	// radius is the deleted note's own assets/ folder, linked as assets/<name>), so it stays in unit/assets/ — remove it in the
+	// notes tree. Widening the radius (an image in ANOTHER folder's assets/) is a decision for the user, not this fix.
+	r = await deleteIn(ra, 'archive/A.md');
+	check('scan (c): a moved note deleted from its new folder leaves the ../ image in place — the cleanup radius is not widened (intentional: remove it in the notes tree)', r.status === 200 && r.cleaned === 0 && has(ra, 'unit/assets/chart.png'), JSON.stringify(r));
+	rmSync(ra, { recursive: true, force: true });
+	// (b) the semantics that always held, kept: the same layout, nothing moved — B goes (kept: A still references it), then A, the
+	// last referrer
+	const rb = await library('dr-scan-b-');
+	share(rb);
+	r = await deleteIn(rb, 'unit/B.md');
+	check('scan (b): nothing moved — the image stays while the other note still references it', r.status === 200 && r.cleaned === 0 && has(rb, 'unit/assets/chart.png'), JSON.stringify(r));
+	r = await deleteIn(rb, 'unit/A.md');
+	// trashFile moves the file to the OS trash on macOS and deletes it outright elsewhere; both mean it left the notes tree
+	check('scan (b): … and leaves with its last reference (cleaned 1)', r.status === 200 && r.cleaned === 1 && !has(rb, 'unit/assets/chart.png'), JSON.stringify(r));
+	rmSync(rb, { recursive: true, force: true });
+
+	// ===== 2. the move: a relative link to an image directly inside an assets/ folder is re-pointed from the new place =====
+	const rc = await library('dr-repoint-');
+	share(rc);
+	mkdirSync(join(rc, 'archive', '2024'), { recursive: true });
+	await moveIn(rc, 'unit/A.md', 'archive'); // → ![chart](../unit/assets/chart.png)
+	r = await moveIn(rc, 'archive/A.md', 'archive/2024');
+	{ const c = readNote(rc, 'archive/2024/A.md'); const d = destOf(c, 'chart');
+		check('repoint: a SECOND move finds the ../ link the first one wrote and re-points it a level deeper (it used to stay ../unit/… and point nowhere)', r.status === 200 && d === '../../unit/assets/chart.png' && (await resolves(rc, 'archive/2024/A.md', d)) === join(rc, 'unit', 'assets', 'chart.png'), `${c} → ${d}`); }
+	// an image a note in ANOTHER folder links counted as exclusive to its own folder (same-folder siblings only) and moved away
+	// with its note — breaking that link. The other folder's note hides the name behind an entity and spells the folder with `./`:
+	// nothing but the name rule can see that it references the image
+	put(rc, 'shared/assets/logo.png', 'L');
+	put(rc, 'shared/X.md', '![logo](assets/logo.png)\n');
+	const yNote = 'see ![logo](../shared/assets/./log&#111;.png)\n';
+	put(rc, 'other/Y.md', yNote);
+	r = await moveIn(rc, 'shared/X.md', 'archive');
+	{ const c = readNote(rc, 'archive/X.md'); const d = destOf(c, 'logo');
+		check('shared: an image a note in another folder references stays where it is when its own note moves (it moved along and broke that link)', r.status === 200 && has(rc, 'shared/assets/logo.png') && !has(rc, 'archive/assets/logo.png'), r.text);
+		check('shared: … the moved note links back to it, and resolves', d === '../shared/assets/logo.png' && (await resolves(rc, 'archive/X.md', d)) === join(rc, 'shared', 'assets', 'logo.png'), c);
+		const yDest = destOf(yNote, 'logo'); const yHit = await resolves(rc, 'other/Y.md', yDest); // its destination carries an entity: decoded by the renderer
+		check('shared: … and the other folder\'s note is untouched, its link (entity-decoded by the renderer) still resolving', readNote(rc, 'other/Y.md') === yNote && yHit === join(rc, 'shared', 'assets', 'logo.png'), JSON.stringify([readNote(rc, 'other/Y.md'), yDest, asRendered(yDest), yHit, join(rc, 'shared', 'assets', 'logo.png')])); }
+	// a folder move: the notes INSIDE the folder hold ../ links out of it. rewriteRefsIntoSubtree rewrites the notes OUTSIDE
+	// that point in; the image links of the notes inside went a level down with nobody re-pointing them
+	put(rc, 'lib/assets/diag.png', 'D');
+	put(rc, 'lib/manual.pdf', '%PDF-1.4');
+	put(rc, 'proj/plan.md', 'p\n');
+	put(rc, 'proj/inner.md', '![p](assets/pic.png)\n');
+	put(rc, 'proj/assets/pic.png', 'P');
+	put(rc, 'proj/A.md', '![d](../lib/assets/diag.png) [book](../lib/manual.pdf) [plan](plan.md)\n');
+	put(rc, 'proj/sub/B.md', '![d](../../lib/assets/diag.png)\n');
+	r = await postJson(`${ROUTE}/move`, { path: join(rc, 'proj'), to: join(rc, 'archive') });
+	{ const a = readNote(rc, 'archive/proj/A.md'); const b = readNote(rc, 'archive/proj/sub/B.md'); const da = destOf(a, 'd'); const db = destOf(b, 'd');
+		check('folder: a note inside a moved folder gets its ../ links to assets/ images re-pointed from the new place, level by level (nobody rewrote them)', r.status === 200 && da === '../../lib/assets/diag.png' && db === '../../../lib/assets/diag.png', JSON.stringify([a, b]));
+		check('folder: … and each one resolves to its image', (await resolves(rc, 'archive/proj/A.md', da)) === join(rc, 'lib', 'assets', 'diag.png') && (await resolves(rc, 'archive/proj/sub/B.md', db)) === join(rc, 'lib', 'assets', 'diag.png'));
+		check('folder: … while a link to a document or to a note is left as written (only image links are re-pointed — v2.0.1 behaviour for the rest)', a === '![d](../../lib/assets/diag.png) [book](../lib/manual.pdf) [plan](plan.md)\n', a);
+		check('folder: a link to a file inside the folder stays as written — it moved along', readNote(rc, 'archive/proj/inner.md') === '![p](assets/pic.png)\n' && (await resolves(rc, 'archive/proj/inner.md', 'assets/pic.png')) === join(rc, 'archive', 'proj', 'assets', 'pic.png')); }
+	// what a move leaves alone — and what follows with its fragment, its title and its angle form
+	const outsideDir = join(tmpdir(), `dr-outside-assets-${process.pid}-${Date.now()}`);
+	const outside = put(outsideDir, 'assets/out.png', 'OUT'); // a real image, inside an assets/ folder, but OUTSIDE the notes root
+	const relOutside = relative(join(rc, 'in'), outside);
+	put(rc, 'in/note.md', '# sec\n');
+	put(rc, 'in/assets/ok.png', 'OK');
+	put(rc, 'in2/assets/frag.png', 'F');
+	put(rc, 'in2/assets/titled.png', 'T');
+	put(rc, 'in2/assets/two words.png', 'W');
+	put(rc, 'in2/pic-not-in-assets.png', 'N');
+	put(rc, 'wiki pic.png', 'W');
+	put(rc, 'in/L.md', ['![ok](assets/ok.png)', '![broken](assets/missing.png)', `![out](${relOutside})`, '[abs](/abs/path.png)', '[web](https://example.com/x.png)', '![w]![[wiki pic.png]]', '[[note]]', '[frag](../in2/assets/frag.png#sec)', '[angle](<../in2/assets/two words.png>)', '[note](note.md)', '[doc](../lib/manual.pdf)', '[plain](../in2/pic-not-in-assets.png)'].join('\n') + '\n');
+	r = await moveIn(rc, 'in/L.md', 'archive/2024');
+	{ const lines = readNote(rc, 'archive/2024/L.md').split('\n');
+		check('leave: a broken link is left as written', r.status === 200 && lines[1] === '![broken](assets/missing.png)', lines.join(' | '));
+		check('leave: a link to a real image OUTSIDE the notes root is untouched', lines[2] === `![out](${relOutside})`, lines.join(' | '));
+		check('leave: root-absolute and web links are untouched', lines[3] === '[abs](/abs/path.png)' && lines[4] === '[web](https://example.com/x.png)', lines.join(' | '));
+		check('leave: wiki links are untouched', lines[5] === '![w]![[wiki pic.png]]' && lines[6] === '[[note]]', lines.join(' | '));
+		check('follow: an image link that resolved from the old folder is re-pointed — with its fragment and its angle form', lines[7] === '[frag](../../in2/assets/frag.png#sec)' && lines[8] === '[angle](<../../in2/assets/two words.png>)', lines.join(' | '));
+		check('leave: a link between notes, a link to a document, and a link to an image outside an assets/ folder are left as written (v2.0.1 behaviour — only assets/ images are re-pointed)', lines[9] === '[note](note.md)' && lines[10] === '[doc](../lib/manual.pdf)' && lines[11] === '[plain](../in2/pic-not-in-assets.png)', lines.join(' | '));
+		check('follow: an image nobody else references follows the note as before — same text, now beside it', lines[0] === '![ok](assets/ok.png)' && has(rc, 'archive/2024/assets/ok.png') && !has(rc, 'in/assets/ok.png'), lines.join(' | '));
+		check('follow: the re-pointed links resolve to their images', (await resolves(rc, 'archive/2024/L.md', '../../in2/assets/frag.png')) === join(rc, 'in2', 'assets', 'frag.png') && (await resolves(rc, 'archive/2024/L.md', '../../in2/assets/two words.png')) === join(rc, 'in2', 'assets', 'two words.png')); }
+	rmSync(outsideDir, { recursive: true, force: true });
+	// a titled link keeps its destination — the text `](dest)` does not occur in it — while a plain link beside it is re-pointed
+	{ put(rc, 'in/T.md', '[titled](../in2/assets/titled.png "the shot") and [plain](../in2/assets/frag.png)\n');
+		await moveIn(rc, 'in/T.md', 'archive/2024');
+		check('leave: a titled link is left as written, the plain link beside it is re-pointed', readNote(rc, 'archive/2024/T.md') === '[titled](../in2/assets/titled.png "the shot") and [plain](../../in2/assets/frag.png)\n', readNote(rc, 'archive/2024/T.md')); }
+
+	// ===== 3. the scan's bounds: past them the answer is "not sure" — nothing is cleaned, and a move counts an image as shared =====
+	const rd = await library('dr-bounds-');
+	put(rd, 'unit/assets/c.png', 'C');
+	put(rd, 'unit/Solo.md', '![c](assets/c.png)\n'); // nobody else references c.png at all
+	await withSeam('DOC_READER_REF_SCAN_DEPTH', '0', async () => { // the root's own notes only: everything inside a folder is past the scan
+		r = await deleteIn(rd, 'unit/Solo.md');
+		check('bounds: an INCOMPLETE scan (depth) cleans nothing — not even an image nobody references', r.status === 200 && r.cleaned === 0 && has(rd, 'unit/assets/c.png'), JSON.stringify(r));
+		put(rd, 'unit/M.md', '![m](assets/m.png)\n');
+		put(rd, 'unit/assets/m.png', 'M');
+		mkdirSync(join(rd, 'out'), { recursive: true });
+		r = await moveIn(rd, 'unit/M.md', 'out');
+		{ const c = readNote(rd, 'out/M.md'); const d = destOf(c, 'm');
+			check('bounds: … and on a move an incomplete scan counts an image as SHARED — it stays, the link points back and resolves', r.status === 200 && has(rd, 'unit/assets/m.png') && !has(rd, 'out/assets/m.png') && d === '../unit/assets/m.png' && (await resolves(rd, 'out/M.md', d)) === join(rd, 'unit', 'assets', 'm.png'), c); } });
+	put(rd, 'unit/N.md', '![n](assets/n.png)\n');
+	put(rd, 'unit/assets/n.png', 'N');
+	r = await moveIn(rd, 'unit/N.md', 'out');
+	check('bounds: the same move with the scan whole again — the image follows its note', r.status === 200 && !has(rd, 'unit/assets/n.png') && readNote(rd, 'out/N.md') === '![n](assets/n.png)\n', r.text);
+	await withSeam('DOC_READER_REF_SCAN_NOTES', '1', async () => { // one note fewer than this library holds
+		put(rd, 'unit/O.md', '![o](assets/o.png)\n');
+		put(rd, 'unit/assets/o.png', 'O');
+		r = await deleteIn(rd, 'unit/O.md');
+		check('bounds: an incomplete scan (count) cleans nothing as well', r.status === 200 && r.cleaned === 0 && has(rd, 'unit/assets/o.png'), JSON.stringify(r)); });
+	// the byte budget is judged BEFORE a file is read (by its size), not after — and the scan says so itself: with the
+	// DOC_READER_SCAN_STATS seam the /delete answer carries what the scan read ({ complete, notes, bytes }). The big file's bytes
+	// are not among them while the budget holds it back, and are when no budget does (the control that makes the number mean something)
+	put(rd, 'huge.txt', 'x'.repeat(1024 * 1024)); // one text file bigger than the whole budget
+	const stats = async (body) => { const res = await postJson(`${ROUTE}/delete`, body); return { status: res.status, ...JSON.parse(res.text || '{}') }; };
+	await withSeam('DOC_READER_SCAN_STATS', '1', async () => {
+		await withSeam('DOC_READER_REF_SCAN_BYTES', '1000', async () => {
+			put(rd, 'unit/assets/big.png', 'B');
+			put(rd, 'unit/Big.md', '![b](assets/big.png)\n');
+			r = await stats({ path: join(rd, 'unit/Big.md') });
+			check('bounds: the byte budget — a file bigger than what is left of it is judged by its size and never opened (the scan read fewer bytes than the file holds): the scan answers "not sure", nothing is cleaned', r.status === 200 && r.cleaned === 0 && has(rd, 'unit/assets/big.png') && r.scan?.complete === false && r.scan.bytes < 1024 * 1024, JSON.stringify(r));
+			unlinkSync(join(rd, 'unit/assets/big.png'));
+		});
+		put(rd, 'unit/assets/big.png', 'B');
+		put(rd, 'unit/Big.md', '![b](assets/big.png)\n');
+		r = await stats({ path: join(rd, 'unit/Big.md') }); // the control: with no budget in the way the scan does read the whole file
+		check('bounds: … the control — with no budget in the way the same file IS read (the number above could have seen it), and the orphan is cleaned', r.status === 200 && r.cleaned === 1 && r.scan?.complete === true && r.scan.bytes >= 1024 * 1024 && !has(rd, 'unit/assets/big.png'), JSON.stringify(r));
+	});
+	// ===== 4. the protection rule: the file's name, however it is spelled, anywhere in a note =====
+	// `unit(1)/B.md` owns `unit(1)/assets/chart.png` and goes; the referrer is the only other note. With the name HIDDEN behind an
+	// entity or a percent escape, split by a line break, or written in a form no link parser reads, only the name rule sees it.
+	const rv = await library('dr-rule-');
+	const image = 'unit(1)/assets/chart.png';
+	const stage = (referrer, body) => { put(rv, image, 'C'); put(rv, 'unit(1)/B.md', '![chart](assets/chart.png)\n'); put(rv, referrer, body); };
+	const drop = (referrer) => { unlinkSync(join(rv, referrer)); if (has(rv, image)) unlinkSync(join(rv, image)); };
+	const keptWithFile = async (name, referrer, body) => {
+		stage(referrer, body);
+		const out = await deleteIn(rv, 'unit(1)/B.md');
+		check(`rule: ${name} — the image stays`, out.status === 200 && out.cleaned === 0 && has(rv, image), JSON.stringify([out, referrer]));
+		drop(referrer);
+	};
+	const keptWith = (name, body) => keptWithFile(name, 'other/R.md', body);
+	// the name written ENCODED: the literal name is not in the note at all
+	await keptWith('a bare destination — `./` and brackets in the folder\'s name, a decimal entity in the file\'s name', '![x](../unit(1)/assets/./char&#116;.png)\n');
+	await keptWith('percent escapes — in the folder\'s name and in the file\'s name', '![x](../unit%281%29/assets/./char%74.png)\n');
+	await keptWith('spaces inside the parentheses, an angle-bracket destination, a hex entity in the name and a title', '![x]( <../unit(1)/assets/./char&#x74;.png> "shot")\n');
+	await keptWith('a reference definition naming the file by entity, used by the image under it', '[shot]: ../unit(1)/assets/./char&#116;.png\n\n![x][shot]\n');
+	await keptWith('the src of an HTML img, the name as an entity', '<img src="../unit(1)/assets/./char&#116;.png" width="200">\n');
+	await keptWith('an entity nobody can read — a doubt counts as a reference', '![x](../unit(1)/assets/./char&bogus;png)\n');
+	// the forms of the third review: a destination on the next line, definitions and tags no line reads
+	await keptWith('a destination written on the NEXT line, the name as an entity (the second matcher missed it)', '![x](\n../unit(1)/assets/char&#116;.png)\n');
+	await keptWith('a reference definition whose destination sits on the line after its label', '[shot]:\n../unit(1)/assets/char&#116;.png\n\n![x][shot]\n');
+	await keptWith('a reference definition inside a block quote', '> [shot]: ../unit(1)/assets/char&#116;.png\n');
+	await keptWith('an HTML tag across lines, its attribute in upper case', '<img\n  SRC="../unit(1)/assets/char&#116;.png">\n');
+	await keptWith('the name percent-encoded and split by a line break', '![x](../unit(1)/assets/./char%74\n.png)\n');
+	await keptWith('the name spelled with named entities', '![x](../unit(1)/assets/./char&#116;&#46;png)\n');
+	await keptWith('the name double-encoded — a percent escape of an entity', '![x](../unit(1)/assets/./char%26%23116%3B.png)\n');
+	// the name in plain sight, where no path comparison finds it
+	await keptWith('the plain name in a link that resolves to ANOTHER folder (./assets/chart.png beside the referrer)', '![x](./assets/chart.png)\n');
+	await keptWith('the plain name with `./` and brackets in the folder', '![x](../unit(1)/assets/./chart.png)\n');
+	await keptWith('the plain name between spaces inside the parentheses', '![x]( ../unit(1)/assets/chart.png )\n');
+	await keptWith('the plain name in a reference definition', '[shot]: ../unit(1)/assets/./chart.png\n\n![x][shot]\n');
+	await keptWith('the plain name in an HTML img', '<img src="../unit(1)/assets/./chart.png">\n');
+	await keptWith('the plain name in prose — not a link at all', 'the diagram I mean is chart.png, see the archive\n');
+	await keptWith('the plain name in a wiki embed, upper case', '![[CHART.PNG]]\n');
+	await keptWith('the plain name split by a line break', 'see chart\n.png in the archive\n');
+	// …and the control: another file of a near name is nobody's reference — the image leaves
+	stage('other/R.md', '![x](../unit(1)/assets/./char&#116;%202.png)\n'); // "chart 2.png"
+	r = await deleteIn(rv, 'unit(1)/B.md');
+	check('rule: … a reference to ANOTHER file of a near name does not keep it (cleaned 1) — the rule is no blanket pardon', r.status === 200 && r.cleaned === 1 && !has(rv, image), JSON.stringify(r));
+	drop('other/R.md');
+	// the types the tree, the search and the reader open as TEXT are all read — `.markdown` above all (the scan used to skip it)
+	await keptWithFile('a .markdown file references it', 'other/R.markdown', '![x](unit/assets/char&#116;.png)\n');
+	await keptWithFile('a .txt file references it', 'other/R.txt', 'the shot is char&#116;.png\n');
+	await keptWithFile('a .json file references it', 'other/R.json', '{"shot": "unit/assets/char&#116;.png"}\n');
+	await keptWithFile('an .html file references it', 'other/R.html', '<img src="unit/assets/char&#116;.png">\n');
+	await keptWithFile('a .csv file references it', 'other/R.csv', 'shot,unit/assets/char&#116;.png\n');
+	await keptWithFile('an Obsidian .canvas file references it', 'other/R.canvas', '{"nodes":[{"type":"file","file":"unit/assets/char&#116;.png"}]}\n');
+	// a hidden entry is read too (the follow-up to the third review): a note under `.trash/` or a dot folder may reference the image as well — one
+	// reference too many only keeps one image too many
+	await keptWithFile('a hidden note that mentions the plain name', '.hidden/R.md', '![x](../unit(1)/assets/chart.png)\n');
+	await keptWithFile('a note in a hidden folder', '.trash/R.md', '![x](../unit(1)/assets/chart.png)\n');
+	// …while a binary document is not read — it is not text, and read as text it would count as referencing everything
+	const goneWith = async (name, referrer, body) => {
+		stage(referrer, body);
+		const out = await deleteIn(rv, 'unit(1)/B.md');
+		check(`rule: ${name} — it is not read, the image leaves`, out.status === 200 && out.cleaned === 1 && !has(rv, image), JSON.stringify(out));
+		drop(referrer);
+	};
+	await goneWith('a .pdf document that mentions the plain name', 'other/R.pdf', '%PDF-1.4\n/unit(1)/assets/chart.png\n');
+	// …and the plugin's own order file is not read either: it LISTS names by design (an image dragged in the tree lands in it),
+	// and a listing is no reference — read, it would keep every dragged image for good
+	put(rv, 'unit(1)/assets/.dsh-order.json', JSON.stringify(['chart.png']));
+	await goneWith('the order file of the plugin itself (.dsh-order.json), which lists the plain name', 'other/R.txt', 'nothing here\n');
+	unlinkSync(join(rv, 'unit(1)/assets/.dsh-order.json'));
+	// a text file that is not UTF-8 (a GBK csv is common in a Chinese library) no longer counts as referencing everything (fourth
+	// review): its bytes are read one byte a character, and an ASCII name is spelled alike in every single-byte encoding
+	const gbk = (ascii, han) => Buffer.concat([Buffer.from(han), Buffer.from(ascii)]); // han: the GBK bytes of 图表
+	await keptWithFile('a GBK-encoded csv that names it (ASCII bytes are the same in GBK)', 'other/R.csv', gbk('shot,unit/assets/char&#116;.png\n', [0xcd, 0xbc, 0xb1, 0xed]));
+	await goneWith('… while a GBK-encoded csv that names nothing of the kind does not keep it — the orphan is cleaned as usual (one such file used to switch the whole cleanup off)', 'other/R.csv', gbk('nothing.csv\n', [0xcd, 0xbc, 0xb1, 0xed]));
+	await goneWith('… nor does a UTF-16 note naming another file', 'other/R.txt', Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('![o](assets/other.png)\n', 'utf16le')]));
+	// a WELL-FORMED entity nobody decodes is a doubt even in the bytes of an unknown encoding (fifth review: `&fjlig;` in a GBK
+	// page spelled `fj.png`): `&`, `;` and a following letter are no trail byte in GBK / Big5 / Shift-JIS, so it is no artefact
+	// of the encoding — and such an entity can spell an ASCII name
+	const gbkPage = (ascii) => Buffer.concat([Buffer.from([0xd6, 0xd0, 0xce, 0xc4]), Buffer.from(ascii)]); // 中文 in GBK, then ASCII
+	{ const keptByBytes = async (name, imgName, body) => {
+		put(rv, `unit(1)/assets/${imgName}`, 'C'); put(rv, 'unit(1)/B.md', `![chart](assets/${imgName})\n`); put(rv, 'other/B.html', body);
+		const out = await deleteIn(rv, 'unit(1)/B.md');
+		check(`rule: ${name} — the image stays`, out.status === 200 && out.cleaned === 0 && has(rv, `unit(1)/assets/${imgName}`), JSON.stringify(out));
+		unlinkSync(join(rv, 'other/B.html'));
+		if (has(rv, `unit(1)/assets/${imgName}`)) unlinkSync(join(rv, `unit(1)/assets/${imgName}`));
+	};
+		await keptByBytes('a GBK-encoded page spells an ASCII name by a named entity (&fjlig; is fj — the entity is in the table)', 'fj.png', gbkPage('<img src="../unit/assets/&fjlig;.png">'));
+		await keptByBytes('a GBK-encoded page holds an entity outside the table — a doubt even for an ASCII name', 'fj.png', gbkPage('<img src="../unit/assets/&bogus;.png">'));
+		await keptByBytes('a GBK-encoded page holds a numeric entity that is no character — a doubt too', 'fj.png', gbkPage('<img src="../unit/assets/&#x110000;.png">'));
+	}
+	await goneWith('… while a GBK-encoded csv holding only R&D keeps no unrelated image (an `&` before letters is no entity, and may be anything in those bytes)', 'other/R.csv', gbk('R&D, Q&A\n', [0xd6, 0xd0]));
+	await goneWith('… nor does one holding a backslash before a letter', 'other/R.csv', gbk('C:\\Users\\you\n', [0xd6, 0xd0]));
+	// a maximal percent run that holds the bytes of ANOTHER encoding: a GBK folder name and an ASCII file name make ONE
+	// run, which is no UTF-8 — decoded one byte a character, the ASCII name reads out (sixth review: the run stayed as it
+	// was, the name never read out, and the image was cleaned / carried off)
+	{ mkdirSync(join(rv, '中文/assets'), { recursive: true });
+		const run = Buffer.from('<img src="../%D6%D0%CE%C4%2F%61%73%73%65%74%73%2F%63%68%61%72%74%2E%70%6E%67">'); // ../中文/assets/chart.png, every byte escaped
+		const le = Buffer.from(run.toString('latin1'), 'utf16le');
+		const be = Buffer.from(le).swap16();
+		const pack = {
+			'a GBK page': Buffer.concat([Buffer.from([0xd6, 0xd0, 0xce, 0xc4]), run]),
+			'a UTF-16 LE page with a BOM': Buffer.concat([Buffer.from([0xff, 0xfe]), le]),
+			'a UTF-16 LE page without a BOM': le,
+			'a UTF-16 BE page with a BOM': Buffer.concat([Buffer.from([0xfe, 0xff]), be]),
+			'a UTF-16 BE page without a BOM': be,
+		};
+		for (const [label, body] of Object.entries(pack)) {
+			put(rv, '中文/assets/chart.png', 'C');
+			put(rv, '中文/A.md', '![x](assets/chart.png)\n');
+			put(rv, 'other/B.html', body);
+			const out = await deleteIn(rv, '中文/A.md');
+			check(`rule: ${label} spells an ASCII name in a maximal percent run that holds another encoding's bytes — the name reads out, the image stays`, out.status === 200 && out.cleaned === 0 && has(rv, '中文/assets/chart.png'), JSON.stringify(out));
+			if (has(rv, '中文/assets/chart.png')) unlinkSync(join(rv, '中文/assets/chart.png'));
+		}
+		// …and when the note MOVES the image stays where it is (it is shared), its link re-pointed
+		mkdirSync(join(rv, 'next'), { recursive: true });
+		put(rv, '中文/assets/chart.png', 'C');
+		put(rv, '中文/A.md', '![x](assets/chart.png)\n');
+		put(rv, 'other/B.html', pack['a GBK page']);
+		r = await moveIn(rv, '中文/A.md', 'next');
+		check('rule: a GBK page spells the name in such a run and the note MOVES — the shared image stays where it is (it was carried off), the link is re-pointed', r.status === 200 && has(rv, '中文/assets/chart.png') && !has(rv, 'next/assets/chart.png') && readNote(rv, 'next/A.md') === '![x](../中文/assets/chart.png)\n', `${r.status} ${r.text} ${readNote(rv, 'next/A.md')}`);
+		rmSync(join(rv, '中文'), { recursive: true, force: true });
+		rmSync(join(rv, 'next'), { recursive: true, force: true });
+		unlinkSync(join(rv, 'other/B.html'));
+	}
+	// the control: a maximal run of ASCII bytes only decodes as a whole, as it always did — and it is READ, not doubted:
+	// an unrelated orphan beside it is cleaned as usual
+	await keptWith('a maximal percent run of ASCII bytes only — a name spelled out escape by escape', '![x](../unit(1)/assets/%63%68%61%72%74%2E%70%6E%67)\n');
+	{ put(rv, 'unit(2)/assets/orphan.png', 'O'); put(rv, 'unit(2)/O.md', '![o](assets/orphan.png)\n'); put(rv, 'other/R.md', 'see ../unit(1)/assets/%63%68%61%72%74%2E%70%6E%67 here\n');
+		const out = await deleteIn(rv, 'unit(2)/O.md');
+		check('rule: … and it is read, not doubted — an unrelated orphan in the same library is cleaned as usual', out.status === 200 && out.cleaned === 1 && !has(rv, 'unit(2)/assets/orphan.png'), JSON.stringify(out));
+		rmSync(join(rv, 'unit(2)'), { recursive: true, force: true });
+		unlinkSync(join(rv, 'other/R.md')); }
+	// the C1 range (U+0080–U+009F) goes with the control characters: a name is not spelled with them
+	await keptWith('a C1 control character inside the name (NEL, U+0085)', 'see cha\u0085rt.png\n');
+	await keptWith('a C1 control character inside the name (U+0080)', 'see cha\u0080rt.png\n');
+	await keptWith('a C1 control character inside the name (U+009F)', 'see cha\u009frt.png\n');	// a name outside ASCII cannot be looked for in bytes of an unknown encoding: for such an image a non-UTF-8 file counts as referencing
+	{ const zhImage = 'unit(1)/assets/图表.png';
+		const stageZh = (referrer, body) => { put(rv, zhImage, 'Z'); put(rv, 'unit(1)/B.md', '![chart](assets/图表.png)\n'); put(rv, referrer, body); };
+		const finishZh = async (name, referrer, stays) => {
+			const out = await deleteIn(rv, 'unit(1)/B.md');
+			check(`rule: ${name}`, out.status === 200 && out.cleaned === (stays ? 0 : 1) && has(rv, zhImage) === stays, JSON.stringify(out));
+			unlinkSync(join(rv, referrer));
+			if (has(rv, zhImage)) unlinkSync(join(rv, zhImage));
+		};
+		await stageZh('other/R.txt', 'nothing here\n');
+		await finishZh('the control — a Chinese-named image nobody references is cleaned (an unrelated UTF-8 text file beside it)', 'other/R.txt', false);
+		await stageZh('other/R.csv', gbk('nothing.csv\n', [0xcd, 0xbc, 0xb1, 0xed]));
+		await finishZh('a Chinese-named image with a GBK-encoded file in the library — the encoding cannot be told, so it counts as referencing', 'other/R.csv', true);
+	}
+	// the decoding matrix (third review): every way one character of the name can be hidden × where it sits in the name. The
+	// referrer is `![x](../unit(1)/assets/<spelled>)` — the literal name is never in it
+	{ const PERCENT = { c: '%63', r: '%72', t: '%74', '.': '%2E', '2': '%32', '表': '%E8%A1%A8' }; // the percent escape of each character the matrix hides
+	const spellings = {
+			percent: (cp, ch) => PERCENT[ch], // written by hand: encodeURIComponent leaves an ASCII letter, a digit or a dot as it is — and hides nothing
+			'decimal entity': (cp) => `&#${cp};`,
+			'decimal entity, no semicolon': (cp) => `&#${cp}`,
+			'decimal entity, leading zeros': (cp) => `&#00000000000${cp};`,
+			'hex entity': (cp) => `&#x${cp.toString(16)};`,
+			'hex entity, leading zeros': (cp) => `&#x0000${cp.toString(16)};`,
+			'hex entity, no semicolon': (cp) => `&#x${cp.toString(16)}`,
+			'\\uXXXX': (cp) => `\\u${cp.toString(16).padStart(4, '0')}`,
+			'\\u{…}': (cp) => `\\u{${cp.toString(16)}}`,
+			'\\xXX': (cp) => (cp < 256 ? `\\x${cp.toString(16).padStart(2, '0')}` : null),
+			'a backslash escape': (cp) => (/^[!-/:-@[-`{-~]$/u.test(String.fromCodePoint(cp)) ? `\\${String.fromCodePoint(cp)}` : null), // CommonMark: before ASCII punctuation
+			'double-encoded — a percent escape of a decimal entity': (cp) => `%26%23${cp}%3B`,
+		};
+		const places = [['a letter, first', 'chart.png', 'c'], ['a letter, middle', 'chart.png', 'r'], ['a letter, last', 'chart.png', 't'], ['the dot', 'chart.png', '.'], ['a digit', 'shot2.png', '2'], ['a non-ASCII letter', '图表.png', '表']];
+		const misses = [];
+		let tried = 0;
+		for (const [place, name, ch] of places) {
+			const at = name.indexOf(ch);
+			const cp = name.codePointAt(at);
+			const after = name[at + ch.length];
+			for (const [how, spell] of Object.entries(spellings)) {
+				const s = spell(cp, ch);
+				if (s === null) continue;
+				if (how === 'decimal entity, no semicolon' && /[0-9]/u.test(after)) continue; // its digits would run on into the next character
+				if (how === 'hex entity, no semicolon' && /[0-9a-fA-F]/u.test(after)) continue;
+				tried += 1;
+				put(rv, `unit(1)/assets/${name}`, 'C');
+				put(rv, 'unit(1)/B.md', `![chart](assets/${name})\n`);
+				put(rv, 'other/R.md', `![x](../unit(1)/assets/${name.slice(0, at)}${s}${name.slice(at + ch.length)})\n`);
+				if (readNote(rv, 'other/R.md').includes(name)) misses.push(`the fixture spells the name out loud: ${how} @ ${place}`); // a fixture with the literal name passes with any decoder
+				const out = await deleteIn(rv, 'unit(1)/B.md');
+				if (!(out.status === 200 && out.cleaned === 0 && has(rv, `unit(1)/assets/${name}`))) misses.push(`${how} @ ${place} (${name})`);
+				unlinkSync(join(rv, 'other/R.md'));
+				if (has(rv, `unit(1)/assets/${name}`)) unlinkSync(join(rv, `unit(1)/assets/${name}`));
+			}
+		}
+		check(`rule: the decoding matrix — ${tried} spellings of one hidden character (percent, decimal / hex entities with and without the semicolon and with leading zeros, \\uXXXX, \\u{…}, \\xXX, a backslash escape, a double encoding × a letter first / middle / last, the dot, a digit, a non-ASCII letter) each keep the image`, tried > 40 && misses.length === 0, misses.join('; '));
+	}
+	// what is left over after decoding is a doubt: an `&` before letters, a broken numeric entity, a backslash before a letter —
+	// each makes the note "uncertain", and an uncertain note counts as referencing everything
+	await keptWith('a leftover `&` before letters (R&D) is a doubt — the note counts as referencing everything', 'notes on R&D and Q&A\n');
+	await keptWith('a broken numeric entity is a doubt', '&#zz;\n');
+	await keptWith('a backslash before a letter that escapes nothing is a doubt', 'the path C:\\Users\\you\n');
+	// a percent run of another encoding's bytes may well decode — to some other character (`%CD%BC`, 图 in GBK, is `ͼ` in
+	// UTF-8): nothing is left over to see. So a run that decodes outside ASCII is a doubt for a name outside ASCII
+	{ put(rv, 'unit(1)/assets/图.png', 'Z'); put(rv, 'unit(1)/B.md', '![chart](assets/图.png)\n'); put(rv, 'other/R.md', '![x](../unit(1)/assets/%CD%BC.png)\n');
+		const out = await deleteIn(rv, 'unit(1)/B.md');
+		check('rule: a Chinese-named image spelled by a percent escape of its GBK bytes — the run decodes to another character, which is a doubt for a name outside ASCII — the image stays', out.status === 200 && out.cleaned === 0 && has(rv, 'unit(1)/assets/图.png'), JSON.stringify(out));
+		unlinkSync(join(rv, 'other/R.md')); unlinkSync(join(rv, 'unit(1)/assets/图.png')); }
+	// HTML maps the numeric entities 0x80–0x9F through the Windows-1252 page: `&#128;` is €, not a control character
+	{ const keptName = async (name, imgName, body) => {
+		put(rv, `unit(1)/assets/${imgName}`, 'C'); put(rv, 'unit(1)/B.md', `![chart](assets/${imgName})\n`); put(rv, 'other/R.md', body);
+		const out = await deleteIn(rv, 'unit(1)/B.md');
+		check(`rule: ${name} — the image stays`, out.status === 200 && out.cleaned === 0 && has(rv, `unit(1)/assets/${imgName}`), JSON.stringify(out));
+		unlinkSync(join(rv, 'other/R.md'));
+		if (has(rv, `unit(1)/assets/${imgName}`)) unlinkSync(join(rv, `unit(1)/assets/${imgName}`));
+	};
+		await keptName('an image called €.png, spelled &#128; (the Windows-1252 page, decimal)', '€.png', '![x](../unit(1)/assets/&#128;.png)\n');
+		await keptName('an image called €.png, spelled &#x80; (hex)', '€.png', '![x](../unit(1)/assets/&#x80;.png)\n');
+		for (const [imgName, spelled, label] of [['‘.png', '&#145;.png', 'a left single quote, decimal'], ['—.png', '&#x97.png', 'an em dash, hex WITHOUT the semicolon'], ['….png', '&#00000000133;.png', 'an ellipsis, leading zeros'], ['š.png', '&#x9A;.png', 's with a caron, hex in capitals']]) {
+			await keptName(`an image called ${imgName}, spelled ${spelled} (${label})`, imgName, `![x](../unit(1)/assets/${spelled})\n`);
+		}
+		await keptName('an entity of the page that maps to nothing in HTML (0x81) is a doubt', 'chart.png', 'notes, and &#129; between them\n');
+	}
+	// a format character inside the name (a zero-width space) is dropped with the whitespace
+	await keptWith('a zero-width space inside the name', 'see char\u200bt.png in the archive\n');
+	// an Obsidian .canvas file is JSON: its escapes are JSON's (`\u56fe`), and an HTML entity is read there as well
+	{ const zhCanvas = 'unit(1)/assets/图.png';
+		const canvasKept = async (name, body) => {
+			put(rv, zhCanvas, 'Z');
+			put(rv, 'unit(1)/B.md', '![chart](assets/图.png)\n');
+			put(rv, 'other/R.canvas', body);
+			const out = await deleteIn(rv, 'unit(1)/B.md');
+			check(`rule: ${name} — the image stays`, out.status === 200 && out.cleaned === 0 && has(rv, zhCanvas), JSON.stringify(out));
+			unlinkSync(join(rv, 'other/R.canvas'));
+			if (has(rv, zhCanvas)) unlinkSync(join(rv, zhCanvas)); // it may have been cleaned — that is the failure
+		};
+		await canvasKept('an Obsidian .canvas file references a Chinese-named image by a JSON escape', '{"nodes":[{"type":"file","file":"unit/assets/\\u56fe.png"}]}\n');
+		await canvasKept('an Obsidian .canvas file references a Chinese-named image by an HTML entity', '{"nodes":[{"type":"file","file":"unit/assets/&#22270;.png"}]}\n');
+	}
+	rmSync(rv, { recursive: true, force: true });
+
+	// ===== 4b. the scan's hard points (third review) =====
+	const rs = await library('dr-scan-hard-');
+	const ownerNote = () => { put(rs, 'unit/assets/chart.png', 'C'); put(rs, 'unit/B.md', '![chart](assets/chart.png)\n'); };
+	const ownerGone = async (name, expectGone) => { const out = await deleteIn(rs, 'unit/B.md'); check(name, out.status === 200 && out.cleaned === (expectGone ? 1 : 0) && has(rs, 'unit/assets/chart.png') === !expectGone, JSON.stringify(out)); if (has(rs, 'unit/assets/chart.png')) unlinkSync(join(rs, 'unit/assets/chart.png')); };
+	// a note the scan cannot even look at is not skipped in silence: the scan is "not sure" and nothing is cleaned. A folder
+	// that can be listed but not entered (mode 0444) is the real case — its entries are listed, and stat on them fails (EACCES)
+	{ const rootUser = process.getuid?.() === 0 || process.platform === 'win32'; // root ignores the folder mode: that case skips
+		ownerNote();
+		mkdirSync(join(rs, 'other/locked'), { recursive: true });
+		put(rs, 'other/locked/R.txt', 'nothing here\n');
+		chmodSync(join(rs, 'other/locked'), 0o444);
+		try {
+			await ownerGone('scan: a note the scan cannot look at (its folder is listable but not enterable — stat fails with EACCES) makes the scan incomplete — the image stays (it was skipped in silence, and cleaned)', rootUser ? true : false);
+		} finally { chmodSync(join(rs, 'other/locked'), 0o755); } }	// a UTF-16 note without a BOM passes as UTF-8 (a NUL is valid UTF-8): its ASCII name is still found — the bytes are read one
+	// byte a character, the NULs dropped
+	ownerNote();
+	put(rs, 'other/R.txt', Buffer.from('![x](../unit/assets/chart.png)\n', 'utf16le')); // no BOM: the name is hidden between NULs
+	await ownerGone('scan: a UTF-16 note without a BOM passes as UTF-8 — read one byte a character with the NULs dropped, its ASCII-named image is found and stays (it was cleaned)', false);
+	unlinkSync(join(rs, 'other/R.txt'));
+	// once every candidate is known to be referenced the scan stops — in a subfolder too: the folders after it are not read (the
+	// parent loop used to go on). The scan's own note count says it; the order of a folder's entries is the system's, so the
+	// strict count is asserted only when the referencing folder is listed first
+	await withSeam('DOC_READER_SCAN_STATS', '1', async () => {
+		ownerNote();
+		const order = [];
+		put(rs, '0ref/ref.txt', '../unit/assets/char&#116;.png\n');
+		for (const d of ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l']) put(rs, `${d}/${d}.txt`, 'nothing\n');
+		order.push(...readdirSync(rs));
+		r = await stats({ path: join(rs, 'unit/B.md') });
+		const first = order.indexOf('0ref') === 0;
+		check('scan: once a reference is found in a subfolder the scan stops there — the notes of the folders after it are not read (the parent loop used to go on)', r.status === 200 && r.cleaned === 0 && r.scan?.complete === true && (first ? r.scan.notes === 1 : r.scan.notes <= 13), JSON.stringify([r.scan, order.join('')]));
+		if (has(rs, 'unit/assets/chart.png')) unlinkSync(join(rs, 'unit/assets/chart.png'));
+		for (const d of ['0ref', 'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l']) rmSync(join(rs, d), { recursive: true, force: true });
+	});	// on a case-sensitive volume `a.png` and `A.png` are two images: when both follow their note and one of them meets a
+	// same-named file at the destination, each link must name its own (one folded key used to make both name the last one)
+	{ const probe = mkdtempSync(join(tmpdir(), 'dr-case-probe-')); let caseSensitive = true;
+		try { writeFileSync(join(probe, 'A.md'), '1'); writeFileSync(join(probe, 'a.md'), '2'); caseSensitive = readFileSync(join(probe, 'A.md'), 'utf8') === '1'; } catch { caseSensitive = false; }
+		rmSync(probe, { recursive: true, force: true });
+		if (caseSensitive) {
+			mkdirSync(join(rs, 'unit/assets'), { recursive: true }); mkdirSync(join(rs, 'next/assets'), { recursive: true });
+			put(rs, 'unit/assets/a.png', 'lower'); put(rs, 'unit/assets/A.png', 'UPPER'); put(rs, 'next/assets/A.png', 'TAKEN');
+			put(rs, 'unit/N.md', '![low](assets/a.png) ![up](assets/A.png)\n');
+			r = await moveIn(rs, 'unit/N.md', 'next');
+			const c = readNote(rs, 'next/N.md');
+			const low = destOf(c, 'low'); const up = destOf(c, 'up');
+			const upFile = readdirSync(join(rs, 'next/assets')).find((n) => /^A-\d+\.png$/u.test(n));
+			check('scan: two images of one name in another case both follow their note, and each link names its own — the lower one plainly, the upper one by its collision suffix (they both used to name the sufficed one)', r.status === 200 && low === 'assets/a.png' && up === `assets/${upFile}` && readFileSync(join(rs, 'next/assets/a.png'), 'utf8') === 'lower' && !!upFile && readFileSync(join(rs, 'next/assets', upFile), 'utf8') === 'UPPER' && readFileSync(join(rs, 'next/assets/A.png'), 'utf8') === 'TAKEN', JSON.stringify([r.text, c, low, up, upFile]));
+		} else check('scan: two images of one name in another case are two images on a case-sensitive volume only (skipped: this volume ignores case)', true); }
+	// the note being moved is excluded by its exact path; the folded key is consulted on darwin / win32 only — on a case-sensitive
+	// volume `next/a.md` must not be taken for the moved `next/A.md`
+	{ const probe = mkdtempSync(join(tmpdir(), 'dr-case-probe-')); let caseSensitive = true;
+		try { writeFileSync(join(probe, 'A.md'), '1'); writeFileSync(join(probe, 'a.md'), '2'); caseSensitive = readFileSync(join(probe, 'A.md'), 'utf8') === '1'; } catch { caseSensitive = false; }
+		rmSync(probe, { recursive: true, force: true });
+		if (caseSensitive) {
+			ownerNote();
+			mkdirSync(join(rs, 'next'), { recursive: true });
+			put(rs, 'unit/A.md', '![chart](assets/chart.png)\n');
+			put(rs, 'next/a.md', 'see ![x](../unit/assets/char&#116;.png)\n'); // another note, of the same folded name
+			r = await moveIn(rs, 'unit/A.md', 'next');
+			check('scan: on a case-sensitive volume the note being moved is excluded by its exact path — next/a.md still protects the image that next/A.md links (the folded key took it for the moved note, and the image moved along)', r.status === 200 && has(rs, 'unit/assets/chart.png') && readNote(rs, 'next/A.md') === '![chart](../unit/assets/chart.png)\n', `${r.status} ${r.text} ${readNote(rs, 'next/A.md')}`);
+		} else check('scan: … the exact-path exclusion is told from the folded key on a case-sensitive volume only (skipped: this volume ignores case)', true); }
+	rmSync(rs, { recursive: true, force: true });
+
+	// ===== 5. the older "forms" block: wiki embeds, case, a note that is not UTF-8, a FIFO — all still hold =====
+	await postJson(`${ROUTE}/config`, { notesDir: rd }); // the rule block above pointed the library elsewhere
+	const forms = join(rd, 'forms', 'unit');
+	const formsPut = (rel, body) => put(rd, `forms/unit/${rel}`, body);
+	formsPut('assets/p.png', 'P');
+	formsPut('P.md', '![p](assets/p.png)\n');
+	formsPut('Q.md', '![[assets/p.png]]\n'); // a wiki embed naming the folder: the old text rule protected it — still
+	r = await deleteIn(rd, 'forms/unit/P.md');
+	check('forms: a wiki embed ![[assets/p.png]] still protects the image (the old text rule is kept)', r.status === 200 && r.cleaned === 0 && has(rd, 'forms/unit/assets/p.png'), JSON.stringify(r));
+	formsPut('P2.md', '![p](assets/p.png)\n');
+	writeFileSync(join(forms, 'Q.md'), '![[p.png]]\n'); // a wiki embed by bare name (v2.0.2)
+	r = await deleteIn(rd, 'forms/unit/P2.md');
+	check('forms: a wiki embed by bare name (![[p.png]]) protects it too (v2.0.2)', r.status === 200 && r.cleaned === 0 && has(rd, 'forms/unit/assets/p.png'), JSON.stringify(r));
+	formsPut('P3.md', '![p](assets/p.png)\n');
+	writeFileSync(join(forms, 'Q.md'), '![[other.png]]\n'); // naming another file: no blanket pardon
+	r = await deleteIn(rd, 'forms/unit/P3.md');
+	check('forms: … while a wiki embed naming ANOTHER file does not keep it', r.status === 200 && r.cleaned === 1 && !has(rd, 'forms/unit/assets/p.png'), JSON.stringify(r));
+	// case: the reference is spelled differently from the file (macOS volumes ignore case)
+	formsPut('assets/shot.png', 'S');
+	formsPut('T.md', '![s](assets/shot.png)\n');
+	formsPut('U.md', '![s](assets/SHOT.png)\n');
+	r = await deleteIn(rd, 'forms/unit/T.md');
+	check('forms: a reference that differs only by case still protects the image', r.status === 200 && r.cleaned === 0 && has(rd, 'forms/unit/assets/shot.png'), JSON.stringify(r));
+	unlinkSync(join(forms, 'U.md')); // its link spells the file differently: on a case-sensitive volume it is nobody's candidate
+	// a note that is not UTF-8 is read one byte a character, UTF-16's NUL between the characters dropped: the ASCII name of
+	// its image is still found in it (and a name outside ASCII counts as referenced by any such file — see the rule block)
+	formsPut('assets/v.png', 'V');
+	formsPut('W.md', '![v](assets/v.png)\n');
+	writeFileSync(join(forms, 'utf16.md'), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('![v](assets/v.png)\n', 'utf16le')]));
+	r = await deleteIn(rd, 'forms/unit/W.md');
+	check('forms: a UTF-16 note still protects the ASCII-named image it links — read byte for byte, its NULs dropped', r.status === 200 && r.cleaned === 0 && has(rd, 'forms/unit/assets/v.png'), JSON.stringify(r));
+	unlinkSync(join(forms, 'utf16.md'));
+	// what is not a regular file is skipped: a FIFO named like a note must not hang the scan
+	formsPut('W2.md', '![v](assets/v.png)\n');
+	if (spawnSync('mkfifo', [join(forms, 'pipe.md')]).status === 0) {
+		r = await Promise.race([deleteIn(rd, 'forms/unit/W2.md'), sleep(4000).then(() => null)]);
+		check('forms: a FIFO named like a note in the scanned folder does not hang the cleanup', !!r && r.status === 200 && r.cleaned === 1 && !has(rd, 'forms/unit/assets/v.png'), JSON.stringify(r));
+	} else check('forms: a FIFO named like a note in the scanned folder does not hang the cleanup (skipped: no mkfifo)', true);
+	rmSync(rd, { recursive: true, force: true });
+
+	// ===== 6. the rewriting's reading (fifth review): exact string replacement, no context read at all =====
+	// A move re-points the links to assets/ images by replacing the exact text `](dest)` / `](<dest>)` wherever it stands in
+	// the note — the way the shared images of v1.0.35 were always re-pointed. Whether a line is code, a quote, a comment, the
+	// front matter or a list item is not read: a code sample that spells the link out letter for letter is replaced too (pinned
+	// below as the existing semantic). A titled link is not: its destination is followed by a space, so the text `](dest)` does
+	// not occur in it — it may need a hand after the move.
+	const rw = await library('dr-rewrite-');
+	mkdirSync(join(rw, 'archive', 'deep'), { recursive: true }); // the notes of in/ move a level DEEPER: a ../ link to lib/ changes only then
+	put(rw, 'lib/assets/diag.png', 'D');
+	put(rw, 'lib/assets/one.png', '1');
+	put(rw, 'lib/assets/pct%20shot.png', 'PS');
+	put(rw, 'lib/assets/my shot.png', 'DC'); // only the DECODED spelling of `my%20shot.png` exists
+	put(rw, 'section#1/assets/shot.png', 'S');
+	put(rw, 'q?dir/assets/shot.png', 'S');
+	put(rw, 'amp&copy;dir/assets/shot.png', 'S'); // a folder whose name reads like an entity
+	put(rw, 'unit(1)/assets/pic.png', 'P');
+	const D = '../lib/assets/diag.png'; // a link to an assets/ image, from a note in in/
+	const O = '../lib/assets/one.png';
+	const D2 = '../../lib/assets/diag.png'; // the same link, from a note in archive/deep/
+	const O2 = '../../lib/assets/one.png';
+	const moved = async (name, body) => { put(rw, `in/${name}.md`, body); await moveIn(rw, `in/${name}.md`, 'archive/deep'); return readNote(rw, `archive/deep/${name}.md`); };
+	// the report's own scenario: a note moved a level deeper, its ../ link to a shared assets/ image re-pointed
+	{ const c = await moved('Plain', `before [x](${D}) middle ![y](<${O}>) [adj1](${D})[adj2](${D}) after [frag](${O}#sec)\nsecond line ![z](${D})\n`);
+		check('shape: `](dest)` and `](<dest>)` are re-pointed — two adjacent links each, the fragment and the angle form kept', c === `before [x](${D2}) middle ![y](<${O2}>) [adj1](${D2})[adj2](${D2}) after [frag](${O2}#sec)\nsecond line ![z](${D2})\n`, c); }
+	// THE REPLACEMENT IS LITERAL (sixth review): every occurrence of the exact text `](dest)`, the one inside another
+	// link's brackets included — the way v1.0.35's replaceAssetRef did it — and nothing else
+	{ put(rw, 'unit/assets/chart.png', 'C'); put(rw, 'unit/Sib.md', '![s](assets/chart.png)\n'); mkdirSync(join(rw, 'next'), { recursive: true });
+		put(rw, 'unit/A.md', '![real](assets/chart.png)\n[x](<outer![x](assets/chart.png)>)\n');
+		await moveIn(rw, 'unit/A.md', 'next');
+		check('literal: both occurrences of `](assets/chart.png)` are replaced — the one inside another link\'s brackets too (a single scan used to swallow the outer text and leave it as it was) — and nothing else changes', readNote(rw, 'next/A.md') === '![real](../unit/assets/chart.png)\n[x](<outer![x](../unit/assets/chart.png)>)\n', readNote(rw, 'next/A.md')); }
+	{ const c = await moved('Inner', `[x](foo![x](${D}))\n`);
+		check('literal: `[x](foo![x](dest))` — the destination is replaced, the text around it stays', c === `[x](foo![x](${D2}))\n`, c); }
+	{ const c = await moved('Twice', `a [1](${D}) b [2](${D})\nc [3](${D})\n`);
+		check('literal: one destination that occurs several times, on several lines, is replaced at each occurrence', c === `a [1](${D2}) b [2](${D2})\nc [3](${D2})\n`, c); }
+	// one destination the tail of another: `](assets/a.png)` and `](sub/assets/a.png)` are two, each with its own way back
+	{ mkdirSync(join(rw, 'in/sub/assets'), { recursive: true }); put(rw, 'in/assets/a.png', 'A'); put(rw, 'in/sub/assets/a.png', 'B');
+		put(rw, 'in/S1.md', '![s](assets/a.png)\n'); put(rw, 'in/sub/S2.md', '![s](assets/a.png)\n'); // both shared: they stay
+		put(rw, 'in/Suf.md', `[p](assets/a.png) [q](sub/assets/a.png)\n`);
+		await moveIn(rw, 'in/Suf.md', 'archive/deep');
+		check('literal: one destination that is the tail of another — `](assets/a.png)` and `](sub/assets/a.png)` — each gets its own way back', readNote(rw, 'archive/deep/Suf.md') === '[p](../../in/assets/a.png) [q](../../in/sub/assets/a.png)\n', readNote(rw, 'archive/deep/Suf.md')); }
+	// an angle destination with spaces inside, and the same destination written bare beside it: both forms are replaced, each in its own form
+	{ put(rw, 'lib/assets/two words.png', 'W');
+		const c = await moved('Spaces', `[y](<../lib/assets/two words.png>) and [a](<${O}>) [b](${O})\n`);
+		check('angle: a destination with spaces inside <…> is re-pointed in the <…> form; the same destination written bare beside it, in the bare form', c === `[y](<../../lib/assets/two words.png>) and [a](<${O2}>) [b](${O2})\n`, c); }
+	// THE EXISTING SEMANTIC, pinned: the result is the literal string replacement of `](dest)` — in a fence, in inline code, on
+	// a quote line, in an HTML comment, in the front matter, in a list item's code, on an indented and a tabbed line, in a
+	// tilde fence, on a definition line, behind an escaped bracket, and as an orphan `](dest)` that closed no bracket
+	{ const body = ['```md', `[fence](${D})`, '```', '', `\`[code](${D})\``, '', `> [quote](${D})`, '', `<!-- [comment](${D}) -->`, '', '---', `title: [front](${D})`, '---', '', `-     [list](${D})`, `1.     [ol](${D})`, `    [indent](${D})`, `\t[tab](${D})`, '~~~', `[tilde](${D})`, '~~~', '', `[ref]: [def](${D})`, `\\[esc](${D})`, `[x\\](${D})`, `orphan ](${D})`].join('\n') + '\n';
+		const c = await moved('Code', body);
+		check('existing semantic: the result is the literal replacement of `](dest)` wherever it stands — a fence, inline code, a quote line, an HTML comment, the front matter, a list item\'s code, an indented and a tabbed line, a tilde fence, a definition line, an escaped bracket, an orphan `](dest)` (the way v1.0.35 re-pointed a shared image)', c === body.split(`](${D})`).join(`](${D2})`), JSON.stringify(c)); }
+	// a titled link keeps its destination: `](dest "title")` does not contain the text `](dest)`. The link inside its title is
+	// text like any other and is replaced — the same semantic, said plainly
+	{ const body = [`[x](${D} "a title")`, `![x](${D} "title`, `![x](${D})`, `end")`, `[x]( ${D} )`, `[x](${D} (a(b)c))`, `[x]( ${D} "title"]`].join('\n') + '\n';
+		const c = await moved('Titled', body);
+		check('titled: a titled link keeps its destination (also one whose title runs over lines, and one written `]( dest "…`) — while the link spelled out inside a title is replaced like any text', c === body.split(`](${D})`).join(`](${D2})`), JSON.stringify(c)); }
+	// what is not re-pointed: nothing to point at, out of the scope
+	{ const c = await moved('Nope', '[broken](../lib/assets/missing.png)\n[n](../lib/Note.md)\n[d](../lib/manual.pdf)\n[p](../lib/pic-not-in-assets.png)\n[a](/abs/lib/assets/diag.png)\n[w](https://example.com/lib/assets/diag.png)\n');
+		check('leave: a broken link, a link to a note, to a document, to an image outside assets/, a root-absolute and a web link are left as written', c === '[broken](../lib/assets/missing.png)\n[n](../lib/Note.md)\n[d](../lib/manual.pdf)\n[p](../lib/pic-not-in-assets.png)\n[a](/abs/lib/assets/diag.png)\n[w](https://example.com/lib/assets/diag.png)\n', c); }
+	// a percent spelling names the file as literally written (ruled on): found, it is re-pointed in that spelling
+	{ const c = await moved('P', '[p](../lib/assets/pct%20shot.png)\n');
+		check('read: a percent spelling names the file as literally written — found, it is re-pointed in that same spelling and resolves (no encoding is made up)', c === '[p](../../lib/assets/pct%20shot.png)\n' && (await resolves(rw, 'archive/deep/P.md', '../../lib/assets/pct%20shot.png')) === join(rw, 'lib', 'assets', 'pct%20shot.png'), c); }
+	{ const c = await moved('PD', '[c](../lib/assets/my%20shot.png)\n');
+		check('read: … while only the decoded name existing is nothing to point at — the link stays as written', c === '[c](../lib/assets/my%20shot.png)\n', c); }
+	// a shared image of a literal name with a percent spelling stays, and the moved note's link to it is re-pointed (v2.0.1 restored)
+	put(rw, 'in/assets/my%20chart.png', 'PC');
+	put(rw, 'in/Sib.md', '![c](assets/my%20chart.png)\n');
+	put(rw, 'in/PC.md', '![c](assets/my%20chart.png)\n');
+	await moveIn(rw, 'in/PC.md', 'archive/deep');
+	{ const c = readNote(rw, 'archive/deep/PC.md');
+		check('read: a shared image literally called `my%20chart.png` stays where it is, and the link of the moved note to it is re-pointed in the same spelling and resolves (v2.0.1 behaviour restored)', has(rw, 'in/assets/my%20chart.png') && c === '![c](../../in/assets/my%20chart.png)\n' && (await resolves(rw, 'archive/deep/PC.md', '../../in/assets/my%20chart.png')) === join(rw, 'in', 'assets', 'my%20chart.png'), c); }
+	// …and an image such a link names, nobody else referencing it, still follows its note: the link needs no change for that
+	put(rw, 'in/assets/pct%20solo.png', 'PS');
+	{ const c = await moved('PX', '![p](assets/pct%20solo.png)\n');
+		check('read: an image whose name carries a percent spelling still follows an exclusive note (v2.0.1 behaviour kept), its link as written', has(rw, 'archive/deep/assets/pct%20solo.png') && !has(rw, 'in/assets/pct%20solo.png') && c === '![p](assets/pct%20solo.png)\n', c); }
+	// brackets in a folder's name: the angle form is re-pointed in the angle form; a bare destination holds no parenthesis, and
+	// is not re-spelled into one — it is left as written
+	{ put(rw, 'K.md', '[k](<./unit(1)/assets/pic.png>) [bare](unit(1)/assets/pic.png)\n'); await moveIn(rw, 'K.md', 'archive'); const k = readNote(rw, 'archive/K.md');
+		check('read: a way back through a folder with brackets is re-pointed in the <…> form, the one it was written in, and resolves; the bare spelling is left as written', k === '[k](<../unit(1)/assets/pic.png>) [bare](unit(1)/assets/pic.png)\n' && (await resolves(rw, 'archive/K.md', '<../unit(1)/assets/pic.png>')) === join(rw, 'unit(1)', 'assets', 'pic.png'), k); }
+	{ put(rw, 'K2.md', '[k](<unit(1)/assets/pic.png>)\n'); await moveIn(rw, 'K2.md', 'archive');
+		check('read: … an angle destination is re-pointed whatever letter follows the bracket — no tag is read into it', readNote(rw, 'archive/K2.md') === '[k](<../unit(1)/assets/pic.png>)\n', readNote(rw, 'archive/K2.md')); }
+	// the way back runs through a folder with `#`, `?`, or an entity-looking `&…;` in its name: such a path cannot be written as a
+	// destination, so the link stays as written rather than pointing somewhere else (the image is shared, so it does not follow)
+	for (const [folder, label, note] of [['section#1', '#', 'Hash'], ['q?dir', '?', 'Query'], ['amp&copy;dir', '&…;', 'Amp']]) { // one note name each: they all land in the root
+		put(rw, `${folder}/Sib.md`, '![s](assets/shot.png)\n');
+		put(rw, `${folder}/${note}.md`, '[x](assets/shot.png)\n');
+		r = await moveIn(rw, `${folder}/${note}.md`, '');
+		check(`read: a link whose way back runs through a folder named with ${label} is left as written (it was re-pointed, to be read as something else)`, r.status === 200 && readNote(rw, `${note}.md`) === '[x](assets/shot.png)\n' && has(rw, `${folder}/assets/shot.png`), `${r.status} ${r.text} ${readNote(rw, `${note}.md`)}`);
+	}
+	// DEL (U+007F) in a way back is as unwritable as the rest
+	{ const delDir = `del${String.fromCharCode(0x7f)}dir`; put(rw, `${delDir}/assets/shot.png`, 'S'); put(rw, `${delDir}/Sib.md`, '![s](assets/shot.png)\n'); put(rw, `${delDir}/D.md`, '[x](assets/shot.png)\n');
+		r = await moveIn(rw, `${delDir}/D.md`, '');
+		check('read: a way back through a folder whose name holds DEL is left as written (U+007F is unwritable too)', r.status === 200 && readNote(rw, 'D.md') === '[x](assets/shot.png)\n', `${r.status} ${readNote(rw, 'D.md')}`); }
+	rmSync(rw, { recursive: true, force: true });
+	// the caps hold per NOTE on both passes of a folder move: of four notes two are re-pointed and two are left — inside the
+	// folder (outward links) and outside it (links into the folder; that pass used to read a flat 2005)
+	const rcap = await library('dr-caps-');
+	mkdirSync(join(rcap, 'archive'), { recursive: true });
+	put(rcap, 'lib/assets/diag.png', 'D');
+	put(rcap, 'flat/plan.md', 'p\n');
+	for (const n of ['p1', 'p2', 'p3', 'p4']) put(rcap, `flat/${n}.md`, '[x](../lib/assets/diag.png)\n');
+	for (const n of ['o1', 'o2', 'o3', 'o4']) put(rcap, `${n}.md`, '[x](flat/plan.md)\n');
+	await withSeam('DOC_READER_REF_SCAN_NOTES', '2', async () => {
+		r = await postJson(`${ROUTE}/move`, { path: join(rcap, 'flat'), to: join(rcap, 'archive') });
+		const done = ['p1', 'p2', 'p3', 'p4'].filter((n) => readNote(rcap, `archive/flat/${n}.md`).includes('(../../lib/assets/diag.png)'));
+		const left = ['p1', 'p2', 'p3', 'p4'].filter((n) => readNote(rcap, `archive/flat/${n}.md`) === '[x](../lib/assets/diag.png)\n');
+		const into = ['o1', 'o2', 'o3', 'o4'].filter((n) => readNote(rcap, `${n}.md`) === '[x](archive/flat/plan.md)\n');
+		const intoLeft = ['o1', 'o2', 'o3', 'o4'].filter((n) => readNote(rcap, `${n}.md`) === '[x](flat/plan.md)\n');
+		check('caps (folder): with a cap of two notes a flat folder of four gets two outward links re-pointed and two left as written (all four were read)', r.status === 200 && done.length === 2 && left.length === 2, JSON.stringify([done, left]));
+		check('caps (folder): … and of four outside notes pointing into the folder two are re-pointed and two left (that pass used to read them all)', into.length === 2 && intoLeft.length === 2, JSON.stringify([into, intoLeft]));
+	});
+	rmSync(rcap, { recursive: true, force: true });
+
+	// ===== 7. a folder moved into a deeper place — a note of it that linked OUT is re-pointed to the file it always meant =====
+	const v = await library('dr-subtree-');
+	put(v, 'a/assets/x.png', 'X');
+	put(v, 'c/a/assets/x.png', 'a file that moves along\n');
+	put(v, 'c/a/N.md', '[x](../../a/assets/x.png)\n'); // → /a/assets/x.png: outside the folder
+	mkdirSync(join(v, 'c/b'), { recursive: true });
+	r = await postJson(`${ROUTE}/move`, { path: join(v, 'c/a'), to: join(v, 'c/b') });
+	check('folder (review): a note of the moved folder that linked out of it is re-pointed to the file it always meant (it became [x](x.png) — the same-named file that moved along)', r.status === 200 && readNote(v, 'c/b/a/N.md') === '[x](../../../a/assets/x.png)\n' && (await resolves(v, 'c/b/a/N.md', '../../../a/assets/x.png')) === join(v, 'a', 'assets', 'x.png'), readNote(v, 'c/b/a/N.md'));
+	rmSync(v, { recursive: true, force: true });
+
+	// ===== 8. a note outside the notes root: no library to ask, so the scan asks its own folder — the scope it always had; across
+	// the library boundary the scope follows the SOURCE note =====
+	const box = mkdtempSync(join(tmpdir(), 'dr-outside-lib-'));
+	const vault = join(box, 'vault');
+	const away = join(box, 'outside');
+	await postJson(`${ROUTE}/config`, { notesDir: vault });
+	mkdirSync(join(away, 'archive'), { recursive: true });
+	put(away, 'unit/assets/solo.png', 'S');
+	put(away, 'unit/Solo.md', '![s](assets/solo.png)\n');
+	r = await moveIn(away, 'unit/Solo.md', 'archive');
+	check('outside: a note outside the notes root still takes an image nobody else references along (every image was left behind)', r.status === 200 && has(away, 'archive/assets/solo.png') && !has(away, 'unit/assets/solo.png') && readNote(away, 'archive/Solo.md') === '![s](assets/solo.png)\n', r.text);
+	put(away, 'unit/assets/twin.png', 'T');
+	put(away, 'unit/T1.md', '![t](assets/twin.png)\n');
+	put(away, 'unit/T2.md', '![t](assets/twin.png)\n');
+	r = await moveIn(away, 'unit/T1.md', 'archive');
+	check('outside: … and leaves one its sibling still references where it is, linking back', r.status === 200 && has(away, 'unit/assets/twin.png') && !has(away, 'archive/assets/twin.png') && readNote(away, 'archive/T1.md') === '![t](../unit/assets/twin.png)\n', readNote(away, 'archive/T1.md'));
+	// leaving the library: judged by the whole library
+	put(vault, 'unit/assets/v.png', 'V');
+	put(vault, 'unit/V.md', '![v](assets/v.png)\n');
+	put(vault, 'elsewhere/E.md', '![v](../unit/assets/v.png)\n'); // a referrer the source folder does not hold
+	r = await postJson(`${ROUTE}/move`, { path: join(vault, 'unit/V.md'), to: join(away, 'archive') });
+	{ const c = readNote(away, 'archive/V.md'); const d = destOf(c, 'v');
+		check('boundary: a note LEAVING the library is judged by the whole library — the image a note elsewhere still references stays, and its link reaches it from outside', r.status === 200 && has(vault, 'unit/assets/v.png') && !has(away, 'archive/assets/v.png') && (await resolves(away, 'archive/V.md', d)) === join(vault, 'unit', 'assets', 'v.png'), c); }
+	// entering it: judged by the folder it came from
+	mkdirSync(join(vault, 'archive'), { recursive: true });
+	put(away, 'unit/assets/w.png', 'W');
+	put(away, 'unit/W.md', '![w](assets/w.png)\n');
+	put(away, 'unit/W2.md', '![w](assets/w.png)\n');
+	r = await postJson(`${ROUTE}/move`, { path: join(away, 'unit/W.md'), to: join(vault, 'archive') });
+	{ const c = readNote(vault, 'archive/W.md'); const d = destOf(c, 'w');
+		check('boundary: a note ENTERING the library is judged by the folder it came from — the image its sibling there still references stays, and its link reaches back into it', r.status === 200 && has(away, 'unit/assets/w.png') && !has(vault, 'archive/assets/w.png') && (await resolves(vault, 'archive/W.md', d)) === join(away, 'unit', 'assets', 'w.png'), c); }
+	rmSync(box, { recursive: true, force: true });
+	rmSync(rc, { recursive: true, force: true });
+	await postJson(`${ROUTE}/config`, { notesDir: notesDirBefore }); // the blocks below were written against the first library
+}
 // ---------- save ----------
 r = await postJson(`${ROUTE}/save`, { path: b, baseContent: 'WRONG', content: 'new' });
 check('save: three-way conflict 409', r.status === 409);

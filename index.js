@@ -2765,7 +2765,16 @@ async function handleNoteSave(ctx, req, res, runtime) {
  *  used to accept any md/txt on disk); the boundary is checked lexically
  *  first — so the answer does not reveal whether a path outside the root
  *  exists — and again on real paths after lstat, so a symlinked way in
- *  cannot reach past the root. */
+ *  cannot reach past the root.
+ *  v2.0.1: the OTHER rows the notes tree shows are deleted the same way — an
+ *  image directly inside a folder named assets/ (the only images it lists)
+ *  and a textual file that is not a md/txt note. They used to be refused with
+ *  403 although the tree gave them the same ✕ and the same multi-select as a
+ *  note. Unlike a note they do not vanish: macOS moves them to the Trash
+ *  (recoverable), other systems delete them outright; a move that fails is
+ *  reported and the file stays. Still refused: a hidden name or a hidden
+ *  folder on the way (the tree lists neither), an image outside assets/, and
+ *  every type the tree does not show. */
 async function handleDelete(ctx, req, res, runtime) {
   let body;
   try {
@@ -2828,7 +2837,37 @@ async function handleDelete(ctx, req, res, runtime) {
     return res.end(okPayload);
   }
   const ext = extensionOf(file);
-  if (ext !== '.md' && ext !== '.txt') return fail(res, 403, 'only note files (md/txt) or folders can be deleted here');
+  const isNote = ext === '.md' || ext === '.txt';
+  if (!isNote) {
+    // v2.0.1: the other rows the notes tree shows — an image directly inside a folder named assets/ (the
+    // only images it lists) and a textual file that is not a md/txt note. The tree gave them the same ✕ and
+    // the same multi-select as a note, but this endpoint answered 403 for every one of them (six leftover
+    // images selected: six "only note files" refusals), and the orphan cleanup below never reaches an image
+    // whose reference left its note before the note did. The scope is what the tree shows, no more: a hidden
+    // name, a hidden folder on the way (the tree lists neither: .dsh-order.json is the plugin's own, and an
+    // Obsidian vault keeps its settings under .obsidian/), an image outside assets/ and every type the tree
+    // does not show are refused. Judged on the file's own name, type and folder — a note keeps its older rule.
+    const shown = relative(root, file).split('/').every((seg) => !seg.startsWith('.'))
+      && ((IMAGES.has(ext) && basename(dirname(file)) === 'assets') || TEXTUAL.has(ext));
+    if (!shown) return fail(res, 403, 'only notes, images inside an assets folder or folders can be deleted here');
+    if (!info.isFile() || info.isSymbolicLink()) return fail(res, 403, 'not a regular file');
+    // Under the file's lock like a note's unlink: a save in flight of an editable file must not land behind it
+    const gone = await withFileLock(file, () => trashFileDetailed(file));
+    // A move that failed is REPORTED and the file stays — it was promised as recoverable, so it is never unlinked in its place
+    if (!gone.ok) return fail(res, 500, `cannot delete ${basename(file)}: ${gone.error?.code ?? gone.error?.message ?? 'it did not leave its folder'}`);
+    runtime?.clearDirty?.(file); // a textual file carries a draft mark like a note
+    invalidateWikiIndex(); // no embed / backlink answer from an index that still has it
+    await orderRemove(dirname(file), basename(file));
+    // drop it from the host-side recent list (/doc command) when present — an image opened from the tree is a recent document too
+    try {
+      const before = runtime.state.recent.length;
+      runtime.state.recent = runtime.state.recent.filter((e) => e.path !== file);
+      if (runtime.state.recent.length !== before) runtime.persistRecent();
+    } catch { /* runtime optional in tests */ }
+    const shownPayload = JSON.stringify({ ok: true, trashed: gone.trashed });
+    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+    return res.end(shownPayload);
+  }
   if (!info.isFile() || info.isSymbolicLink()) return fail(res, 403, 'not a regular file');
   const content = await withFileLock(file, async () => { const c = await readFile(file, 'utf8').catch(() => ''); await unlink(file); return c; }); // v1.0.129: read and delete under the file's lock — a save in flight resurrected the deleted note
   runtime?.clearDirty?.(file); // v1.0.104: the note is gone, so is its draft mark
@@ -2837,14 +2876,23 @@ async function handleDelete(ctx, req, res, runtime) {
   // orphan cleanup (confirmed 2026-11-20): assets referenced ONLY by the
   // deleted note leave the tree — macOS Trash, direct delete elsewhere
   let cleaned = 0;
+  let scan = null; // what the scan read — reported only with the DOC_READER_SCAN_STATS test seam
   try {
+    // v2.0.2: WHICH images may leave is what it was — those of the note's own assets/ folder, linked as
+    // assets/<name> — but "does anybody else use it" is now answered over the WHOLE library (scanNotes /
+    // markReferencedBy). It used to be the notes of the same folder only, so a note that had moved away —
+    // linking this image as ../folder/assets/x.png — could not protect it: the image was trashed under it
+    // and its link went 404. Better to keep one image too many: a scan that did not see every note answers
+    // "not sure", and nothing is cleaned.
+    const wanted = [];
     for (const name of collectAssetRefs(content)) {
       const img = join(dirname(file), 'assets', name);
-      const imgInfo = await lstat(img).catch(() => null);
-      if (!imgInfo || !imgInfo.isFile()) continue;
-      const siblings = await listSiblingNoteTexts(dirname(file));
-      if (siblings.some((x) => x.content.includes(`assets/${name}`))) continue;
-      if (await trashFile(img)) cleaned += 1;
+      const info = await lstat(img).catch(() => null);
+      if (info?.isFile()) wanted.push({ img, ...wantedOf(img) });
+    }
+    if (wanted.length > 0) {
+      scan = await scanNotes(root, { visit: (p, note) => !markReferencedBy(wanted, note) });
+      if (scan.complete) for (const w of wanted) { if (!w.referenced && await trashFile(w.img)) cleaned += 1; }
     }
   } catch { /* best effort */ }
   // drop it from the host-side recent list (/doc command) when present
@@ -2853,7 +2901,7 @@ async function handleDelete(ctx, req, res, runtime) {
     runtime.state.recent = runtime.state.recent.filter((e) => e.path !== file);
     if (runtime.state.recent.length !== before) runtime.persistRecent();
   } catch { /* runtime optional in tests */ }
-  const payload = JSON.stringify({ ok: true, cleaned });
+  const payload = JSON.stringify({ ok: true, cleaned, ...(scan && process.env.DOC_READER_SCAN_STATS ? { scan: { complete: scan.complete, notes: scan.notes, bytes: scan.bytes } } : {}) }); // DOC_READER_SCAN_STATS: a test seam, the suite reads what the scan read
   res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
   res.end(payload);
 }
@@ -2879,27 +2927,282 @@ function collectAssetRefs(content) {
   return [...names];
 }
 
-function replaceAssetRef(content, name, newDest) {
-  return content.split(`](assets/${name})`).join(`](${newDest})`);
+// ---------- who still references a file (v2.0.2) ----------
+// The cleanup and the move both asked the note's OWN folder who else links an image (a same-folder,
+// non-recursive read of md/txt). A note that had moved away links its image as `../unit/assets/chart.png`,
+// which that folder never holds: deleting the note left beside the image trashed the image the moved note
+// still shows. One scan answers the question now: over the whole library for a note inside it, and over the
+// note's own folder for a note outside it (there is no library to ask there — the scope it always had).
+//
+// The question is only ever asked whether to KEEP an image, and the answer is ONE rule, conservative by
+// construction (markReferencedBy): the image's FILE NAME appears anywhere in a note's text — the note
+// decoded the lossy way, stripped of all whitespace, line breaks included, folded in case and Unicode
+// form. Whatever way a reference is written it has to spell the name out somewhere, and one reference too
+// many only keeps one image too many.
+//
+// The lossy decoding (lossyReading) knows the ways a name is spelled in a library: HTML entities (numeric
+// ones with or without their semicolon, the common named ones), percent escapes, backslash escapes and the
+// JSON / JS escapes (`\uXXXX`, `\u{…}`, `\xXX` — an Obsidian .canvas file is JSON). It is not asked to be
+// complete: what is LEFT OVER after it — `&#`, an `&` before letters, a backslash before a printable
+// character — is a doubt, and a note in doubt counts as referencing everything (third review; two rounds
+// of matching link destinations against CommonMark had found a new spelling each time before that).
+//
+// What is read: every type the notes tree, the search and the reader open as TEXT (TEXTUAL, html / htm,
+// and .canvas), hidden entries included. Two things are not: a binary document (it is not text, and read
+// as text it would count as referencing everything) and the plugin's own .dsh-order.json (it LISTS names by
+// design — an image dragged in the tree lands in it — and a listing is no reference). A file that is not
+// UTF-8 is read one byte a character: an ASCII name is spelled alike in every single-byte encoding, so a
+// GBK csv no longer switches the whole cleanup off; a name outside ASCII cannot be looked for in bytes of
+// an unknown encoding, and for such an image any such file counts as referencing.
+//
+// The scan's bounds are those of the notes search and of the folder propagation (depth 6, 2000 notes) and
+// a byte budget; past them, or when a folder cannot be listed or a file looked at, the answer is "not sure"
+// — the callers then keep the image (delete) or leave it in place (move). Nothing here is ever opened that
+// is not a regular file: a FIFO named like a note hung the propagation (v1.0.129).
+
+/** What one reference scan may read in total. The notes are held one at a time; this bounds the time. */
+const REF_SCAN_MAX_BYTES = 64 * 1024 * 1024;
+
+/** The types a reference is looked for in: what TEXTUAL holds, html / htm, and Obsidian's .canvas. */
+const SCAN_TEXT_EXT = new Set([...TEXTUAL, '.html', '.htm', '.canvas']);
+
+/** A whole number from the environment (a test seam), else the default. */
+function scanLimit(raw, fallback) {
+  if (!raw?.trim()) return fallback;
+  const value = Number(raw);
+  return Number.isInteger(value) && value >= 0 ? value : fallback;
 }
 
-/** Read every md/txt sibling in a directory (non-recursive, best effort). */
-async function listSiblingNoteTexts(dir) {
-  const { readdir, readFile: rf } = await import('node:fs/promises');
-  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
-  const out = [];
-  for (const ent of entries) {
-    if (!ent.isFile() || !/\.(md|txt)$/i.test(ent.name)) continue;
-    const content = await rf(join(dir, ent.name), 'utf8').catch(() => null);
-    if (content !== null) out.push({ path: join(dir, ent.name), content });
+/** The bounds of the reference scan, read per scan. DOC_READER_REF_SCAN_DEPTH, DOC_READER_REF_SCAN_NOTES and
+ *  DOC_READER_REF_SCAN_BYTES are test seams (the suite shrinks them to reach "not sure"). */
+function refScanLimits() {
+  return {
+    depth: scanLimit(process.env.DOC_READER_REF_SCAN_DEPTH, NOTES_SEARCH_MAX_DEPTH),
+    notes: scanLimit(process.env.DOC_READER_REF_SCAN_NOTES, NOTES_SEARCH_MAX_FILES),
+    bytes: scanLimit(process.env.DOC_READER_REF_SCAN_BYTES, REF_SCAN_MAX_BYTES),
+  };
+}
+
+/** The key two paths are compared by for "is this the same file": without case and in one Unicode
+ *  form, as a macOS volume reads them. */
+function pathKey(pth) {
+  try { return normalize(pth).normalize('NFC').toLowerCase(); } catch { return pth; }
+}
+
+const foldName = (name) => { try { return name.normalize('NFC').toLowerCase(); } catch { return name.toLowerCase(); } };
+
+/** The named HTML entities that spell a character a file name can hold, and the XML ones. A name outside
+ *  this table is a doubt — and so is a named entity without its semicolon (only a few legacy ones may omit
+ *  it in HTML), which stays as written and trips the leftover `&`. */
+const NAMED_ENTITIES = Object.freeze({
+  amp: '&', AMP: '&', lt: '<', LT: '<', gt: '>', GT: '>', quot: '"', QUOT: '"', apos: "'", nbsp: '\u00a0', NonBreakingSpace: '\u00a0',
+  excl: '!', num: '#', dollar: '$', percnt: '%', lpar: '(', rpar: ')', ast: '*', midast: '*', plus: '+', comma: ',', period: '.', sol: '/',
+  colon: ':', semi: ';', quest: '?', commat: '@', lsqb: '[', lbrack: '[', bsol: '\\', rsqb: ']', rbrack: ']', Hat: '^', lowbar: '_', UnderBar: '_',
+  grave: '`', DiacriticalGrave: '`', lcub: '{', lbrace: '{', verbar: '|', vert: '|', VerticalLine: '|', rcub: '}', rbrace: '}', equals: '=',
+  Tab: '\t', NewLine: '\n', fjlig: 'fj', // the one named entity that spells ASCII letters (fj)
+});
+
+/** Paths are compared by the folded key only where the volume ignores case (darwin, win32); elsewhere a difference
+ *  in case is a different file. */
+const FOLDED_KEYS = process.platform === 'darwin' || process.platform === 'win32';
+
+const isCodePoint = (code) => Number.isSafeInteger(code) && code > 0 && code <= 0x10ffff && !(code >= 0xd800 && code <= 0xdfff);
+
+/** What HTML reads for the numeric entities 0x80–0x9F — the Windows-1252 page, not the control range (fourth review:
+ *  `&#128;` names €, and an image called `€.png` was taken for unreferenced). The five that map to nothing in HTML
+ *  (0x81, 0x8D, 0x8F, 0x90, 0x9D) are a doubt. */
+const WIN1252 = Object.freeze({ 0x80: '€', 0x82: '‚', 0x83: 'ƒ', 0x84: '„', 0x85: '…', 0x86: '†', 0x87: '‡', 0x88: 'ˆ', 0x89: '‰', 0x8a: 'Š', 0x8b: '‹', 0x8c: 'Œ', 0x8e: 'Ž', 0x91: '‘', 0x92: '’', 0x93: '“', 0x94: '”', 0x95: '•', 0x96: '–', 0x97: '—', 0x98: '˜', 0x99: '™', 0x9a: 'š', 0x9b: '›', 0x9c: 'œ', 0x9e: 'ž', 0x9f: 'Ÿ' });
+
+/** Numeric (decimal, hex) and the common named HTML entities, as a browser reads them. A NUMERIC one is
+ *  decoded with or without its semicolon, leading zeros and all (review: `char&#116.png` and
+ *  `&#0000000000116;` were missed); a named one needs its semicolon. `unknown` is true when an entity
+ *  appeared that is not decoded here — the caller takes the whole text as unsure. */
+function decodePathEntities(raw) {
+  if (!raw.includes('&')) return { text: raw, unknown: false };
+  let unknown = false;
+  const text = raw.replace(/&(?:#0*([0-9]{1,14});?|#[xX]0*([0-9a-fA-F]{1,12});?|([a-zA-Z][a-zA-Z0-9]{1,47});)/gu, (whole, dec, hex, named) => {
+    if (named !== undefined) {
+      const hit = Object.hasOwn(NAMED_ENTITIES, named) ? NAMED_ENTITIES[named] : undefined;
+      if (hit === undefined) unknown = true;
+      return hit ?? whole;
+    }
+    const code = dec !== undefined ? Number(dec) : parseInt(hex, 16);
+    if (!isCodePoint(code)) { unknown = true; return whole; }
+    if (code >= 0x80 && code <= 0x9f) { // the Windows-1252 page: HTML maps these, it does not read them as controls
+      const hit = Object.hasOwn(WIN1252, code) ? WIN1252[code] : undefined;
+      if (hit === undefined) { unknown = true; return whole; }
+      return hit;
+    }
+    return String.fromCodePoint(code);
+  });
+  return { text, unknown };
+}
+
+/** The percent escapes of a text, run by run (a maximal `%XX%XX…`). A run that is valid UTF-8 is decoded as a whole.
+ *  One that is not holds the bytes of ANOTHER encoding (`%D6%D0` is 中 in GBK): it is decoded one byte a character
+ *  instead — sixth review: left as it was, the ASCII name spelled in the same run never read out (a GBK folder name and
+ *  an ASCII file name make ONE maximal run, and it stayed one undecodable string) — and the run is marked `foreign`:
+ *  from another encoding. `foreign` too when a run decodes to a character outside ASCII: it may be a name spelled in
+ *  another encoding (`%CD%BC` is 图 in GBK, and happens to decode to `ͼ`), which no leftover check can tell. A doubt for
+ *  a name outside ASCII; an ASCII name reads out either way. */
+function decodePercentRuns(raw) {
+  let foreign = false;
+  const text = raw.replace(/(?:%[0-9a-fA-F]{2})+/gu, (run) => {
+    try { const decoded = decodeURIComponent(run); if (/[^\u0000-\u007f]/u.test(decoded)) foreign = true; return decoded; } catch {
+      foreign = true;
+      return run.replace(/%([0-9a-fA-F]{2})/gu, (_whole, hex) => String.fromCharCode(parseInt(hex, 16))); // one byte a character: `%63` reads `c`
+    }
+  });
+  return { text, foreign };
+}
+
+/** The backslash escapes of a text: before ASCII punctuation the punctuation itself (CommonMark —
+ *  `chart\.png` names `chart.png`), the control escapes of JSON (`\n`, `\t`…), and the character escapes
+ *  of JSON / JS / Python-like notations — `\uXXXX`, a surrogate pair, `\u{…}`, `\xXX`. `unknown` is true
+ *  when a value stands for no character (a lone surrogate, a code point out of range). */
+function decodeBackslashEscapes(raw) {
+  if (!raw.includes('\\')) return { text: raw, unknown: false };
+  let unknown = false;
+  const text = raw
+    .replace(/\\u\{0*([0-9a-fA-F]{1,6})\}/gu, (whole, hex) => { const code = parseInt(hex, 16); if (!isCodePoint(code)) { unknown = true; return whole; } return String.fromCodePoint(code); })
+    .replace(/\\u([dD][89abAB][0-9a-fA-F]{2})\\u([dD][c-fC-F][0-9a-fA-F]{2})/gu, (_whole, high, low) => String.fromCodePoint(0x10000 + ((parseInt(high, 16) & 0x3ff) << 10) + (parseInt(low, 16) & 0x3ff)))
+    .replace(/\\u([0-9a-fA-F]{4})/gu, (whole, hex) => { const unit = parseInt(hex, 16); if (unit >= 0xd800 && unit <= 0xdfff) { unknown = true; return whole; } return String.fromCharCode(unit); })
+    .replace(/\\x([0-9a-fA-F]{2})/gu, (_whole, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/\\([!-/:-@[-`{-~])/gu, '$1')
+    .replace(/\\([nrtbfv0])/gu, (_whole, c) => ({ n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', 0: '\u0000' })[c]);
+  return { text, unknown };
+}
+
+/** A text as a reader may have spelled a file name in it — LOSSY, and on purpose: its HTML entities, its
+ *  percent escapes and its backslash escapes decoded (three rounds over, for a name encoded twice), every
+ *  whitespace, line break and control character removed (C1 included), its format characters (a zero-width space, a soft hyphen) dropped as
+ *  well, folded in case and Unicode form.
+ *  `entityUnknown`: an entity appeared that is decoded by nobody — well formed, and so no artefact of another
+ *  encoding (`&`, `;` and a following letter are no trail byte in GBK / Big5 / Shift-JIS): it can spell an ASCII
+ *  name (`&fjlig;` is `fj`), and counts as a doubt even in the bytes of an unknown encoding.
+ *  `uncertain`: an escape could not be read — an entity outside the tables, a code point that is none, a percent run that
+ *  decodes to nothing or to something outside ASCII (`foreign`) — or, the leftover check (third review), the text still holds
+ *  `&#`, an `&` before letters, or a backslash before a printable character: something in it is spelled in
+ *  a way this does not know, and a doubt counts as a reference. */
+function lossyReading(raw) {
+  let text = raw;
+  let uncertain = false;
+  let entityUnknown = false; // a well-formed entity nobody decodes
+  let foreign = false; // a percent run decoded to something outside ASCII: maybe a name in another encoding
+  for (let round = 0; round < 3; round += 1) {
+    const before = text;
+    if (text.includes('&')) { const entities = decodePathEntities(text); text = entities.text; if (entities.unknown) { uncertain = true; entityUnknown = true; } }
+    if (text.includes('%')) { const percent = decodePercentRuns(text); text = percent.text; if (percent.foreign) foreign = true; }
+    if (text.includes('\\')) { const escapes = decodeBackslashEscapes(text); text = escapes.text; if (escapes.unknown) uncertain = true; }
+    if (text === before) break;
   }
-  return out;
+  if (text.includes('&#') || /&[a-zA-Z]/u.test(text) || /\\[ -~]/u.test(text)) uncertain = true; // the leftover check
+  return { text: foldName(text.replace(/[\s\u0000-\u001f\u007f-\u009f\p{Cf}]+/gu, '')), uncertain, entityUnknown, foreign }; // the C1 range (U+0080–U+009F) goes with the controls: a name is not spelled with them
+}
+
+/** What the scan is asked about one file: its folded key, its name read the lossy way, and whether that
+ *  name is plain ASCII — a name every single-byte encoding spells alike. */
+function wantedOf(file) {
+  const name = lossyReading(basename(file)).text;
+  return { key: pathKey(file), name, ascii: /^[\x00-\x7f]*$/u.test(name), referenced: false };
+}
+
+/** The one rule of the protection (v2.0.2, third review): marks every file of `wanted` (wantedOf) whose
+ *  NAME — read the same lossy way — appears anywhere in this note's text. The note is `{ text, latin1 }`:
+ *  a UTF-8 text, or — for a file that is not UTF-8 — its bytes read one byte a character, which leaves an
+ *  ASCII name spelled alike (GBK, Big5, Shift-JIS, Latin-1…); a UTF-16 note's NUL between its characters
+ *  is dropped by the scan. A name outside ASCII cannot be looked for in bytes of an unknown encoding: for
+ *  such an image any file that is not UTF-8 counts as referencing (the follow-up to the third review — until then ONE such file
+ *  in a library switched the whole cleanup off, and a GBK csv is common in a Chinese one).
+ *  A UTF-8 note in doubt (`uncertain`) counts as referencing everything. For the bytes of an unknown
+ *  encoding the doubt is not read — in them a second byte of a double-byte character can pose as a
+ *  backslash, and `R&D` in a GBK csv must not switch the cleanup off again; an ASCII name cannot be hidden
+ *  by what the doubt stands for — EXCEPT an entity nobody decodes: well formed, it is no artefact of the
+ *  encoding (fifth review: `&fjlig;` in a GBK page spelled an ASCII name) — and a percent run that decoded
+ *  outside ASCII is a doubt for a name outside ASCII only:
+ *  it may be that name in another encoding. A note that cannot be read may reference anything: everything is marked.
+ *  Returns false once all of them are marked — the scan has nothing more to learn and stops. */
+function markReferencedBy(wanted, note) {
+  const text = typeof note?.text === 'string' ? note.text : null;
+  const raw = typeof note?.latin1 === 'string' ? note.latin1 : null;
+  if (text === null && raw === null) { for (const w of wanted) w.referenced = true; return false; }
+  const read = lossyReading(text ?? raw);
+  let open = false;
+  for (const w of wanted) {
+    if (!w.referenced) {
+      const doubt = text !== null ? read.uncertain || (read.foreign && !w.ascii) : !w.ascii || read.entityUnknown; // bytes of an unknown encoding: no ASCII name hides behind a leftover (a trail byte can pose as a backslash), but behind an entity nobody decodes one can
+      if (doubt || read.text.includes(w.name)) w.referenced = true;
+    }
+    if (!w.referenced) open = true;
+  }
+  return open;
+}
+
+/** The bytes of a note as readUtf8Note decodes them: strict UTF-8 (a BOM kept as U+FEFF), `false` when the
+ *  file is not UTF-8. */
+function decodeUtf8Note(buf) {
+  try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buf); } catch { return false; }
+}
+
+/** Reads every text note under `dir` — or, with `recursive` false, in `dir` itself — one at a time and
+ *  hands each to `visit(path, note)` — `{ text, latin1 }`: the UTF-8 text, or, for a file that is not
+ *  UTF-8, its bytes read one byte a character (`latin1`; a UTF-16 NUL dropped), both null when it cannot be
+ *  read (markReferencedBy reads it). A UTF-16 file without a BOM passes as UTF-8 (a NUL is valid): a text
+ *  that holds a NUL takes the byte road too. The notes are not kept: one is in memory at a time, and
+ *  `visit` returning true ends the scan — in a subfolder as well — when nothing more is to be learned.
+ *  `exclude` is the note the question is asked FOR (the one being moved): it is excluded by its exact
+ *  path, and only on a volume that ignores case (darwin, win32) by the folded key as well — on a
+ *  case-sensitive one `next/a.md` is another note than the moved `next/A.md`.
+ *  `complete` is false when a bound stopped the scan (depth, count, the bytes read), when a folder could
+ *  not be listed or a file looked at. Symbolic links, the plugin's own .dsh-order.json and everything that
+ *  is not a regular file are skipped — hidden entries are read — and a file is looked at (its size)
+ *  before it is read: one too big for what is left of the byte budget is not read at all. */
+async function scanNotes(dir, { recursive = true, exclude = null, visit }) {
+  const { readdir: rd, readFile: rbf, stat: st } = await import('node:fs/promises');
+  const limits = refScanLimits();
+  const foldKey = exclude !== null && (process.platform === 'darwin' || process.platform === 'win32') ? pathKey(exclude) : null;
+  let complete = true;
+  let settled = false; // the visit ended the scan: nothing more to learn
+  let count = 0;
+  let bytes = 0;
+  const walk = async (d, depth) => {
+    if (!complete || settled) return;
+    if (depth > limits.depth || count >= limits.notes) { complete = false; return; } // a bound: what lies here was not seen
+    const entries = await rd(d, { withFileTypes: true }).catch(() => null);
+    if (!entries) { complete = false; return; }
+    for (const ent of entries) {
+      if (!complete || settled) return;
+      if (ent.isSymbolicLink()) continue; // not followed
+      const p = join(d, ent.name);
+      if (ent.isDirectory()) { if (recursive) await walk(p, depth + 1); continue; }
+      if (!SCAN_TEXT_EXT.has(extensionOf(ent.name))) continue;
+      if (ent.name === ORDER_FILE) continue; // the plugin's own bookkeeping lists names by design: a listing is no reference
+      const info = await st(p).catch(() => null);
+      if (!info) { complete = false; return; } // it cannot be looked at (a folder that may be listed but not entered): not sure
+      if (!info.isFile()) continue; // a FIFO, a socket, a device is never opened
+      if (exclude !== null && (p === exclude || (foldKey !== null && pathKey(p) === foldKey))) continue;
+      if (count >= limits.notes) { complete = false; return; }
+      count += 1;
+      if (bytes + info.size > limits.bytes) { complete = false; return; } // too big for what is left: not read at all
+      const buf = await rbf(p).catch(() => null);
+      if (buf !== null) bytes += buf.length;
+      const text = buf === null ? null : decodeUtf8Note(buf);
+      const note = typeof text === 'string' && !text.includes('\u0000')
+        ? { text, latin1: null }
+        : buf !== null ? { text: null, latin1: buf.toString('latin1').replace(/\u0000/gu, '') } : { text: null, latin1: null }; // not UTF-8 (or a NUL inside): one byte a character, a UTF-16 NUL dropped
+      if (visit(p, note) === true) { settled = true; return; }
+    }
+  };
+  await walk(dir, 0);
+  return { complete, notes: count, bytes };
 }
 
 /** Move a file to the OS trash on macOS (collision-suffixed); delete it
- *  outright elsewhere. DOC_READER_TRASH is the test seam. Returns whether the
- *  file left the notes tree. */
-async function trashFile(file) {
+ *  outright elsewhere. DOC_READER_TRASH is the test seam. Returns how it went:
+ *  { ok, trashed, error } — ok says whether the file left the notes tree,
+ *  trashed whether it can still be recovered (the OS trash; macOS only), and
+ *  error is what a failed move or unlink threw (v2.0.1: /delete reports it). */
+async function trashFileDetailed(file) {
   const { rename, unlink } = await import('node:fs/promises');
   try {
     if (process.platform === 'darwin') {
@@ -2910,78 +3213,288 @@ async function trashFile(file) {
         dest = join(trashDir, `${m?.[1] ?? basename(file)}-${Date.now()}${m?.[2] ?? ''}`);
       }
       await rename(file, dest);
-    } else {
-      await unlink(file);
+      return { ok: true, trashed: true, error: null };
     }
-    return true;
-  } catch {
-    return false;
+    await unlink(file);
+    return { ok: true, trashed: false, error: null };
+  } catch (error) {
+    return { ok: false, trashed: false, error };
   }
+}
+
+/** trashFile as its callers read it: whether the file left the notes tree. */
+async function trashFile(file) {
+  return (await trashFileDetailed(file)).ok;
 }
 
 function isRelativeRef(dest) {
   return !dest.startsWith('/') && !/^(https?:|mailto:|data:|#)/i.test(dest);
 }
 
+/** Not a path beside the note: a URL of any scheme (https:, mailto:, obsidian:…), a root-absolute `/x`, a
+ *  bare `#fragment`, anything with a control character or a backslash. */
+function isBesideNote(dest) {
+  return dest !== '' && !dest.startsWith('/') && !/^[a-z][a-z0-9+.-]*:/iu.test(dest) && !/[\u0000-\u001f\\]/u.test(dest);
+}
+
+/** The file and the part after it: `note.md#sec` → `note.md` + `#sec`. */
+function splitLinkDest(dest) {
+  const at = dest.search(/[?#]/u);
+  return at < 0 ? { path: dest, suffix: '' } : { path: dest.slice(0, at), suffix: dest.slice(at) };
+}
+
+/** A path that cannot be written as a link destination without being read as something else: an entity
+ *  (`&…;`), a fragment or a query (`#`, `?`), a bracket, a backtick, a backslash, a control character, DEL.
+ *  A link whose way back holds one of them is left as written — broken or not, never pointing elsewhere. */
+const UNWRITABLE_DEST = /[&#?<>`\\\u0000-\u001f\u007f]/u;
+
+// ---- the link rewriting of a move (v2.0.2, fifth review): exact string replacement ----
+// It reads no context at all. The text `](dest)` / `](<dest>)` is replaced wherever it stands in the note,
+// the way the shared images of v1.0.35 were always re-pointed (replaceAssetRef): a code sample that
+// spells the link out letter for letter is replaced too, and so is a link inside a title. A titled link
+// is not — its destination is followed by a space, so the text `](dest)` does not occur in it — and may
+// need a hand after the move. Six rounds of reading Markdown context (link ends, code spans, comments,
+// fences, front matter, bracket counts, a whole-note precheck) each left a construct that was rewritten
+// wrongly: deciding what a line IS does not converge, and this plugin never needed it to.
+
+/** The destinations as written in a note, for the ASSET links of a move. In angle brackets: the whole inner path,
+ *  spaces included. Bare: no whole link is matched — `[x](<outer![x](assets/chart.png)>)` used to be swallowed as one
+ *  destination, and the inner link stayed as it was where v1.0.35's replaceAssetRef re-pointed both (sixth review).
+ *  What is looked for instead is a path fragment — `[^\s()]*assets/[^\s()/]+`, e.g. `assets/chart.png` or
+ *  `../unit/assets/chart.png` — which then has to stand as `](fragment)` in the text. */
+const ANGLE_DEST = /\]\(<([^<>\n]*)>\)/gu;
+const ASSET_FRAGMENT = /[^\s()]*assets\/[^\s()/]+/gu;
+/** Every destination as written, for the links INTO a moved folder (not only assets/ images). */
+const ANY_DEST = /\]\((<[^<>\n]*>|[^)\s]+)\)/gu;
+
+/** Is this line code as a BLOCK … (existing inCodeBlock doc — kept verbatim) */
+
+/** Is this line code as a BLOCK — the opening, the inside or the closing line of a ``` / ~~~ fence
+ *  (indented up to three spaces), or a line of an indented code block? `state` ({ fence, indented,
+ *  prevBlank }) is carried from line to line and updated here; this is the reading of v1.0.104 and the
+ *  WIKI INDEX's (walkProseLines): a link on such a line is no backlink and a rename leaves it. The link
+ *  rewriting of a move does not use it any more (it replaces exact text and reads no context).
+ *  KNOWN IMPRECISION of the wiki index, accepted as a boundary (v2.0.2 review, ruled on — not a defect):
+ *  a paragraph line indented by four spaces after a blank line (the continuation of a list item) reads as
+ *  an indented code block here, so a wikilink on it is not followed by a rename. Telling it from code
+ *  takes a block-level parse of the note. */
+function inCodeBlock(line, blank, state) {
+  const open = /^ {0,3}(`{3,}|~{3,})/u.exec(line);
+  if (state.fence) {
+    if (open && open[1][0] === state.fence.char && open[1].length >= state.fence.len && line.slice(open[0].length).trim() === '') state.fence = null;
+    return true;
+  }
+  if (open) { state.fence = { char: open[1][0], len: open[1].length }; return true; }
+  const indent4 = /^(\t| {4})/u.test(line);
+  if (state.indented ? blank || indent4 : state.prevBlank && !blank && indent4) { state.indented = true; return true; }
+  state.indented = false;
+  return false;
+}
+
+/** The link rewriting of a move, in two steps — a LITERAL string replacement, the way v1.0.35's replaceAssetRef did
+ *  it for the shared images of a folder. No line is read as code, a quote, a comment or a title.
+ *  1. Candidates: every destination written in `content` (ANGLE_DEST / ASSET_FRAGMENT for the asset links of a move,
+ *     ANY_DEST for the links into a moved folder) goes to `map(destination, { angled })`, once per distinct one.
+ *  2. Replacement: for each one `map` answers with a new spelling, EVERY occurrence of the exact text `](old)`
+ *     (`](<old>)` in the angle form) in the whole note becomes `](new)` — at one pass, so an occurrence is visited once
+ *     and what replaced it is not read again as an old destination (sixth review: a single scan that matched whole links
+ *     left the link inside `[x](<outer![x](assets/chart.png)>)` as it was). */
+async function rewriteLinkDestinations(content, map, { assetLinks = true } = {}) {
+  if (typeof content !== 'string' || !content.includes('](')) return content;
+  const olds = new Map(); // a destination as framed in the text (`dest` or `<dest>`) → angled?
+  if (assetLinks) {
+    for (const m of content.matchAll(ANGLE_DEST)) olds.set(`<${m[1]}>`, true);
+    for (const m of content.matchAll(ASSET_FRAGMENT)) { const framed = m[0]; if (!olds.has(framed) && content.includes(`](${framed})`)) olds.set(framed, false); }
+  } else {
+    for (const m of content.matchAll(ANY_DEST)) { const framed = m[1]; const angled = framed.length > 1 && framed.startsWith('<') && framed.endsWith('>'); olds.set(framed, angled); }
+  }
+  const swaps = new Map(); // the exact text `](old)` → what replaces it, wherever it stands
+  for (const [framed, angled] of olds) {
+    const dest = angled ? framed.slice(1, -1) : framed;
+    const next = await map(dest, { angled });
+    if (typeof next === 'string' && next !== dest) swaps.set(`](${framed})`, `](${next})`);
+  }
+  if (swaps.size === 0) return content;
+  const pattern = [...swaps.keys()].sort((a, b) => b.length - a.length).map((text) => text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')).join('|'); // the longest first; one pass
+  return content.replace(new RegExp(pattern, 'gu'), (whole) => swaps.get(whole));
+}
+
+/** What a move re-points (v2.0.2, third review): a relative link to an image directly inside a folder
+ *  named `assets` — the link the plugin itself writes (v1.0.35, /upload), and the one the report was about
+ *  (`../unit/assets/chart.png`, moved a level deeper). Every other link is left as written, as v2.0.1 left
+ *  it: a link to a note, to a document, to an image outside assets/. */
+function isAssetImage(resolved) {
+  return IMAGES.has(extensionOf(resolved)) && basename(dirname(resolved)) === 'assets';
+}
+
+/** v2.0.2: the text of a note that moved from `fromDir` to `toDir`, its links to assets/ images
+ *  re-pointed. A destination is read by its LITERAL spelling, percent escapes included (the reader decodes
+ *  none): the file is looked up under the name as written from the OLD folder — a real regular file, an
+ *  image, directly inside assets/, inside the notes root (`root`; null: no boundary — an end of the move
+ *  lies outside the library) — and named from the new one: `relative(toDir, file)` in the same spelling,
+ *  the fragment kept; no encoding is ever made up; a bare destination is not re-spelled into the angle form
+ *  (one that would need brackets for its way back is left as written). What resolved to nothing (a broken link), everything
+ *  outside the scope, and a way back that cannot be written (UNWRITABLE_DEST) are left byte for byte.
+ *  A file that lay inside `moving` — a folder that moved together with the note — went along: its link
+ *  is already right. `followed`: images the caller has just moved into the new folder's assets/ — by the path they
+ *  lay at, exactly; `followedFolded`: the same by the folded key, consulted only on a volume that ignores case
+ *  (a link spelled in another case names the image all the same there). On a case-sensitive volume two images
+ *  `a.png` and `A.png` are two images, and each link must name its own (fourth review: one folded key made
+ *  both links name whichever moved last). One lstat per target file.
+ *  No context is read: the exact text `](…)` is replaced wherever it stands. */
+async function repointAssetImages(content, fromDir, toDir, root, { moving = null, followed = null, followedFolded = null } = {}) {
+  const inScope = (pth) => typeof root !== 'string' || pth === root || pth.startsWith(`${root}/`);
+  const wentAlong = (pth) => typeof moving === 'string' && (pth === moving || pth.startsWith(`${moving}/`));
+  const targets = new Map(); // the file a destination named → its path from the new folder (null: left as written)
+  return rewriteLinkDestinations(content, async (dest, link) => {
+    if (!isBesideNote(dest)) return null;
+    const { path: pathPart, suffix } = splitLinkDest(dest);
+    if (pathPart === '') return null;
+    const resolved = normalize(join(fromDir, pathPart));
+    if (!targets.has(resolved)) {
+      let from = null;
+      const key = pathKey(resolved);
+      if (followed?.has(resolved)) from = followed.get(resolved);
+      else if (followedFolded?.has(key)) from = followedFolded.get(key);
+      else if (inScope(resolved) && !wentAlong(resolved) && isAssetImage(resolved)) {
+        const info = await lstat(resolved).catch(() => null);
+        if (info?.isFile()) from = relative(toDir, resolved);
+      }
+      targets.set(resolved, from);
+    }
+    const from = targets.get(resolved);
+    if (from === null || from === pathPart) return null; // out of the scope, nothing to point at, or spelled right already
+    if (UNWRITABLE_DEST.test(from)) return null; // cannot be written as a destination: the link stays as written, broken or not, never pointing elsewhere
+    if (!link.angled && /[\s()]/u.test(from)) return null; // a bare destination holds neither whitespace nor a parenthesis, and it is not re-spelled: left as written
+    return link.angled ? `<${from}${suffix}>` : `${from}${suffix}`;
+  });
+}
+
 /** A1 (confirmed 2026-11-20): a moved NOTE takes its exclusively-referenced
- *  assets/ images along; images still referenced by sibling notes stay put and
+ *  assets/ images along; images still referenced by other notes stay put and
  *  the moved note's references are rewritten to reach back. Broken refs are
- *  left untouched. */
-async function moveNoteAssetsAndRewrite(src, target) {
+ *  left untouched.
+ *  v2.0.2: "exclusively" is judged over the WHOLE library (scanNotes +
+ *  markReferencedBy). It was the note's own folder, so an image a note
+ *  elsewhere links as ../folder/assets/x.png moved away with its note and
+ *  that link broke. A scan that is not sure (bounds, a folder that cannot be
+ *  listed) leaves the image in place. A note OUTSIDE the notes root has no
+ *  library to ask: its own folder answers, as it always did — and the image
+ *  nobody there references follows it, as it always did. The scope follows
+ *  the source note across the library boundary. And the links of the note to
+ *  assets/ images are re-pointed from the new place (repointAssetImages): only
+ *  `assets/<name>` links were known, so the `../…` link an earlier move wrote
+ *  stayed as it was at the next move and pointed nowhere. */
+async function moveNoteAssetsAndRewrite(runtime, src, target) {
   const srcDir = dirname(src);
   const destDir = dirname(target);
   if (srcDir === destDir) return; // plain rename: relative refs stay valid
-  const { readFile: rf, writeFile: wf, mkdir: mk, rename: rn } = await import('node:fs/promises');
+  const { mkdir: mk, rename: rn } = await import('node:fs/promises');
   let content;
   try { content = await readUtf8Note(target); } catch { return; }
   if (typeof content !== 'string') return; // v1.0.129: not readable or not UTF-8 — left byte for byte (it used to be read leniently and written back as mojibake, with no backup)
-  const names = collectAssetRefs(content);
-  if (names.length === 0) return;
-  const siblings = await listSiblingNoteTexts(srcDir);
-  let changed = false;
-  for (const name of names) {
+  let root = null;
+  try { root = notesRootOf(runtime?.config.get()).dir; } catch { root = null; }
+  const inRoot = (pth) => typeof root === 'string' && (pth === root || pth.startsWith(`${root}/`));
+  // the images of the note's own assets/ folder that exist where the note links them
+  const wanted = [];
+  for (const name of collectAssetRefs(content)) {
     const imgSrc = join(srcDir, 'assets', name);
     const info = await lstat(imgSrc).catch(() => null);
-    if (!info || !info.isFile()) continue; // broken reference: leave as written
-    const shared = siblings.some((x) => x.content.includes(`assets/${name}`));
-    if (!shared) {
-      await mk(join(destDir, 'assets'), { recursive: true });
-      let imgDest = join(destDir, 'assets', name);
-      if (await lstat(imgDest).catch(() => null)) {
-        const m = /^(.*)(\.[^.]+)$/.exec(name);
-        imgDest = join(destDir, 'assets', `${m?.[1] ?? name}-${Date.now()}${m?.[2] ?? ''}`);
-      }
-      await rn(imgSrc, imgDest);
-      if (basename(imgDest) !== name) {
-        content = replaceAssetRef(content, name, `assets/${basename(imgDest)}`);
-        changed = true;
-      }
-    } else {
-      content = replaceAssetRef(content, name, relative(destDir, imgSrc));
-      changed = true;
-    }
+    if (info?.isFile()) wanted.push({ img: imgSrc, ...wantedOf(imgSrc) });
   }
-  if (changed) { const info = await lstat(target).catch(() => null); await writeFileAtomic(target, content, info?.mode).catch((error) => { loggerWarn(`doc-reader: rewriting the asset links of a moved note failed (${error?.code ?? error?.message ?? error})`); }); } // v1.0.129: atomic (temp + rename), and a failure is logged — an in-place write cut short left the note truncated while /move answered 200
+  // who else references them: the whole library for a note inside it, the note's own folder for one outside
+  const scan = wanted.length > 0
+    ? await scanNotes(inRoot(src) ? root : srcDir, { recursive: inRoot(src), exclude: target, visit: (p, note) => !markReferencedBy(wanted, note) }).catch(() => ({ complete: false }))
+    : null;
+  const followed = new Map(); // an image that now sits in the new folder's assets/, by the path it lay at → the link that names it there
+  const followedFolded = FOLDED_KEYS ? new Map() : null; // …and by the folded key, where the volume ignores case
+  for (const w of wanted) {
+    if (!scan.complete || w.referenced) continue; // shared — or not surely exclusive: it stays where it is
+    try {
+      await mk(join(destDir, 'assets'), { recursive: true });
+      let imgDest = join(destDir, 'assets', basename(w.img));
+      if (await lstat(imgDest).catch(() => null)) {
+        const m = /^(.*)(\.[^.]+)$/.exec(basename(w.img));
+        imgDest = join(destDir, 'assets', `${m?.[1] ?? basename(w.img)}-${Date.now()}${m?.[2] ?? ''}`);
+      }
+      await rn(w.img, imgDest);
+      followed.set(w.img, `assets/${basename(imgDest)}`);
+      followedFolded?.set(w.key, `assets/${basename(imgDest)}`);
+    } catch { /* it did not move: it stays where it is, and its link below points back to it */ }
+  }
+  // the links are written after the images: a shared image gets the path that reaches it, a followed one its new name.
+  // No boundary when an end of the move lies outside the notes root.
+  const next = await repointAssetImages(content, srcDir, destDir, inRoot(src) && inRoot(target) ? root : null, { followed, followedFolded });
+  if (next !== content) { const info = await lstat(target).catch(() => null); await writeFileAtomic(target, next, info?.mode).catch((error) => { loggerWarn(`doc-reader: rewriting the asset links of a moved note failed (${error?.code ?? error?.message ?? error})`); }); } // v1.0.129: atomic (temp + rename), and a failure is logged — an in-place write cut short left the note truncated while /move answered 200
+}
+
+/** v2.0.2: a folder moved — the notes INSIDE it hold `../…` links out of it, and
+ *  they went down a level with nobody re-pointing them (rewriteRefsIntoSubtree
+ *  below rewrites the notes OUTSIDE the folder that point in). Every md/txt
+ *  note under the moved folder is read like a note that moved on its own: its
+ *  old path is the folder's old place plus its own place inside it, and its
+ *  links to assets/ images are re-pointed from where it lies now. A file that
+ *  was inside the folder moved along — its link is already right. Same bounds
+ *  as the reference scan, counted per note; best effort, never blocks the move. */
+async function rewriteRefsOutOfSubtree(runtime, src, target) {
+  let root = null;
+  try { root = notesRootOf(runtime.config.get()).dir; } catch { return; }
+  const inRoot = (pth) => pth === root || pth.startsWith(`${root}/`);
+  if (!inRoot(src) || !inRoot(target)) return;
+  const { readdir: rd } = await import('node:fs/promises');
+  const limits = refScanLimits();
+  const notes = [];
+  const walk = async (d, depth) => {
+    if (depth > limits.depth) return; // pathological roots: cap the scan, rewriting is best-effort
+    for (const ent of await rd(d, { withFileTypes: true }).catch(() => [])) {
+      if (notes.length >= limits.notes) return; // the cap counts notes, not folders
+      if (ent.isSymbolicLink()) continue;
+      const p = join(d, ent.name);
+      if (ent.isDirectory()) { await walk(p, depth + 1); continue; }
+      if (ent.isFile() && /\.(md|txt)$/i.test(ent.name)) notes.push(p); // regular files only, as above: a FIFO is never opened
+    }
+  };
+  await walk(target, 0);
+  for (const p of notes) {
+    let c;
+    try { c = await readUtf8Note(p); } catch { continue; }
+    if (typeof c !== 'string') continue; // v1.0.129: not UTF-8 — untouched
+    const oldDir = join(src, relative(target, dirname(p)));
+    const next = await repointAssetImages(c, oldDir, dirname(p), root, { moving: src }).catch(() => c);
+    if (next !== c) { const info = await lstat(p).catch(() => null); await writeFileAtomic(p, next, info?.mode).catch((error) => { loggerWarn(`doc-reader: rewriting the links of ${p} failed (${error?.code ?? error?.message ?? error})`); }); } // atomic, failures logged
+  }
 }
 
 /** Folder move: the subtree (its assets included) relocates together, so only
- *  OUTSIDE notes referencing into the subtree need rewriting. Scoped to the
- *  notes root (personal scale); best effort, never blocks the move. */
+ *  OUTSIDE notes referencing into the subtree need rewriting — every relative
+ *  link into it, as v1.0.35 wrote it. Scoped to the notes root (personal
+ *  scale); best effort, never blocks the move.
+ *  v2.0.2 (review): the notes that moved along are not its business any more.
+ *  It judged them from their NEW place, where a link out of the folder
+ *  (`../../a/x.png`) happens to resolve into the folder's OLD place — and
+ *  re-pointed it to the same-named file that moved along. They are skipped
+ *  here and read from their old place by rewriteRefsOutOfSubtree. Their links
+ *  are read as exact text now (no context), and the cap counts notes
+ *  inside the loop — a flat folder of 2005 used to be read whole. */
 async function rewriteRefsIntoSubtree(runtime, src, target) {
   let root = null;
   try { root = notesRootOf(runtime.config.get()).dir; } catch { return; }
   const inRoot = (pth) => pth === root || pth.startsWith(`${root}/`);
   if (!inRoot(src) || !inRoot(target)) return;
-  const { readdir: rd, readFile: rf, writeFile: wf } = await import('node:fs/promises');
+  const { readdir: rd } = await import('node:fs/promises');
+  const limits = refScanLimits();
+  const moved = (pth) => pth === target || pth.startsWith(`${target}/`); // the subtree as it lies now
   const notes = [];
   const walk = async (d, depth) => {
-    if (depth > 6 || notes.length > 2000) return; // pathological roots: cap the scan, rewriting is best-effort
+    if (depth > limits.depth) return; // pathological roots: cap the scan, rewriting is best-effort
     for (const ent of await rd(d, { withFileTypes: true }).catch(() => [])) {
+      if (notes.length >= limits.notes) return; // the cap counts notes, not folders
       if (ent.isSymbolicLink()) continue;
       const p = join(d, ent.name);
       if (ent.isDirectory()) {
-        if (p !== src && !p.startsWith(`${src}/`)) await walk(p, depth + 1);
-      } else if (ent.isFile() && /\.(md|txt)$/i.test(ent.name) && !p.startsWith(`${src}/`)) notes.push(p); // v1.0.129: regular files only — a FIFO named like a note hung the whole propagation (and with it the Host's thread pool)
+        if (p !== src && !p.startsWith(`${src}/`) && !moved(p)) await walk(p, depth + 1);
+      } else if (ent.isFile() && /\.(md|txt)$/i.test(ent.name) && !p.startsWith(`${src}/`) && !moved(p)) notes.push(p); // v1.0.129: regular files only — a FIFO named like a note hung the whole propagation (and with it the Host's thread pool)
     }
   };
   await walk(root, 0);
@@ -2991,14 +3504,16 @@ async function rewriteRefsIntoSubtree(runtime, src, target) {
     if (typeof c !== 'string') continue; // v1.0.129: not UTF-8 — untouched
     if (!c.includes(basename(src))) continue; // cheap prefilter on the folder name
     const dir = dirname(p);
-    const next = c.replace(/\]\(([^)\s]+)\)/g, (whole, dest) => {
-      if (!isRelativeRef(dest)) return whole;
-      const resolved = normalize(join(dir, dest));
-      if (resolved === src || resolved.startsWith(`${src}/`)) {
-        return `](${relative(dir, target + resolved.slice(src.length))})`;
-      }
-      return whole;
-    });
+    const next = await rewriteLinkDestinations(c, (dest, link) => {
+      if (!isRelativeRef(dest)) return null;
+      const { path: pathPart, suffix } = splitLinkDest(dest);
+      const resolved = normalize(join(dir, pathPart));
+      if (resolved !== src && !resolved.startsWith(`${src}/`)) return null;
+      const from = relative(dir, target + resolved.slice(src.length));
+      if (UNWRITABLE_DEST.test(from)) return null; // cannot be written as a destination
+      if (!link.angled && /[\s()]/u.test(from)) return null; // a bare destination is not re-spelled into the angle form
+      return link.angled ? `<${from}${suffix}>` : `${from}${suffix}`;
+    }, { assetLinks: false }).catch(() => c); // every relative link into the folder, as v1.0.35 wrote it
     if (next !== c) { const info = await lstat(p).catch(() => null); await writeFileAtomic(p, next, info?.mode).catch((error) => { loggerWarn(`doc-reader: rewriting the links of ${p} failed (${error?.code ?? error?.message ?? error})`); }); } // v1.0.129: atomic, failures logged
   }
 }
@@ -3153,8 +3668,11 @@ async function handleMove(ctx, req, res, runtime) {
       if (!srcInfo.isDirectory()) runtime?.touchWatch(target); // moved file: watcher keyed to the new path
       // v1.0.35 A1: take exclusively-referenced images along / rewrite references
       // pointing into a moved folder. Best effort — never blocks the move itself.
-      if (srcInfo.isFile()) await moveNoteAssetsAndRewrite(src, target).catch(() => {});
-      else await rewriteRefsIntoSubtree(runtime, src, target).catch(() => {});
+      if (srcInfo.isFile()) await moveNoteAssetsAndRewrite(runtime, src, target).catch(() => {});
+      else {
+        await rewriteRefsIntoSubtree(runtime, src, target).catch(() => {});
+        await rewriteRefsOutOfSubtree(runtime, src, target).catch(() => {}); // v2.0.2: then the notes inside the folder — their ../ links out of it
+      }
       // v1.0.102: wikilinks to a moved note — or to the notes of a moved folder — follow it
       if (srcInfo.isFile()) return propagateWikiRenames(runtime, [{ from: src, to: target }], { locked: true }).catch(() => null);
       return mdNotesUnder(target).then((notes) => propagateWikiRenames(runtime, notes.map((p) => ({ from: join(src, p.slice(target.length + 1)), to: p })), { locked: true })).catch(() => null);
@@ -3230,37 +3748,27 @@ function wikiInlineCodeAt(line, at) {
 	return open !== 0;
 }
 
-/** What one note's text tells: line starts, its wikilinks (with offsets), its headings. A link inside code —
- * fenced, indented or inline — or inside an HTML comment is not a link (v1.0.104): it is not rendered as one
- * either, yet it used to be counted as a backlink and rewritten by a rename. */
-function wikiRecordOf(text) {
+/** The lines of a note that can hold links, one at a time (v1.0.104: a link inside code — fenced,
+ *  indented or inline — or inside an HTML comment is not rendered as one). `visit(k, start, line, prose,
+ *  base)` runs for EVERY line: `k` its number, `start` its offset in the text, `line` its text without
+ *  the line break, `prose` the part of it that is neither code nor comment ('' when the whole line is),
+ *  beginning at offset `base`. This is the WIKI index's reading (a link on it is a backlink, and a rename
+ *  follows it); the link rewriting of a move replaces exact text and reads no context (v2.0.2).
+ *  Inline code is not taken out here — wikiInlineCodeAt decides that, per position. Returns the line starts.
+ *  The KNOWN IMPRECISION of a paragraph line indented by four spaces after a blank line lives in inCodeBlock. */
+function walkProseLines(text, visit) {
 	const lineStarts = [0];
 	for (let i = 0; i < text.length; i += 1) if (text.charCodeAt(i) === 10) lineStarts.push(i + 1);
-	const links = [];
-	const headings = [];
-	let fence = null; // { char, len }: inside a ``` or ~~~ block
-	let indented = false; // inside an indented code block
+	const state = { fence: null, indented: false, prevBlank: true };
 	let inComment = false;
-	let prevBlank = true;
 	for (let k = 0; k < lineStarts.length; k += 1) {
 		const start = lineStarts[k];
 		let line = text.slice(start, lineStarts[k + 1] ?? text.length);
 		if (line.endsWith('\n')) line = line.slice(0, -1);
 		if (line.endsWith('\r')) line = line.slice(0, -1);
 		const blank = line.trim() === '';
-		let prose = line; // the part that may hold links
+		let prose = inCodeBlock(line, blank, state) ? '' : line; // the part that may hold links
 		let base = start;
-		const open = /^ {0,3}(`{3,}|~{3,})/u.exec(line);
-		if (fence) {
-			if (open && open[1][0] === fence.char && open[1].length >= fence.len && line.slice(open[0].length).trim() === '') fence = null;
-			prose = '';
-		} else if (open) {
-			fence = { char: open[1][0], len: open[1].length };
-			prose = '';
-		} else {
-			const indent4 = /^(\t| {4})/u.test(line);
-			if (indented ? (blank || indent4) : (prevBlank && !blank && indent4)) { indented = true; prose = ''; } else indented = false;
-		}
 		if (prose && inComment) {
 			const close = line.indexOf('-->');
 			if (close < 0) prose = ''; else { inComment = false; prose = line.slice(close + 3); base = start + close + 3; }
@@ -3271,18 +3779,29 @@ function wikiRecordOf(text) {
 				if (close < 0) { inComment = true; prose = line.slice(0, openAt); } else prose = `${line.slice(0, openAt)}${' '.repeat(close + 3 - openAt)}${line.slice(close + 3)}`;
 			}
 		}
-		if (prose) {
-			for (const m of prose.matchAll(WIKI_LINK)) {
-				if (wikiInlineCodeAt(prose, m.index)) continue; // `[[x]]` in inline code stays text
-				links.push({ raw: m[0], embed: m[1] === '!', target: m[2].trim(), heading: (m[3] ?? '').trim(), alias: (m[4] ?? '').trim(), at: base + m.index, line: k });
-			}
-			if (base === start) {
-				const h = /^(#{1,6})[ \t]+(.+)$/u.exec(prose);
-				if (h) headings.push({ level: h[1].length, text: headingTextOf(h[2]), line: k });
-			}
-		}
-		prevBlank = blank;
+		visit(k, start, line, prose, base);
+		state.prevBlank = blank;
 	}
+	return lineStarts;
+}
+
+/** What one note's text tells: line starts, its wikilinks (with offsets), its headings. A link inside code —
+ *  fenced, indented or inline — or inside an HTML comment is not a link (v1.0.104): it is not rendered as one
+ *  either, yet it used to be counted as a backlink and rewritten by a rename. */
+function wikiRecordOf(text) {
+	const links = [];
+	const headings = [];
+	const lineStarts = walkProseLines(text, (k, start, line, prose, base) => {
+		if (!prose) return;
+		for (const m of prose.matchAll(WIKI_LINK)) {
+			if (wikiInlineCodeAt(prose, m.index)) continue; // `[[x]]` in inline code stays text
+			links.push({ raw: m[0], embed: m[1] === '!', target: m[2].trim(), heading: (m[3] ?? '').trim(), alias: (m[4] ?? '').trim(), at: base + m.index, line: k });
+		}
+		if (base === start) {
+			const h = /^(#{1,6})[ \t]+(.+)$/u.exec(prose);
+			if (h) headings.push({ level: h[1].length, text: headingTextOf(h[2]), line: k });
+		}
+	});
 	return { lineStarts, links, headings, text };
 }
 

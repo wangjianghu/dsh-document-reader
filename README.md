@@ -4,7 +4,7 @@ A document & image reader panel — and a Markdown notes editor — for [DeepSee
 
 DSH 文档阅读器：在独立面板里读 PDF、Office、EPUB 和 Markdown，像在笔记软件里一样编辑，并让对话里的 AI 直接读你的文档、按你的许可写笔记。
 
-[中文说明](#中文说明) · [2.0.0 主要更新](#whats-new-in-200--200-主要更新)
+[中文说明](#中文说明) · [2.0.2 修复](#fixes-in-202--202-修复) · [2.0.0 主要更新](#whats-new-in-200--200-主要更新)
 
 ## Screenshots
 
@@ -70,6 +70,19 @@ Security posture: extension whitelist, symlink rejection, atomic writes, loopbac
 - **Obsidian-style Markdown** — tasks, callouts, footnotes, front matter, formulas and tables render and edit correctly. / **更多 Markdown 语法**：任务、标注块、脚注、属性块、公式和表格都能正确渲染与编辑。
 - **A real settings page** — search over every setting, group anchors, more options, in three UI languages. / **完整的设置页**：设置搜索、分组锚点、更多选项，三种界面语言。
 - **Hardened by four rounds of adversarial review** — performance, stability and data safety, text editing and Host routes — plus regression walks in a real Chromium. / **四轮对抗审查**：性能、稳定性与数据安全、文本编辑、Host 路由，并在真实 Chromium 里做了回归巡检。
+
+## Fixes in 2.0.2 / 2.0.2 修复
+
+**2.0.2 is a bug-fix release for the notes library and the editor, and it carries every change since 2.0.0** — 2.0.1 was never published, so its fix ships here for the first time. A note no longer loses the image it still shows when notes are moved or deleted, and two misleading states — an empty draft that came back as the old text, a "Copied" shown when nothing was copied — are gone. **2.0.2 是面向笔记库与编辑器的缺陷修复版，包含 2.0.0 之后的全部改动**：2.0.1 没有发布过，它那一条修复随本版首次发布。移动、删除笔记时不再弄丢仍在显示的图片，并修掉「清空后的草稿被换回旧内容」「没复制成功却提示已复制」两处误导。
+
+- **Delete images and other text files from the notes tree** — first published with this release: images inside an `assets/` folder and the other text files the tree lists (csv, markdown, yaml, …) can now be deleted from the tree; each used to be refused. On macOS they go to the Trash, and a failed delete is reported with the file left in place (`.md` / `.txt` notes are still deleted outright, as before). / **笔记树里可以直接删图片和文本文件**（随本版首次发布）：`assets/` 文件夹里的图片，以及树里列出的其它文本文件（csv、markdown、yaml 等），现在能从笔记树删除——此前每一项都会被拒绝。它们在 macOS 上进废纸篓，删除失败会说明原因且文件保留（`.md` / `.txt` 笔记照旧直接删除）。
+- **Images still in use are no longer cleaned up when notes are moved or deleted.** Before a note is deleted, the whole notes library is scanned for any other note that still names the image — entities, percent escapes and backslash escapes are all decoded, and anything that cannot be decoded or read counts as "still referenced". The image is cleaned only when no note uses it: better to keep one image too many than to remove one that is needed. Images referenced from a note that was moved to another folder are protected too. / **移动 / 删除笔记时不再误清仍被引用的图片**：删笔记前会在整个笔记库里找还有没有别的笔记提到这张图（实体、百分号、反斜杠转义等编码写法都认，解不出、读不了的都算仍在引用），确认没人用才清——宁可多留一张，不错清一张；移到别的文件夹的笔记引用的图受保护。
+- **Image links follow a moved note.** For the note that is moved, and for the notes inside a moved folder, relative links to `assets/` images are re-pointed from the new location (2.0.0 knew only `assets/`-prefixed links, so after a second move a `../…` link pointed nowhere). The rewrite is an exact string replacement: an image link that carries a title, and links between notes, are left alone and may need fixing by hand after a move. Link text that appears verbatim inside a code sample is replaced as well — the same way shared image links have always been handled. / **移动后图片链接跟着改**：被移动的笔记、以及被移动文件夹里的笔记，指向 `assets/` 图片的相对链接会按新位置重新指向（v2.0.0 只认 `assets/` 开头的链接，第二次移动后 `../…` 链接会指错）。做法是精确字符串替换：带标题的图片链接、笔记之间的链接不改写，移动后可能需要手动修正；代码示例里出现逐字相同的链接文本也会被替换（与共享图片链接一贯的做法相同）。
+- **An emptied note comes back as an empty draft.** Clear a whole note, switch away without saving and come back: the empty draft is restored, with the usual "draft restored" notice. Before, the empty text was taken for "no draft" and the note showed the content from disk again. / **清空整篇笔记后不保存切走，切回能恢复为空的草稿并提示**（此前会被当成「没有草稿」而重新显示磁盘内容）。
+- **"Copied" only when the copy worked.** The seven copy entries — the AI rewrite, translate and diff dialogs, the copy-path button, the selection bar and the context menus — show "Copied" only after the text reached the clipboard, and say "Copy failed — copy manually" when it did not. / **复制失败不再显示「已复制」**：AI 改写、翻译、差异弹窗、复制路径、选区条、右键菜单共七处，只有写入剪贴板成功才提示成功，失败提示「复制失败，请手动复制」。
+- **Good to know.** Deleting a note that was moved earlier does not clean up the images it points at through `../…` links; they can be deleted by hand from the notes tree. / **需要知道的边界**：删除一篇被移动过的笔记时，它用 `../…` 指向的图片不会自动清理，可以在笔记树里手动删除。
+
+Regression suites at this release: Host 790 checks, client 2012 checks, plus the smoke suite. / 本版回归测试：Host 套件 790 项、客户端套件 2012 项，冒烟通过。
 
 ## Install
 

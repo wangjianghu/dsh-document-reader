@@ -22,7 +22,7 @@ window.__ModuleLoader__.load({
 		// v2.0.0: from here on one number serves everywhere — npm, the GitHub tag and Release, and the
 		// version this settings title shows. Earlier builds numbered the client apart from the package
 		// (1.0.131 against 1.0.13); 2.0.0 is the first public release since 1.0.3.
-		const CLIENT_VERSION = '2.0.0';
+		const CLIENT_VERSION = '2.0.2';
 		// v1.0.131: the project's repository — the settings footer (the ⚙ card's and the standard settings page's) links here;
 		// its repository link shows the GitHub mark (Primer Octicons `mark-github-16`, MIT) and the name, not the address
 		const REPO_URL = 'https://github.com/wangjianghu/dsh-document-reader';
@@ -4142,20 +4142,38 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					}
 				} catch { onFlash?.(t('panel.opFailed')); }
 			};
+			// v2.0.1: what the Host does with a row the tree shows. A note (md/txt) goes for good — the wording it
+			// always had. The other rows (an image inside assets/, a textual file that is not md/txt) leave for the
+			// OS Trash on macOS and are deleted outright elsewhere. null = a note, or a folder (its own sentence).
+			const trashKindOf = (path) => {
+				if (/\.(md|txt)$/iu.test(path)) return null;
+				const kind = kindOf(path);
+				return kind === 'image' ? 'image' : (kind === 'markdown' || kind === 'text') ? 'file' : null;
+			};
+			// v2.0.1: the one English reason a reader can still meet at /delete — the file did not leave (a move to
+			// the Trash that failed on macOS, an unlink that failed elsewhere) — said in the interface language, and
+			// worded for every system: only macOS has a Trash. The reason ends with the error code, so the name is
+			// everything before it (a ": " inside a name stays whole); function replacers: a name may contain "$&"
+			const deleteReason = (message) => {
+				const m = /^cannot delete (.+): ([A-Z0-9]+|it did not leave its folder)$/u.exec(String(message ?? ''));
+				return m ? t('panel.errDeleteFailed').replace('{name}', () => m[1]).replace('{code}', () => m[2]) : message;
+			};
 			const deleteEntry = async (entry) => {
-				if (!window.confirm(t('panel.deleteConfirm'))) return;
+				const kind = trashKindOf(entry.path);
+				if (!window.confirm(kind === 'image' ? t('panel.deleteImageConfirm') : kind === 'file' ? t('panel.deleteFileConfirm') : t('panel.deleteConfirm'))) return;
 				try {
 					const res = await fetch(DELETE_URL, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path: entry.path }) });
 					const data = await res.json().catch(() => ({}));
 					if (!res.ok) throw new Error(data.error || `${res.status}`);
 					try { localStorage.setItem(LS.recent, JSON.stringify(readRecentSafe().filter((e) => e.path !== entry.path))); removePos(entry.path); removeDraft(entry.path); } catch { /* storage off */ }
 					setRefresh((k) => k + 1);
+					if (kind) { onFlash?.(data.trashed === true ? t('panel.deletedTrashed') : t('panel.deleted')); return; } // v2.0.1: an image or another non-note file — where it went, not the orphan count
 					// orphan cleanup (v1.0.35): the host reports how many unreferenced
 					// assets left the tree along with the deleted note
 					const cleaned = Number(data.cleaned ?? 0);
 					onFlash?.(cleaned > 0 ? `${t('panel.deleted')} · ${t('panel.imgCleaned').replace('{n}', String(cleaned))}` : t('panel.deleted'));
 				} catch (e) {
-					onFlash?.(`${t('panel.opFailed')}: ${e.message}`);
+					onFlash?.(`${t('panel.opFailed')}: ${deleteReason(e.message)}`);
 				}
 			};
 			/** Folder deletion (v1.0.35): right-click → 删除 → host counts the tree
@@ -4230,8 +4248,11 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			const deleteMany = async () => {
 				const paths = [...multiRef.current];
 				if (!paths.length) return;
-				if (!window.confirm(t('panel.deleteManyConfirm').replace('{n}', String(paths.length)))) return;
+				let ask = t('panel.deleteManyConfirm').replace('{n}', String(paths.length));
+				if (paths.some((p) => trashKindOf(p) !== null)) ask += ` ${t('panel.deleteManyTrashNote')}`; // v2.0.1: images and other non-note files are in the selection — one more sentence says where they go
+				if (!window.confirm(ask)) return;
 				let ok = 0;
+				let trashed = 0; // v2.0.1: how many of them the Host moved to the OS Trash
 				const failed = [];
 				for (const path of paths) {
 					try {
@@ -4241,17 +4262,18 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 						if (res.ok && data.requireConfirm) { res = await post({ path, confirm: true }); data = await res.json().catch(() => ({})); }
 						if (!res.ok) throw new Error(data.error || `${res.status}`);
 						ok += 1;
+						if (data.trashed === true) trashed += 1;
 						const under = (p) => p === path || p.startsWith(`${path}/`);
 						try { localStorage.setItem(LS.recent, JSON.stringify(readRecentSafe().filter((e) => !under(e.path)))); removePos(path); removeDraft(path); } catch { /* storage off */ }
 						setExpanded(new Set([...expandedRef.current].filter((p) => !under(p))));
 						setListings((prev) => { const next = { ...prev }; for (const k of Object.keys(next)) if (under(k)) delete next[k]; return next; });
 						if (selPath && under(selPath)) setSelPath(null);
 						if (selectedDir && under(selectedDir)) setSelectedDir(null);
-					} catch (e) { failed.push(`${path.slice(path.lastIndexOf('/') + 1)}: ${e.message}`); }
+					} catch (e) { failed.push(`${path.slice(path.lastIndexOf('/') + 1)}: ${deleteReason(e.message)}`); }
 				}
 				setMulti(new Set());
 				setRefresh((k) => k + 1);
-				onFlash?.(failed.length ? `${t('panel.opFailed')}: ${failed.join('; ')}` : t('panel.deletedMany').replace('{n}', String(ok)));
+				onFlash?.(failed.length ? `${t('panel.opFailed')}: ${failed.join('; ')}` : t('panel.deletedMany').replace('{n}', String(ok)) + (trashed > 0 ? ` · ${t('panel.trashedMany').replace('{n}', String(trashed))}` : ''));
 			};
 			// outside click closes the header popovers and the folder context menu
 			useEffect(() => {
@@ -10353,7 +10375,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				const stBase = drStashBase(stashed); // null for a bare string of an older build: unknown
 				const stale = !!stashed && typeof stashed === 'object' && typeof stashed.at === 'number' && Date.now() - stashed.at > DR_STASH_TTL;
 				if (stale) { removeDraft(path); }
-				const restored = !stale && typeof stText === 'string' && stText !== '';
+				const restored = !stale && typeof stText === 'string'; // v2.0.2: an EMPTY draft is a draft — `stText !== ''` took a note emptied to its last character for "no stash": the disk text came back, Save was off, the status only said "editing", and the conflict check below was skipped with it (a disk changed meanwhile raised no bar). The write side always stored it: three paths, all on draft !== base
 				let changed = false;
 				if (restored) {
 					setDraft(stText);
@@ -10686,7 +10708,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 		// ---------- settings overlay ----------
 		/** Floating selection action bar: quote / copy / search-in-doc / translate,
 		 * shown as soon as text is selected (icon buttons + instant tooltips). */
-				function SelectionBar({ at, t, onQuote, onCopy, onSearch, onTranslate, onAi, onFormat }) {
+				function SelectionBar({ at, t, onQuote, copyText, onCopy, onSearch, onTranslate, onAi, onFormat }) {
 			const { hoverProps, hide: hideTip } = useTip('below'); // tooltip lives at document.body
 			const grab = () => {
 				const editable = activeEditableSelection();
@@ -10715,15 +10737,53 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				fmtBtn('highlight', 'panel.fmtHighlight', '=='),
 				fmtBtn('link', 'panel.fmtLink', '🔗'),
 				btn('quote', Glyph.quote, t('panel.quoteToChat'), onQuote),
-				btn('copy', Glyph.copy, t('panel.menuCopy'), (text) => { try { navigator.clipboard.writeText(text).catch(() => { /* denied */ }); } catch { /* denied */ } onCopy(); }),
+				// v2.0.2: the feedback follows the clipboard — it said "Copied" whatever writeText did
+				btn('copy', Glyph.copy, t('panel.menuCopy'), (text) => { void copyText(text).then((ok) => { if (ok !== null) onCopy(ok); }); }), // v2.0.2 (third review): through the panel's token — a stale or late answer reports nothing
 				btn('search', Glyph.search, t('panel.menuSearchInDoc'), onSearch),
 				btn('translate', Glyph.translateG, t('panel.translate'), onTranslate),
 				onAi ? btn('ai', Glyph.ai, t('panel.aiEdit'), onAi) : null);
 		}
 
+		/** v2.0.2: the copy button of a dialog. Its name turns "Copied" only once the text is on the clipboard,
+		 * and a copy that failed says so instead — each for about 1.6 s, as the success label always did. `idle` is
+		 * the button's own name. */
+		function useCopyFeedback(t, idle) {
+			const [state, setState] = useState(''); // '' | 'copied' | 'failed'
+			const timer = useRef(null);
+			// review (v2.0.2): only the copy started LAST shows — an earlier one that answers after it is dropped — and nothing
+			// is written once the dialog has closed (its copy may still answer late)
+			const seq = useRef(0);
+			const mounted = useRef(true);
+			useEffect(() => { mounted.current = true; return () => { mounted.current = false; clearTimeout(timer.current); }; }, []);
+			const copy = (text) => {
+				const id = ++seq.current;
+				void copyToClipboard(text).then((ok) => {
+					if (!mounted.current || id !== seq.current) return; // the dialog is gone, or a later copy has taken over
+					clearTimeout(timer.current);
+					setState(ok ? 'copied' : 'failed');
+					timer.current = setTimeout(() => setState(''), 1600);
+				});
+			};
+			return { label: state === 'copied' ? t('panel.copied') : idle, failure: state === 'failed' ? t('panel.copyFailed') : '', copy };
+			}
+
+			/** v2.0.2 (third review): a copy started from the panel itself — the toolbar's copy-path, the selection bar, the
+			 * context menus — reports the way a dialog's button does: only the copy started LAST answers (an earlier one that
+			 * lands after it is dropped), and nothing answers once the panel is gone. Resolves true / false for the copy that is
+			 * still the current one, null for a stale or a late one. */
+			function useLatestCopy() {
+				const mounted = useRef(true);
+				useEffect(() => { mounted.current = true; copyTicket.live += 1; copyTicket.mount += 1; return () => { mounted.current = false; copyTicket.live -= 1; }; }, []);
+				return useCallback(async (text) => {
+					const id = ++copyTicket.seq;
+					const ok = await copyToClipboard(text);
+					return mounted.current && id === copyTicket.seq ? ok : null;
+				}, []);
+			}
+
 		/** Translation result dialog: plain translated text with copy. */
 		function TranslateOverlay({ state, onClose, t, engineLabel, onRetry }) {
-			const [copied, setCopied] = useState(false);
+			const copy = useCopyFeedback(t, t('panel.translateCopy')); // v2.0.2: "Copied" only once the clipboard has the text
 			useEffect(() => {
 				const onKey = (e) => { if (e.key === 'Escape') onClose(); };
 				window.addEventListener('keydown', onKey);
@@ -10744,12 +10804,9 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 							: h(React.Fragment, null,
 							state.source ? h('div', { 'data-doc-reader-translate-source': '1', style: { flex: '0 0 auto', maxHeight: '34%', minHeight: 0, overflow: 'auto', whiteSpace: 'pre-wrap', fontSize: '12px', lineHeight: 1.6, color: 'var(--dsw-alias-label-secondary)', fontFamily: 'var(--dsw-font-mono, monospace)', borderBottom: '.5px solid var(--dsw-alias-border-l2)', paddingBottom: '8px' } }, state.source) : null,
 								h('pre', { 'data-doc-reader-translate': '1', style: { margin: 0, flex: 1, minHeight: 0, overflow: 'auto', whiteSpace: 'pre-wrap', fontSize: '13px', lineHeight: 1.7, color: 'var(--dsw-alias-label-primary)', fontFamily: 'inherit' } }, state.text),
-								h('div', { style: { display: 'flex', justifyContent: 'flex-end' } },
-									h(Btn, { title: t('panel.translateCopy'), 'data-doc-reader-translate-copy': '1', onClick: () => {
-										try { navigator.clipboard.writeText(state.text ?? '').catch(() => { /* clipboard denied */ }); } catch { /* clipboard denied */ }
-										setCopied(true);
-										setTimeout(() => setCopied(false), 1600);
-									} }, copied ? t('panel.copied') : t('panel.translateCopy'))))));
+								h('div', { style: { display: 'flex', justifyContent: 'flex-end', alignItems: 'center', gap: '6px' } },
+									copy.failure ? h('span', { className: 'dr-error', role: 'alert', 'data-doc-reader-translate-copy-failed': '1' }, copy.failure) : null,
+									h(Btn, { title: t('panel.translateCopy'), 'data-doc-reader-translate-copy': '1', onClick: () => copy.copy(state.text ?? '') }, copy.label)))));
 		}
 
 		/** Inline AI edit (v1.0.75): instruction presets run by the Host through the
@@ -10776,7 +10833,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			const [result, setResult] = useState('');
 			const [error, setError] = useState('');
 			const [stale, setStale] = useState(false);
-			const [copied, setCopied] = useState(false);
+			const copy = useCopyFeedback(t, t('panel.translateCopy')); // v2.0.2: "Copied" only once the clipboard has the text
 			const [catalog, setCatalog] = useState([]);
 			const runId = useRef(0); // a late answer from an abandoned run is dropped
 			useEffect(() => {
@@ -10853,7 +10910,8 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					state === 'ready' ? h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '6px' } },
 						live ? h(Btn, { title: t('panel.aiReplace'), 'data-doc-reader-ai-replace': '1', onClick: () => apply('replace') }, t('panel.aiReplace')) : null,
 						live ? h(Btn, { title: t('panel.aiInsert'), 'data-doc-reader-ai-insert': '1', onClick: () => apply('insert') }, t('panel.aiInsert')) : null,
-						h(Btn, { title: t('panel.translateCopy'), 'data-doc-reader-ai-copy': '1', onClick: () => { try { navigator.clipboard.writeText(result).catch(() => { /* clipboard denied */ }); } catch { /* clipboard denied */ } setCopied(true); setTimeout(() => setCopied(false), 1600); } }, copied ? t('panel.copied') : t('panel.translateCopy'))) : null));
+						copy.failure ? h('span', { className: 'dr-error', role: 'alert', 'data-doc-reader-ai-copy-failed': '1' }, copy.failure) : null,
+						h(Btn, { title: t('panel.translateCopy'), 'data-doc-reader-ai-copy': '1', onClick: () => copy.copy(result) }, copy.label)) : null));
 		}
 		/** v1.0.83: the reader's settings controls — ONE form for the panel's ⚙ overlay
 		 * and for the standard settings page (ReaderSettingsSection). The form edits
@@ -11892,7 +11950,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 		 * count until the user closes it. */
 		function DiffOverlay({ state, t, onTakeDisk, onKeepMine, onMerge, onClose }) {
 			const [openGaps, setOpenGaps] = useState(() => new Set()); // start indexes of the unchanged runs shown in full
-			const [copied, setCopied] = useState(false);
+			const copy = useCopyFeedback(t, t('panel.diffCopy')); // v2.0.2: "Copied" only once the clipboard has the text
 			useEffect(() => {
 				const onKey = (e) => { if (e.key === 'Escape') onClose(); };
 				window.addEventListener('keydown', onKey);
@@ -11936,12 +11994,6 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				add: { color: 'var(--dsw-alias-state-success-primary)', background: 'var(--dsw-alias-file-diff-added-bg)' },
 			};
 			const note = { fontSize: '12.5px', lineHeight: 1.7, padding: '10px 12px', borderRadius: '8px', color: 'var(--dsw-alias-label-secondary)', background: 'var(--dsw-alias-bg-layer-2)' };
-			const copy = () => {
-				if (!model) return;
-				try { navigator.clipboard.writeText(unifiedDiff(model.diff)).catch(() => { /* clipboard denied */ }); } catch { /* clipboard denied */ }
-				setCopied(true);
-				setTimeout(() => setCopied(false), 1600);
-			};
 			const toggleGap = (at) => setOpenGaps((prev) => {
 				const next = new Set(prev);
 				if (next.has(at)) next.delete(at); else next.add(at);
@@ -11991,7 +12043,8 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 						state.done
 							? h(Btn, { title: t('panel.close'), 'data-doc-reader-diff-done': '1', onClick: onClose }, t('panel.close'))
 							: h(React.Fragment, null,
-								ready && model && h(Btn, { title: t('panel.diffCopy'), 'data-doc-reader-diff-copy': '1', onClick: copy }, copied ? t('panel.copied') : t('panel.diffCopy')),
+								copy.failure ? h('span', { className: 'dr-error', role: 'alert', 'data-doc-reader-diff-copy-failed': '1' }, copy.failure) : null,
+								ready && model && h(Btn, { title: t('panel.diffCopy'), 'data-doc-reader-diff-copy': '1', onClick: () => copy.copy(unifiedDiff(model.diff)) }, copy.label),
 								ready && h(Btn, { title: t('panel.diffTakeDisk'), 'data-doc-reader-diff-disk': '1', onClick: onTakeDisk }, t('panel.diffTakeDisk')),
 								ready && h(Btn, { title: t('panel.diffKeepMine'), 'data-doc-reader-diff-mine': '1', onClick: onKeepMine }, t('panel.diffKeepMine')),
 								mergeable && h(Btn, { title: t('panel.diffMerge'), 'data-doc-reader-diff-merge': '1', onClick: onMerge }, t('panel.diffMerge'))))));
@@ -12096,6 +12149,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					}
 				}, []);
 				useEffect(() => () => clearTimeout(flashTimerRef.current), []);
+				const copyText = useLatestCopy(); // v2.0.2 (third review): the copies started from the panel itself (toolbar, selection bar, own menu) report only the last one — and not once the panel is gone
 				// v1.0.89: a translation endpoint an older build kept in the client settings is handed
 				// to the Host as soon as the panel opens — not only when settings are opened, so
 				// translation does not silently fall back to the official endpoint in between.
@@ -12620,7 +12674,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 							onClick: () => {
 								if (typeof path !== 'string') return;
 								// copy the OPEN file's path, not the (possibly edited) input draft
-								try { navigator.clipboard.writeText(path).catch(() => { /* clipboard denied */ }); flash(localT('panel.copied')); } catch { /* clipboard denied */ }
+								void copyText(path).then((ok) => { if (ok !== null) flash(localT(ok ? 'panel.copied' : 'panel.copyFailed')); }); // v2.0.2: "Copied" only once the clipboard has the path
 							},
 							...iconHint(localT('panel.copyPath')),
 						}, Glyph.copy(14)),
@@ -12646,7 +12700,8 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 						...(editingRef.current ? { onAi: () => { startAi(); } } : {}), // v1.0.75: inline AI edit needs an editor selection
 ...(editingRef.current && typeof aiEditorRef.current?.format === 'function' ? { onFormat: (kind) => { aiEditorRef.current.format(kind); } } : {}), // v1.0.90: the format buttons run in the focused editor
 						onQuote: () => { void quoteNow(); },
-						onCopy: () => { flash(localT('panel.copied')); },
+						copyText, // v2.0.2 (third review): the bar's copy goes through the panel's token
+						onCopy: (ok) => { flash(localT(ok ? 'panel.copied' : 'panel.copyFailed')); }, // v2.0.2: the bar's copy reports whether the clipboard took it
 						onSearch: (text) => { searchInDoc(text); },
 						onTranslate: (text) => { runTranslate(text); },
 					}),
@@ -12655,7 +12710,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 							onClick: () => { const s = ctxMenu.selection; setCtxMenu(null); void quoteSelectionToChat(displayName, s).then((r) => { flash(r === 'chat' ? localT('panel.quotedToChat') : r === 'copied' ? localT('panel.quoteCopied') : localT('panel.quoteFailed')); }); },
 						}, localT('panel.quoteToChat')) : null,
 						ctxMenu.selection ? h('button', {
-							onClick: () => { const s = ctxMenu.selection; setCtxMenu(null); try { navigator.clipboard.writeText(s).catch(() => { /* clipboard denied */ }); flash(localT('panel.copied')); } catch { /* clipboard denied */ } },
+							onClick: () => { const s = ctxMenu.selection; setCtxMenu(null); void copyText(s).then((ok) => { if (ok !== null) flash(localT(ok ? 'panel.copied' : 'panel.copyFailed')); }); },
 						}, localT('panel.menuCopy')) : null,
 						ctxMenu.selection ? h('button', {
 							onClick: () => { const s = ctxMenu.selection; setCtxMenu(null); searchInDoc(s); },
@@ -12774,13 +12829,13 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					setDocxBreakPages: 'DOCX page breaks', save: 'Save', cancel: 'Cancel', close: 'Close',
 					searchMatchCase: 'Match case', searchReplace: 'Replace', replaceWith: 'Replace with', replaceOne: 'Replace', replaceAll: 'Replace all',
 					wordCount: '{words} words · {chars} chars', wordCountTitle: 'Word count', frontMatter: 'Properties', setReadableWidth: 'Readable line length', setSideSpacing: 'Minimum side spacing of the text (20–300 px)', setSideSpacingHint: 'With "Readable line length" on, the text is centered and the margins may be wider; switch it off to get exactly this value (a very narrow panel gives less, to keep 240 px of text).', sideSpacingNow: 'In the panel as it is now: {n} px on either side.', setShowChars: 'Show the character count in the word count',
-					setLineNumbers: 'Show line numbers', setLineNumbersHint: 'Line numbers at the left of the source editor and of the WYSIWYG editor, as in a code editor', wordCountWords: '{words} words', settingsGroups: 'Settings groups', settingsSearch: 'Search', settingsSearchLabel: 'Search settings', settingsSearchClear: 'Clear the search', settingsNoMatch: 'No setting matches "{q}".', editKeyListenShort: 'Press keys…', deleteManyConfirm: 'Delete the {n} selected items? Folders go with their contents.', deletedMany: 'Deleted {n} items', editKeyListenHint: 'Esc cancels · Backspace restores the default', groupReading: 'Reading', groupEditing: 'Editing', groupNotes: 'Notes', groupLanguage: 'Language & translation', groupAi: 'AI writing notes', errUnsupportedType: 'The extension is not a readable type (keep .md / .txt …)', setMath: 'Formulas ($…$ and $$…$$, rendered by KaTeX)', setEditKeys: 'Editing shortcuts — these five collide with DSH on macOS, so they can be rebound', editKeyListen: 'Press the new keys… (Esc cancels, Backspace: default)', editKeyReset: 'Click to rebind; Backspace restores the default', editKeyNeedModifier: 'Use ⌘ or ⌃ in the combination — a bare key would be swallowed while typing', editKeyReserved: '{key} is DSH\'s own shortcut — choose another', editKeyTaken: '{key} already belongs to another command here', editKeyDuplicateLine: 'Duplicate line', editKeyQuote: 'Blockquote', setLinkPreview: 'Hover preview of linked notes', previewLoading: 'Loading…', previewTruncated: '… only the first 64K characters are shown — click the title to open the whole note', previewMissing: 'Nothing to preview here',
+					setLineNumbers: 'Show line numbers', setLineNumbersHint: 'Line numbers at the left of the source editor and of the WYSIWYG editor, as in a code editor', wordCountWords: '{words} words', settingsGroups: 'Settings groups', settingsSearch: 'Search', settingsSearchLabel: 'Search settings', settingsSearchClear: 'Clear the search', settingsNoMatch: 'No setting matches "{q}".', editKeyListenShort: 'Press keys…', deleteManyConfirm: 'Delete the {n} selected items? Folders go with their contents.', deletedMany: 'Deleted {n} items', deleteManyTrashNote: 'Images and other non-note files among them go to the Trash on macOS and are deleted outright on other systems.', deleteImageConfirm: 'Delete this image? It goes to the Trash on macOS and is deleted outright on other systems.', deleteFileConfirm: 'Delete this file? It goes to the Trash on macOS and is deleted outright on other systems.', deletedTrashed: 'Deleted · moved to the Trash', trashedMany: '{n} of them moved to the Trash', errDeleteFailed: '{name} could not be deleted ({code}) and was left untouched — delete it in your file manager', editKeyListenHint: 'Esc cancels · Backspace restores the default', groupReading: 'Reading', groupEditing: 'Editing', groupNotes: 'Notes', groupLanguage: 'Language & translation', groupAi: 'AI writing notes', errUnsupportedType: 'The extension is not a readable type (keep .md / .txt …)', setMath: 'Formulas ($…$ and $$…$$, rendered by KaTeX)', setEditKeys: 'Editing shortcuts — these five collide with DSH on macOS, so they can be rebound', editKeyListen: 'Press the new keys… (Esc cancels, Backspace: default)', editKeyReset: 'Click to rebind; Backspace restores the default', editKeyNeedModifier: 'Use ⌘ or ⌃ in the combination — a bare key would be swallowed while typing', editKeyReserved: '{key} is DSH\'s own shortcut — choose another', editKeyTaken: '{key} already belongs to another command here', editKeyDuplicateLine: 'Duplicate line', editKeyQuote: 'Blockquote', setLinkPreview: 'Hover preview of linked notes', previewLoading: 'Loading…', previewTruncated: '… only the first 64K characters are shown — click the title to open the whole note', previewMissing: 'Nothing to preview here',
 					saveConflict: 'The file changed on disk — review the changes before saving over them',
 					fmtBold: 'Bold', fmtItalic: 'Italic', fmtStrike: 'Strikethrough', fmtCode: 'Inline code', fmtHighlight: 'Highlight', fmtLink: 'Link', wikiNotFound: '"{name}" — no note of that name in the notes library', insertMenu: 'Insert', insertDate: 'Date', insertTime: 'Time', insertDivider: 'Divider', insertCode: 'Code block', insertTable: 'Table (2 × 2)', insertTask: 'Task', insertQuote: 'Blockquote', insertLink: 'Link', insertCallout: 'Callout', insertLinkText: 'text', insertTemplate: 'Apply a template', templateListTitle: 'Templates', templateNone: 'The template folder holds no Markdown template', templateBack: 'Back', templateNeedFolder: 'Set the template folder (inside the notes library) in ⚙ first', insertCalloutTitle: 'Title', insertCol: 'Column', insertNoCaret: 'Put the caret where it should go first', setAutosave: 'Autosave (2 seconds after you stop typing)', setDailyDir: 'Folder for today\'s note', dailyDirPlaceholder: 'empty = the notes library itself', dailyNote: 'Today\'s note', autoSaved: 'Saved automatically', setTemplateDir: 'Template folder (in the notes library)', templateDirPlaceholder: 'e.g. templates', setDailyTemplate: 'Template for today\'s note (file name)', dailyTemplatePlaceholder: 'empty = an empty note', templateMissing: 'Template not found', dropTooLarge: 'The dropped file is over 10 MB', dropExists: 'A file of that name is already in assets/ — the link points at it', dropFailed: 'Could not add the dropped file', taskToggle: 'Task — Ctrl/Cmd+Shift+9', wwTooLarge: 'Over {limit}K characters — source editor', wwTooLargeTitle: 'The document is longer than the WYSIWYG limit (524,288 characters, by string length), so it opens in the source editor. The editing commands work there too.', keptMineUnsaved: 'Your draft is kept. Press Ctrl/Cmd+S to write it over the disk version.', reloadConfirm: 'Discard your unsaved changes and reload the file from disk?',
 					reloadedFromDisk: 'Reloaded — file changed on disk', externalChanged: 'This file changed on disk while you are editing it', reloadNow: 'Reload from disk', keepEditing: 'Keep editing',
 					viewDiff: 'View changes', diffTitle: 'The file changed on disk', diffIntro: 'Changes in the disk version, relative to your draft:', diffLegendDel: 'lines removed from the draft', diffLegendAdd: 'lines added by the disk version', diffGap: '⋯ {n} unchanged lines — click to show', diffTakeDisk: 'Use disk version', diffKeepMine: 'Keep my draft', diffMerge: 'Merge both', diffCopy: 'Copy diff', diffMine: 'My draft', diffDisk: 'Disk version', diffTooLarge: 'More than {n} changed lines — merging is off. Compare the two versions below, then use the disk version or keep your draft.', diffLoadFailed: 'Could not read the disk version', diffNoEditor: 'The editor is not available — use the disk version or keep editing', diffNoChange: 'No differences: the disk version matches your draft.', diffMerged: 'Merged the disk changes into the draft — not saved yet. Press Ctrl/Cmd+S to save.', diffMergedConflicts: '{n} conflict(s) — your version was kept there. Check these places, then save.', diffMergedNewer: 'The file changed again while the dialog was open — merged against the newest disk version.',
 					rowConfig: 'Settings', cfgCtxInject: 'Inject active document outline into chat context', cfgCtxInjectHint: 'Lets the assistant see which document you are reading', cfgAutoReload: 'Auto-reload on external changes', cfgAutoReloadHint: 'Reload the reader when the file changes on disk', cfgTool: 'doc_reader agent tool', cfgToolHint: 'Let the assistant read local documents in chat', cfgCommand: '/doc slash command', cfgCommandHint: 'Open recent documents from the chat box', cfgOutlineCount: 'Outline entries injected', cfgNoteTool: 'Let the assistant write notes', cfgNoteToolHint: 'Lets the assistant create, append to and replace notes in your notes library (the note tool)', cfgNoteConfirm: 'Confirm before the assistant writes', cfgNoteConfirm_always: 'Every time', cfgNoteConfirm_first: 'First time per session', cfgNoteConfirm_never: 'Never', cfgNoteConfirmHint: 'Writes stay inside the notes library; an edited note is backed up first (kept 30 days)', translate: 'Translate', translating: 'Translating…', translationFailed: 'Translation failed', translateTitle: 'Translation', translateTarget: 'Translate into', retry: 'Retry', copied: 'Copied ✓', translateEngine: 'Translation engine', translateEngineBing: 'Bing (free, anonymous)', translateEngineGoogle: 'Google (free, anonymous)', translateEngineDsh: 'DSH model (configured provider)', translateModelLabel: 'Model', translateGoogleEndpointLabel: 'Google-compatible endpoint', translateGoogleEndpointHint: 'empty = translate.googleapis.com — any public https reverse proxy works', translateGoogleEndpointRule: 'Public https domain names only — IP addresses and names resolving to private or reserved addresses are refused, and nothing is stored. Checked again on every use; redirects are not followed.', endpointMigrated: 'The translation endpoint saved by an older version was moved into Settings (the Host stores and checks it now)', endpointMigrateRefused: 'The translation endpoint saved by an older version was not taken over — open ⚙ settings to fix it', endpointMigratePending: 'The translation endpoint saved by an older version could not be handed over yet — it is retried on the next open, or open ⚙ settings', translateCopy: 'Copy', aiEdit: 'AI edit', aiTitle: 'AI edit', aiModel: 'Model', aiModelDefault: 'DSH default model', aiMode: 'Instruction', aiMode_rewrite: 'Rewrite', aiMode_polish: 'Polish', aiMode_expand: 'Expand', aiMode_continue: 'Continue', aiMode_summarize: 'Summarize', aiMode_custom: 'Custom', aiInstructionPlaceholder: 'Describe what to do with this text', aiRun: 'Generate', aiRunning: 'Generating…', aiFailed: 'AI failed', aiReplace: 'Replace selection', aiInsert: 'Insert after selection', aiStale: 'The selection changed — select the text again and retry.', aiApplied: 'Applied the AI edit (Ctrl/Cmd+Z to undo)', aiEmptyInstruction: 'Describe what to do with the text first', saveAsNote: 'Save as note', noteSaving: 'Saving…', noteSavedOpen: 'Saved as note — click to open', noteSaveFailed: 'Could not save the note',
-					openInMainPanel: 'Open in the reader panel', openInOfficialPreview: 'Open with the built-in preview', readInRightbar: 'Read in the right sidebar', quoteNoSelection: 'Select some text in the document first', pathUnresolved: 'Cannot determine the file location: the address carries no absolute path. Open it in the reader panel instead.', rightTabEmpty: 'Open a document to read it here', quoteToChat: 'Quote to chat', quotedToChat: 'Quoted into the chat input', quoteCopied: 'Quote copied — paste it into the chat', quoteFailed: 'Could not quote — copy manually', menuCopy: 'Copy', menuSearchInDoc: 'Search in document', copied: 'Copied', copyPath: 'Copy file path', searchUnavailable: 'Search is not available in this view', atDocs: 'Recent documents', searchJumped: 'Searched in chapter', shortcutOpen: 'Open the doc reader and focus its path box', converting: 'Converting document…',
+					openInMainPanel: 'Open in the reader panel', openInOfficialPreview: 'Open with the built-in preview', readInRightbar: 'Read in the right sidebar', quoteNoSelection: 'Select some text in the document first', pathUnresolved: 'Cannot determine the file location: the address carries no absolute path. Open it in the reader panel instead.', rightTabEmpty: 'Open a document to read it here', quoteToChat: 'Quote to chat', quotedToChat: 'Quoted into the chat input', quoteCopied: 'Quote copied — paste it into the chat', quoteFailed: 'Could not quote — copy manually', menuCopy: 'Copy', menuSearchInDoc: 'Search in document', copied: 'Copied', copyFailed: 'Copy failed — copy manually', copyPath: 'Copy file path', searchUnavailable: 'Search is not available in this view', atDocs: 'Recent documents', searchJumped: 'Searched in chapter', shortcutOpen: 'Open the doc reader and focus its path box', converting: 'Converting document…',
 					menuBrowseFolder: 'Browse this folder in the reader', menuOpenFailed: 'Could not open it in the reader',
 					relatedSessions: 'Related sessions', backlinks: 'Backlinks', wikiAc: 'Link a note', wikiLinksUpdated: '{n} links updated', wikiLinksMissed: '{n} links could not be updated', autosavePaused: 'Autosave is paused until this conflict is resolved (keep my changes / merge / reload)', draftStashFailed: 'The unsaved-changes stash could not be written (browser storage is full) — save your document', backlinksLoading: 'Looking for links to this note…', crashed: 'The reader ran into an error', reload: 'Reload the reader', backlinksEmpty: 'No note links to this one', backlinksUnavailable: 'Backlinks are unavailable right now', unlinkedMentions: 'Unlinked mentions', relatedLoading: 'Looking up related sessions…', relatedEmpty: 'No session mentions this note', relatedUnavailable: 'Related sessions are unavailable right now', untitledSession: 'Untitled session', relJustNow: 'Just now', relMinutesAgo: '{n} min ago', relHoursAgo: '{n} h ago', relDaysAgo: '{n} d ago', relHits: '{n} hits', settingsRepoTip: 'Project home on GitHub (opens in your browser)', settingsStar: 'Find it useful? Leave a star', settingsDone: 'Done', settingsInstant: 'Changes are saved immediately; the reader panel picks them up the next time it opens.', saving: 'Saving…', cardInvalid: 'The card content is invalid, so it cannot be saved as a note.', cardShowMore: 'Show more', cardShowLess: 'Show less', cardNoReply: 'No answer from the app — check the notes library before retrying.', cardContent: 'Note content', cardDismiss: 'Not now',
 				},
@@ -12809,13 +12864,13 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					setDocxBreakPages: 'DOCX 分页渲染', save: '保存', cancel: '取消', close: '关闭',
 					searchMatchCase: '区分大小写', searchReplace: '替换', replaceWith: '替换为', replaceOne: '替换', replaceAll: '全部替换',
 					wordCount: '{words} 字 · {chars} 字符', wordCountTitle: '字数统计', frontMatter: '属性', setReadableWidth: '可读行宽', setSideSpacing: '正文左右最小间距(20–300 像素)', setSideSpacingHint: '开着「可读行宽」时正文居中、留白可能更大;关掉可读行宽后就是所填的值(面板很窄时会自动收小)。', sideSpacingNow: '当前面板:两侧各留白 {n} 像素。', setShowChars: '字数统计显示字符数',
-					setLineNumbers: '显示行号', setLineNumbersHint: '源码编辑器与所见即所得编辑器左侧显示行号(像代码编辑器)', wordCountWords: '{words} 字', settingsGroups: '设置分组', settingsSearch: '搜索设置项', settingsSearchLabel: '搜索设置项', settingsSearchClear: '清除搜索', settingsNoMatch: '没有与「{q}」相符的设置项', editKeyListenShort: '按下组合键…', deleteManyConfirm: '删除所选的 {n} 项？文件夹会连同里面的内容一起删除。', deletedMany: '已删除 {n} 项', editKeyListenHint: 'Esc 取消 · 退格恢复默认', groupReading: '阅读', groupEditing: '编辑', groupNotes: '笔记', groupLanguage: '语言与翻译', groupAi: 'AI 写入笔记', errUnsupportedType: '扩展名不是可读类型（保留 .md / .txt 等）', setMath: '公式（$…$ 与 $$…$$，KaTeX 渲染）', setEditKeys: '编辑快捷键——这五条在 macOS 上和 DSH 自己的键冲突，可以改绑', editKeyListen: '按下新的组合键…（Esc 取消，退格恢复默认）', editKeyReset: '点击改绑；退格恢复默认', editKeyNeedModifier: '组合键里要有 ⌘ 或 ⌃——单独一个键会在打字时被吃掉', editKeyReserved: '{key} 是 DSH 自己的快捷键，换一个', editKeyTaken: '{key} 已经是这里另一条命令的键', editKeyDuplicateLine: '复制当前行', editKeyQuote: '引用', setLinkPreview: '悬停预览链接的笔记', previewLoading: '加载中…', previewTruncated: '…只显示前 64K 字符，点标题打开完整笔记', previewMissing: '这里没有可预览的内容',
+					setLineNumbers: '显示行号', setLineNumbersHint: '源码编辑器与所见即所得编辑器左侧显示行号(像代码编辑器)', wordCountWords: '{words} 字', settingsGroups: '设置分组', settingsSearch: '搜索设置项', settingsSearchLabel: '搜索设置项', settingsSearchClear: '清除搜索', settingsNoMatch: '没有与「{q}」相符的设置项', editKeyListenShort: '按下组合键…', deleteManyConfirm: '删除所选的 {n} 项？文件夹会连同里面的内容一起删除。', deletedMany: '已删除 {n} 项', deleteManyTrashNote: '其中的图片等非笔记文件:macOS 上移入废纸篓,其他系统直接删除。', deleteImageConfirm: '删除该图片?macOS 上移入废纸篓,其他系统直接删除。', deleteFileConfirm: '删除该文件?macOS 上移入废纸篓,其他系统直接删除。', deletedTrashed: '已删除 · 已移入废纸篓', trashedMany: '其中 {n} 项已移入废纸篓', errDeleteFailed: '无法删除「{name}」({code}),文件未动——请到文件管理器里删除', editKeyListenHint: 'Esc 取消 · 退格恢复默认', groupReading: '阅读', groupEditing: '编辑', groupNotes: '笔记', groupLanguage: '语言与翻译', groupAi: 'AI 写入笔记', errUnsupportedType: '扩展名不是可读类型（保留 .md / .txt 等）', setMath: '公式（$…$ 与 $$…$$，KaTeX 渲染）', setEditKeys: '编辑快捷键——这五条在 macOS 上和 DSH 自己的键冲突，可以改绑', editKeyListen: '按下新的组合键…（Esc 取消，退格恢复默认）', editKeyReset: '点击改绑；退格恢复默认', editKeyNeedModifier: '组合键里要有 ⌘ 或 ⌃——单独一个键会在打字时被吃掉', editKeyReserved: '{key} 是 DSH 自己的快捷键，换一个', editKeyTaken: '{key} 已经是这里另一条命令的键', editKeyDuplicateLine: '复制当前行', editKeyQuote: '引用', setLinkPreview: '悬停预览链接的笔记', previewLoading: '加载中…', previewTruncated: '…只显示前 64K 字符，点标题打开完整笔记', previewMissing: '这里没有可预览的内容',
 					saveConflict: '磁盘上的文件有改动，请先查看差异或重载，再决定是否保存',
 					fmtBold: '粗体', fmtItalic: '斜体', fmtStrike: '删除线', fmtCode: '行内代码', fmtHighlight: '高亮', fmtLink: '链接', wikiNotFound: '笔记库里没有找到「{name}」', insertMenu: '插入', insertDate: '日期', insertTime: '时间', insertDivider: '分隔线', insertCode: '代码块', insertTable: '表格(2 × 2)', insertTask: '任务', insertQuote: '引用', insertLink: '链接', insertCallout: '标注块', insertLinkText: '文字', insertTemplate: '套用模板', templateListTitle: '模板', templateNone: '模板文件夹里没有 Markdown 模板', templateBack: '返回', templateNeedFolder: '请先在 ⚙ 里设置模板文件夹（笔记库内）', insertCalloutTitle: '标题', insertCol: '列', insertNoCaret: '先把光标放到要插入的位置', setAutosave: '自动保存(停止输入 2 秒后)', setDailyDir: '今日笔记所在文件夹', dailyDirPlaceholder: '留空 = 笔记库根目录', dailyNote: '今日笔记', autoSaved: '已自动保存', setTemplateDir: '模板文件夹(笔记库内)', templateDirPlaceholder: '例如 模板', setDailyTemplate: '今日笔记的模板(文件名)', dailyTemplatePlaceholder: '留空 = 空笔记', templateMissing: '没有找到模板', dropTooLarge: '拖入的文件超过 10 MB', dropExists: 'assets/ 里已有同名文件，链接指向它', dropFailed: '拖入文件失败', taskToggle: '任务 — Ctrl/Cmd+Shift+9', wwTooLarge: '超过 {limit}K 字符 — 源码编辑器', wwTooLargeTitle: '文档超过了所见即所得的上限(按字符数计 524,288),改用源码编辑器;编辑命令在这里同样可用。', keptMineUnsaved: '已保留你的草稿。按 Ctrl/Cmd+S 保存就会覆盖磁盘上的版本。', reloadConfirm: '放弃未保存的改动，重新加载磁盘上的文件？',
 					reloadedFromDisk: '文件在磁盘上已变更，已自动重载', externalChanged: '编辑中的文件已在磁盘上被修改', reloadNow: '重载磁盘版本', keepEditing: '继续编辑',
 					viewDiff: '查看差异', diffTitle: '磁盘上的文件有改动', diffIntro: '磁盘上的新版本相对于你的草稿的改动:', diffLegendDel: '行将从草稿移除', diffLegendAdd: '行由磁盘版本新增', diffGap: '⋯ {n} 行未改动,点击展开', diffTakeDisk: '采用磁盘版', diffKeepMine: '保留我的草稿', diffMerge: '合并两者', diffCopy: '复制差异', diffMine: '我的草稿', diffDisk: '磁盘版本', diffTooLarge: '改动超过 {n} 行,不做合并。请在下方对照两个版本,再选择采用磁盘版或保留草稿。', diffLoadFailed: '读取磁盘版本失败', diffNoEditor: '编辑器不可用,可重载磁盘版或继续编辑', diffNoChange: '没有差异,磁盘版本与你的草稿一致。', diffMerged: '已把磁盘上的改动合并进草稿(尚未保存),按 Ctrl/Cmd+S 保存。', diffMergedConflicts: '{n} 处冲突,已保留你的版本。请检查这些位置后再保存。', diffMergedNewer: '查看期间磁盘文件又有变化,已按磁盘上的最新版本合并。',
 					rowConfig: '设置', cfgCtxInject: '把当前文档大纲注入对话上下文', cfgCtxInjectHint: '让助手知道你正在阅读的文档', cfgAutoReload: '外部修改自动刷新', cfgAutoReloadHint: '文件在磁盘上变化时自动重载阅读器', cfgTool: 'doc_reader 对话工具', cfgToolHint: '让助手在对话中读取本地文档', cfgCommand: '/doc 斜杠命令', cfgCommandHint: '在输入框快速打开最近文档', cfgOutlineCount: '注入的大纲条数', cfgNoteTool: '允许 AI 写入笔记库', cfgNoteToolHint: '开启后对话中的助手可以新建、追加、替换笔记库里的笔记(工具名 note)', cfgNoteConfirm: 'AI 写入笔记前的确认', cfgNoteConfirm_always: '每次', cfgNoteConfirm_first: '每个会话首次', cfgNoteConfirm_never: '从不', cfgNoteConfirmHint: '写入范围仅限笔记库;改动已有笔记前会自动备份(保留 30 天)', translate: '翻译', translating: '翻译中…', translationFailed: '翻译失败', translateTitle: '翻译结果', translateTarget: '翻译目标语言', retry: '重试', copied: '已复制 ✓', translateEngine: '翻译引擎', translateEngineBing: '必应(免费匿名)', translateEngineGoogle: 'Google(免费匿名)', translateEngineDsh: 'DSH 模型(已配置的服务商)', translateModelLabel: '模型', translateGoogleEndpointLabel: 'Google 兼容端点', translateGoogleEndpointHint: '留空用 translate.googleapis.com,可填公网 https 反代', translateGoogleEndpointRule: '只接受公网 https 域名:IP 地址、解析到内网或保留地址的域名都会被拒绝,不会保存。每次使用时再校验一次,不跟随重定向。', endpointMigrated: '旧版本保存的翻译端点已迁到设置(现在由 Host 保存并校验)', endpointMigrateRefused: '旧版本保存的翻译端点未迁移——打开 ⚙ 设置修改', endpointMigratePending: '旧版本保存的翻译端点暂时无法迁移——下次打开时重试,或打开 ⚙ 设置', translateCopy: '复制', aiEdit: 'AI 编辑', aiTitle: 'AI 编辑', aiModel: '模型', aiModelDefault: '跟随 DSH 默认模型', aiMode: '指令', aiMode_rewrite: '改写', aiMode_polish: '润色', aiMode_expand: '扩写', aiMode_continue: '续写', aiMode_summarize: '总结要点', aiMode_custom: '自定义', aiInstructionPlaceholder: '描述你想怎么处理这段文字', aiRun: '生成', aiRunning: '生成中…', aiFailed: 'AI 处理失败', aiReplace: '替换选区', aiInsert: '插入选区之后', aiStale: '选区已变化,请重新选择后再试', aiApplied: '已应用 AI 修改(Ctrl/Cmd+Z 可撤销)', aiEmptyInstruction: '请先填写自定义指令', saveAsNote: '存为笔记', noteSaving: '保存中…', noteSavedOpen: '已存为笔记 — 点击打开', noteSaveFailed: '存为笔记失败',
-					openInMainPanel: '在主面板打开', openInOfficialPreview: '用官方预览打开', readInRightbar: '在右栏阅读', quoteNoSelection: '请先在文档中选中要引用的文字', pathUnresolved: '无法确定文件位置：该地址不是绝对路径，请改用主面板打开', rightTabEmpty: '在对话里打开一个文档，即可在这里阅读', quoteToChat: '引用到对话', quotedToChat: '已引用到对话输入框', quoteCopied: '引用已复制，粘贴到对话输入框即可', quoteFailed: '引用失败，请手动复制', menuCopy: '复制', menuSearchInDoc: '在文档中搜索', copied: '已复制', copyPath: '复制文件路径', searchUnavailable: '当前视图不支持搜索', atDocs: '最近文档', searchJumped: '已跳转搜索', shortcutOpen: '打开文档阅读器并聚焦路径输入', converting: '正在转换文档…',
+					openInMainPanel: '在主面板打开', openInOfficialPreview: '用官方预览打开', readInRightbar: '在右栏阅读', quoteNoSelection: '请先在文档中选中要引用的文字', pathUnresolved: '无法确定文件位置：该地址不是绝对路径，请改用主面板打开', rightTabEmpty: '在对话里打开一个文档，即可在这里阅读', quoteToChat: '引用到对话', quotedToChat: '已引用到对话输入框', quoteCopied: '引用已复制，粘贴到对话输入框即可', quoteFailed: '引用失败，请手动复制', menuCopy: '复制', menuSearchInDoc: '在文档中搜索', copied: '已复制', copyFailed: '复制失败，请手动复制', copyPath: '复制文件路径', searchUnavailable: '当前视图不支持搜索', atDocs: '最近文档', searchJumped: '已跳转搜索', shortcutOpen: '打开文档阅读器并聚焦路径输入', converting: '正在转换文档…',
 					menuBrowseFolder: '在阅读器中浏览此文件夹', menuOpenFailed: '无法在阅读器中打开',
 					relatedSessions: '相关会话', backlinks: '反向链接', wikiAc: '链接到笔记', wikiLinksUpdated: '已更新 {n} 处双链', wikiLinksMissed: '另有 {n} 处链接没能自动更新', autosavePaused: '自动保存已暂停，处理这次冲突后恢复（保留我的修改 / 合并 / 重载）', draftStashFailed: '未保存改动的暂存写不进去（浏览器存储已满），请及时保存', backlinksLoading: '正在查找链接到这里的笔记…', crashed: '阅读器出了错', reload: '重新加载阅读器', backlinksEmpty: '没有笔记链接到这里', backlinksUnavailable: '暂时无法查询反向链接', unlinkedMentions: '未链接的提及', relatedLoading: '正在查找相关会话…', relatedEmpty: '没有提到这篇笔记的会话', relatedUnavailable: '暂时无法查询相关会话', untitledSession: '未命名会话', relJustNow: '刚刚', relMinutesAgo: '{n} 分钟前', relHoursAgo: '{n} 小时前', relDaysAgo: '{n} 天前', relHits: '{n} 处命中', settingsRepoTip: '项目主页（GitHub，在浏览器中打开）', settingsStar: '觉得好用？点个 Star', settingsDone: '完成', settingsInstant: '改动立即保存，阅读器面板重新打开后生效。', saving: '保存中…', cardInvalid: '卡片内容无效，无法存为笔记。', cardShowMore: '展开', cardShowLess: '收起', cardNoReply: '没有收到应用的应答，重试前请先查看笔记库。', cardContent: '笔记内容', cardDismiss: '暂不',
 				},
@@ -12844,13 +12899,13 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					setDocxBreakPages: 'DOCX 分頁渲染', save: '儲存', cancel: '取消', close: '關閉',
 					searchMatchCase: '區分大小寫', searchReplace: '取代', replaceWith: '取代為', replaceOne: '取代', replaceAll: '全部取代',
 					wordCount: '{words} 字 · {chars} 字元', wordCountTitle: '字數統計', frontMatter: '屬性', setReadableWidth: '可讀行寬', setSideSpacing: '內文左右最小間距(20–300 像素)', setSideSpacingHint: '開著「可讀行寬」時內文置中、留白可能更大;關掉可讀行寬後就是所填的值(面板很窄時會自動收小)。', sideSpacingNow: '目前面板:兩側各留白 {n} 像素。', setShowChars: '字數統計顯示字元數',
-					setLineNumbers: '顯示行號', setLineNumbersHint: '原始碼編輯器與所見即所得編輯器左側顯示行號(像程式碼編輯器)', wordCountWords: '{words} 字', settingsGroups: '設定分組', settingsSearch: '搜尋設定項', settingsSearchLabel: '搜尋設定項', settingsSearchClear: '清除搜尋', settingsNoMatch: '沒有與「{q}」相符的設定項', editKeyListenShort: '按下組合鍵…', deleteManyConfirm: '刪除所選的 {n} 項？資料夾會連同裡面的內容一起刪除。', deletedMany: '已刪除 {n} 項', editKeyListenHint: 'Esc 取消 · 退格恢復預設', groupReading: '閱讀', groupEditing: '編輯', groupNotes: '筆記', groupLanguage: '語言與翻譯', groupAi: 'AI 寫入筆記', errUnsupportedType: '副檔名不是可讀類型（保留 .md / .txt 等）', setMath: '公式（$…$ 與 $$…$$，KaTeX 渲染）', setEditKeys: '編輯快速鍵——這五條在 macOS 上和 DSH 自己的鍵衝突，可以改綁', editKeyListen: '按下新的組合鍵…（Esc 取消，退格恢復預設）', editKeyReset: '點擊改綁；退格恢復預設', editKeyNeedModifier: '組合鍵裡要有 ⌘ 或 ⌃——單獨一個鍵會在打字時被吃掉', editKeyReserved: '{key} 是 DSH 自己的快速鍵，換一個', editKeyTaken: '{key} 已經是這裡另一條命令的鍵', editKeyDuplicateLine: '複製目前行', editKeyQuote: '引用', setLinkPreview: '懸停預覽連結的筆記', previewLoading: '載入中…', previewTruncated: '…只顯示前 64K 字元，點標題開啟完整筆記', previewMissing: '這裡沒有可預覽的內容',
+					setLineNumbers: '顯示行號', setLineNumbersHint: '原始碼編輯器與所見即所得編輯器左側顯示行號(像程式碼編輯器)', wordCountWords: '{words} 字', settingsGroups: '設定分組', settingsSearch: '搜尋設定項', settingsSearchLabel: '搜尋設定項', settingsSearchClear: '清除搜尋', settingsNoMatch: '沒有與「{q}」相符的設定項', editKeyListenShort: '按下組合鍵…', deleteManyConfirm: '刪除所選的 {n} 項？資料夾會連同裡面的內容一起刪除。', deletedMany: '已刪除 {n} 項', deleteManyTrashNote: '其中的圖片等非筆記檔案:macOS 上移入廢紙簍,其他系統直接刪除。', deleteImageConfirm: '刪除該圖片?macOS 上移入廢紙簍,其他系統直接刪除。', deleteFileConfirm: '刪除該檔案?macOS 上移入廢紙簍,其他系統直接刪除。', deletedTrashed: '已刪除 · 已移入廢紙簍', trashedMany: '其中 {n} 項已移入廢紙簍', errDeleteFailed: '無法刪除「{name}」({code}),檔案未動——請到檔案管理員裡刪除', editKeyListenHint: 'Esc 取消 · 退格恢復預設', groupReading: '閱讀', groupEditing: '編輯', groupNotes: '筆記', groupLanguage: '語言與翻譯', groupAi: 'AI 寫入筆記', errUnsupportedType: '副檔名不是可讀類型（保留 .md / .txt 等）', setMath: '公式（$…$ 與 $$…$$，KaTeX 渲染）', setEditKeys: '編輯快速鍵——這五條在 macOS 上和 DSH 自己的鍵衝突，可以改綁', editKeyListen: '按下新的組合鍵…（Esc 取消，退格恢復預設）', editKeyReset: '點擊改綁；退格恢復預設', editKeyNeedModifier: '組合鍵裡要有 ⌘ 或 ⌃——單獨一個鍵會在打字時被吃掉', editKeyReserved: '{key} 是 DSH 自己的快速鍵，換一個', editKeyTaken: '{key} 已經是這裡另一條命令的鍵', editKeyDuplicateLine: '複製目前行', editKeyQuote: '引用', setLinkPreview: '懸停預覽連結的筆記', previewLoading: '載入中…', previewTruncated: '…只顯示前 64K 字元，點標題開啟完整筆記', previewMissing: '這裡沒有可預覽的內容',
 					saveConflict: '磁碟上的檔案有變動，請先查看差異或重新載入，再決定是否儲存',
 					fmtBold: '粗體', fmtItalic: '斜體', fmtStrike: '刪除線', fmtCode: '行內程式碼', fmtHighlight: '醒目提示', fmtLink: '連結', wikiNotFound: '筆記庫裡沒有找到「{name}」', insertMenu: '插入', insertDate: '日期', insertTime: '時間', insertDivider: '分隔線', insertCode: '程式碼區塊', insertTable: '表格(2 × 2)', insertTask: '待辦事項', insertQuote: '引用', insertLink: '連結', insertCallout: '標註區塊', insertLinkText: '文字', insertTemplate: '套用範本', templateListTitle: '範本', templateNone: '範本資料夾裡沒有 Markdown 範本', templateBack: '返回', templateNeedFolder: '請先在 ⚙ 裡設定範本資料夾（筆記庫內）', insertCalloutTitle: '標題', insertCol: '欄', insertNoCaret: '先把游標放到要插入的位置', setAutosave: '自動儲存(停止輸入 2 秒後)', setDailyDir: '今日筆記所在資料夾', dailyDirPlaceholder: '留空 = 筆記庫根目錄', dailyNote: '今日筆記', autoSaved: '已自動儲存', setTemplateDir: '模板資料夾(筆記庫內)', templateDirPlaceholder: '例如 範本', setDailyTemplate: '今日筆記的範本(檔名)', dailyTemplatePlaceholder: '留空 = 空筆記', templateMissing: '沒有找到範本', dropTooLarge: '拖入的檔案超過 10 MB', dropExists: 'assets/ 裡已有同名檔案，連結指向它', dropFailed: '拖入檔案失敗', taskToggle: '待辦事項 — Ctrl/Cmd+Shift+9', wwTooLarge: '超過 {limit}K 字元 — 原始碼編輯器', wwTooLargeTitle: '文件超過了所見即所得的上限(按字元數計 524,288),改用原始碼編輯器;編輯命令在這裡同樣可用。', keptMineUnsaved: '已保留你的草稿。按 Ctrl/Cmd+S 儲存就會覆寫磁碟上的版本。', reloadConfirm: '放棄未儲存的變更，重新載入磁碟上的檔案？',
 					reloadedFromDisk: '檔案在磁碟上已變更，已自動重新載入', externalChanged: '編輯中的檔案已在磁碟上被修改', reloadNow: '重新載入磁碟版本', keepEditing: '繼續編輯',
 					viewDiff: '查看差異', diffTitle: '磁碟上的檔案有變更', diffIntro: '磁碟上的新版本相對於你的草稿的變更:', diffLegendDel: '行將從草稿移除', diffLegendAdd: '行由磁碟版本新增', diffGap: '⋯ {n} 行未變更,點擊展開', diffTakeDisk: '採用磁碟版', diffKeepMine: '保留我的草稿', diffMerge: '合併兩者', diffCopy: '複製差異', diffMine: '我的草稿', diffDisk: '磁碟版本', diffTooLarge: '變更超過 {n} 行,不做合併。請在下方對照兩個版本,再選擇採用磁碟版或保留草稿。', diffLoadFailed: '讀取磁碟版本失敗', diffNoEditor: '編輯器不可用,可重新載入磁碟版或繼續編輯', diffNoChange: '沒有差異,磁碟版本與你的草稿一致。', diffMerged: '已把磁碟上的變更合併進草稿(尚未儲存),按 Ctrl/Cmd+S 儲存。', diffMergedConflicts: '{n} 處衝突,已保留你的版本。請檢查這些位置後再儲存。', diffMergedNewer: '檢視期間磁碟檔案又有變化,已按磁碟上的最新版本合併。',
 					rowConfig: '設定', cfgCtxInject: '把目前文件大綱注入對話上下文', cfgCtxInjectHint: '讓助手知道你正在閱讀的文件', cfgAutoReload: '外部修改自動重新載入', cfgAutoReloadHint: '檔案在磁碟上變化時自動重新載入閱讀器', cfgTool: 'doc_reader 對話工具', cfgToolHint: '讓助手在對話中讀取本機文件', cfgCommand: '/doc 斜線命令', cfgCommandHint: '在輸入框快速開啟最近文件', cfgOutlineCount: '注入的大綱條數', cfgNoteTool: '允許 AI 寫入筆記庫', cfgNoteToolHint: '開啟後對話中的助手可以新建、追加、替換筆記庫裡的筆記(工具名 note)', cfgNoteConfirm: 'AI 寫入筆記前的確認', cfgNoteConfirm_always: '每次', cfgNoteConfirm_first: '每個會話首次', cfgNoteConfirm_never: '從不', cfgNoteConfirmHint: '寫入範圍僅限筆記庫;改動已有筆記前會自動備份(保留 30 天)', translate: '翻譯', translating: '翻譯中…', translationFailed: '翻譯失敗', translateTitle: '翻譯結果', translateTarget: '翻譯目標語言', retry: '重試', copied: '已複製 ✓', translateEngine: '翻譯引擎', translateEngineBing: '必應(免費匿名)', translateEngineGoogle: 'Google(免費匿名)', translateEngineDsh: 'DSH 模型(已設定的服務商)', translateModelLabel: '模型', translateGoogleEndpointLabel: 'Google 相容端點', translateGoogleEndpointHint: '留空用 translate.googleapis.com,可填公網 https 反向代理', translateGoogleEndpointRule: '只接受公網 https 網域名稱:IP 位址、解析到內網或保留位址的網域名稱都會被拒絕,不會儲存。每次使用時再校驗一次,不跟隨重新導向。', endpointMigrated: '舊版本儲存的翻譯端點已遷到設定(現在由 Host 儲存並校驗)', endpointMigrateRefused: '舊版本儲存的翻譯端點未遷移——開啟 ⚙ 設定修改', endpointMigratePending: '舊版本儲存的翻譯端點暫時無法遷移——下次開啟時重試,或開啟 ⚙ 設定', translateCopy: '複製', aiEdit: 'AI 編輯', aiTitle: 'AI 編輯', aiModel: '模型', aiModelDefault: '跟隨 DSH 預設模型', aiMode: '指令', aiMode_rewrite: '改寫', aiMode_polish: '潤飾', aiMode_expand: '擴寫', aiMode_continue: '續寫', aiMode_summarize: '總結要點', aiMode_custom: '自訂', aiInstructionPlaceholder: '描述你想怎麼處理這段文字', aiRun: '產生', aiRunning: '產生中…', aiFailed: 'AI 處理失敗', aiReplace: '取代選取範圍', aiInsert: '插入至選取範圍之後', aiStale: '選取範圍已變更,請重新選取後再試', aiApplied: '已套用 AI 修改(Ctrl/Cmd+Z 可復原)', aiEmptyInstruction: '請先填寫自訂指令', saveAsNote: '存成筆記', noteSaving: '儲存中…', noteSavedOpen: '已存成筆記 — 點擊開啟', noteSaveFailed: '存成筆記失敗',
-					openInMainPanel: '在主面板開啟', openInOfficialPreview: '用內建預覽開啟', readInRightbar: '在右欄閱讀', quoteNoSelection: '請先在文件中選取要引用的文字', pathUnresolved: '無法確定文件位置：該位址不是絕對路徑，請改用主面板開啟', rightTabEmpty: '在對話裡開啟一個文件，即可在這裡閱讀', quoteToChat: '引用到對話', quotedToChat: '已引用到對話輸入框', quoteCopied: '引用已複製，貼到對話輸入框即可', quoteFailed: '引用失敗，請手動複製', menuCopy: '複製', menuSearchInDoc: '在文件中搜尋', copied: '已複製', copyPath: '複製文件路徑', searchUnavailable: '目前檢視不支援搜尋', atDocs: '最近文件', searchJumped: '已跳轉搜尋', shortcutOpen: '開啟文件閱讀器並聚焦路徑輸入', converting: '正在轉換文件…',
+					openInMainPanel: '在主面板開啟', openInOfficialPreview: '用內建預覽開啟', readInRightbar: '在右欄閱讀', quoteNoSelection: '請先在文件中選取要引用的文字', pathUnresolved: '無法確定文件位置：該位址不是絕對路徑，請改用主面板開啟', rightTabEmpty: '在對話裡開啟一個文件，即可在這裡閱讀', quoteToChat: '引用到對話', quotedToChat: '已引用到對話輸入框', quoteCopied: '引用已複製，貼到對話輸入框即可', quoteFailed: '引用失敗，請手動複製', menuCopy: '複製', menuSearchInDoc: '在文件中搜尋', copied: '已複製', copyFailed: '複製失敗，請手動複製', copyPath: '複製文件路徑', searchUnavailable: '目前檢視不支援搜尋', atDocs: '最近文件', searchJumped: '已跳轉搜尋', shortcutOpen: '開啟文件閱讀器並聚焦路徑輸入', converting: '正在轉換文件…',
 					menuBrowseFolder: '在閱讀器中瀏覽此資料夾', menuOpenFailed: '無法在閱讀器中開啟',
 					relatedSessions: '相關會話', backlinks: '反向連結', wikiAc: '連結到筆記', wikiLinksUpdated: '已更新 {n} 處雙鏈', wikiLinksMissed: '另有 {n} 處連結沒能自動更新', autosavePaused: '自動儲存已暫停，處理這次衝突後恢復（保留我的修改 / 合併 / 重新載入）', draftStashFailed: '未儲存變更的暫存寫不進去（瀏覽器儲存已滿），請及時儲存', backlinksLoading: '正在尋找連結到這裡的筆記…', crashed: '閱讀器出了錯', reload: '重新載入閱讀器', backlinksEmpty: '沒有筆記連結到這裡', backlinksUnavailable: '暫時無法查詢反向連結', unlinkedMentions: '未連結的提及', relatedLoading: '正在尋找相關會話…', relatedEmpty: '沒有提到這篇筆記的會話', relatedUnavailable: '暫時無法查詢相關會話', untitledSession: '未命名會話', relJustNow: '剛剛', relMinutesAgo: '{n} 分鐘前', relHoursAgo: '{n} 小時前', relDaysAgo: '{n} 天前', relHits: '{n} 處命中', settingsRepoTip: '專案首頁（GitHub，在瀏覽器中開啟）', settingsStar: '覺得好用？點個 Star', settingsDone: '完成', settingsInstant: '改動立即儲存，閱讀器面板重新開啟後生效。', saving: '儲存中…', cardInvalid: '卡片內容無效，無法存成筆記。', cardShowMore: '展開', cardShowLess: '收合', cardNoReply: '沒有收到應用的回應，重試前請先查看筆記庫。', cardContent: '筆記內容', cardDismiss: '暫不',
 				},
@@ -13513,6 +13568,22 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				return null;
 			};
 		}
+		/** v2.0.2 (third review): ONE "last copy only" ticket for every copy that reports in the status line — the toolbar's
+		 * copy-path, the selection bar, the reader's own menu and the standard menu (each used to count on its own, so a late
+		 * failure of one could turn another's success into a failure). `live` counts the panels mounted: a copy that answers
+		 * after its panel closed says nothing — its request used to wait for the panel's next mount and pop up there. And a
+		 * panel that was closed and opened again is ANOTHER panel: the request remembers the generation it started in (fourth
+		 * review — a count of mounted panels, 1 → 0 → 1, let it through). */
+		const copyTicket = { seq: 0, live: 0, mount: 0 }; // `mount`: the generation of the panel — one more for every mount
+
+		/** v2.0.2: text to the clipboard — and whether it got there. The seven "copy" entries used to light their "Copied"
+		 * at the click: before navigator.clipboard.writeText had answered, without it, and against its refusal (a
+		 * document that is not focused, a permission denied). True only once the write resolved — no Clipboard API,
+		 * a synchronous throw and a rejected promise are all false, and the entries then say the copy failed. */
+		async function copyToClipboard(text) {
+			try { await navigator.clipboard.writeText(text); return true; } catch { return false; }
+		}
+
 		/** Quote a selection into the chat composer; returns 'chat' | 'copied' | null. */
 		async function quoteSelectionToChat(displayName, text) {
 			const trimmed = String(text ?? '').trim();
@@ -13525,12 +13596,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					if (actions.insertQuote(withSource)) return 'chat';
 				} catch { /* fall back to the clipboard */ }
 			}
-			try {
-				await navigator.clipboard.writeText(withSource);
-				return 'copied';
-			} catch {
-				return null;
-			}
+			return (await copyToClipboard(withSource)) ? 'copied' : null; // v2.0.2: one function decides what a failed copy is
 		}
 
 		// ---------- input-trigger source: "@doc" recent-documents references ----------
@@ -13769,9 +13835,12 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 										const outcome = await quoteSelectionToChat(name, text);
 										requestPanelAction({ type: 'flash', message: label(outcome === 'chat' ? 'panel.quotedToChat' : outcome === 'copied' ? 'panel.quoteCopied' : 'panel.quoteFailed') });
 									} },
-									{ id: 'copy', label: label('panel.menuCopy'), run: () => {
-										try { navigator.clipboard.writeText(text).catch(() => { /* clipboard denied */ }); } catch { /* clipboard denied */ }
-										requestPanelAction({ type: 'flash', message: label('panel.copied') });
+									{ id: 'copy', label: label('panel.menuCopy'), run: async () => { // v2.0.2: the note in the panel follows the clipboard — it said "Copied" whatever writeText did
+										const id = ++copyTicket.seq;
+										const mount = copyTicket.mount; // the generation of the panel it was started in
+										const ok = await copyToClipboard(text);
+										if (id !== copyTicket.seq || copyTicket.live === 0 || copyTicket.mount !== mount) return; // a later copy has taken over, or the panel it was started from is gone — closed, or closed and opened again: its request must not wait for a later panel — NO panel mounted now, or another one in its place
+										requestPanelAction({ type: 'flash', message: label(ok ? 'panel.copied' : 'panel.copyFailed') });
 									} },
 									{ id: 'search', label: label('panel.menuSearchInDoc'), run: () => { activateReader(); requestPanelAction({ type: 'search', term: text }); } },
 									{ id: 'translate', label: label('panel.translate'), run: () => { activateReader(); requestPanelAction({ type: 'translate', text }); } },

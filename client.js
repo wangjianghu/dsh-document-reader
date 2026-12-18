@@ -22,7 +22,7 @@ window.__ModuleLoader__.load({
 		// v2.0.0: from here on one number serves everywhere — npm, the GitHub tag and Release, and the
 		// version this settings title shows. Earlier builds numbered the client apart from the package
 		// (1.0.131 against 1.0.13); 2.0.0 is the first public release since 1.0.3.
-		const CLIENT_VERSION = '2.0.2';
+		const CLIENT_VERSION = '2.2.0';
 		// v1.0.131: the project's repository — the settings footer (the ⚙ card's and the standard settings page's) links here;
 		// its repository link shows the GitHub mark (Primer Octicons `mark-github-16`, MIT) and the name, not the address
 		const REPO_URL = 'https://github.com/wangjianghu/dsh-document-reader';
@@ -449,6 +449,18 @@ mark.dr-mark.active{background:var(--dsw-alias-label-accent,#e6b800);color:#2022
 .dr-docx-scroll{padding:18px 8px 44px}
 .dr-docx-scroll .docx-wrapper{background:transparent;box-shadow:none;padding:0}
 .dr-docx-inner{background:#fff;box-shadow:0 4px 18px rgba(0,0,0,.28);border-radius:2px;width:max-content;min-width:600px}
+.dr-bl{flex:0 1 auto;min-height:64px;max-height:50%;overflow:auto;padding:6px 5px;border-top:.5px solid var(--dsw-alias-border-l1);font-size:12px;color:var(--dsw-alias-label-secondary);overflow-wrap:anywhere}
+.dr-bl-head{display:flex;align-items:center;justify-content:space-between;gap:4px;padding-left:4px}
+.dr-bl-info,.dr-bl-muted{color:var(--dsw-alias-label-tertiary)}
+.dr-bl-info{padding:3px 4px;line-height:1.55}
+.dr-bl-action,.dr-bl-row{background:none;border:0;font:inherit;text-align:left;cursor:pointer;padding:4px;border-radius:5px;line-height:1.5}
+.dr-bl-row{width:100%;display:block;color:var(--dsw-alias-label-primary)}
+.dr-bl-row>span{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dr-bl-action,.dr-bl-link{color:var(--dsw-alias-label-accent,#2b6cb0)}
+.dr-bl-action:disabled{cursor:default;opacity:.6}
+.dr-bl-action:hover,.dr-bl-row:hover,.dr-bl-row:focus-visible{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.1))}
+.dr-bl-action:focus-visible,.dr-bl-row:focus-visible{outline:2px solid var(--dsw-alias-label-accent,#2b6cb0);outline-offset:-2px}
+.dr-md [data-dr-mention]{outline:2px solid var(--dsw-alias-label-accent,#2b6cb0);outline-offset:3px;border-radius:3px;scroll-margin-block:16px}
 .dr-docx-anchor{position:absolute}
 .dr-image-host{display:flex;min-height:100%;padding:24px;box-sizing:border-box}
 .dr-image-stage{position:relative;padding:14px;border:.5px solid var(--dsw-alias-border-l2);border-radius:6px;background:var(--dsw-alias-bg-layer-2);flex:none;margin:auto}
@@ -459,7 +471,25 @@ mark.dr-mark.active{background:var(--dsw-alias-label-accent,#e6b800);color:#2022
 .dr-editor:disabled{opacity:.6}
 /* ---- Typora-style single-column WYSIWYG markdown editor ---- */
 .dr-ww{padding:16px var(--dr-gap,26px) 60px;min-height:100%;box-sizing:border-box;position:relative}
-.dr-ww-lines{--dr-gap:max(56px,min(var(--dr-pad,26px),calc((100% - 240px)/2)))} /* v1.0.128: room for the line numbers in the left margin (38 px + 8 px) */
+.dr-ww.dr-ww-lines{--dr-gap:max(76px,min(var(--dr-pad,26px),calc((100% - 240px)/2)))}
+.dr-ww-mover{position:absolute;top:0;left:0;right:0;height:0;z-index:4;pointer-events:none;user-select:none;--move-ink:var(--dsw-alias-label-accent,#247dad)}
+.dr-ww-grip,.dr-ww-move-menu button{pointer-events:auto;appearance:none;border:0;background:transparent;color:var(--dsw-alias-label-secondary);border-radius:5px;cursor:pointer;font:inherit}
+.dr-ww-grip{position:absolute;display:flex;align-items:center;justify-content:center;width:19px;height:23px;padding:0;touch-action:none;cursor:grab}
+.dr-ww-grip:hover,.dr-ww-grip:focus-visible,.dr-ww-grip[aria-expanded=true],.dr-ww-move-menu button:hover,.dr-ww-move-menu button:focus-visible{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.13));color:var(--move-ink)}
+.dr-ww-grip:focus-visible,.dr-ww-move-menu button:focus-visible{outline:2px solid var(--move-ink);outline-offset:-2px}
+.dr-ww-grip[data-mode=line]::after{content:"";position:absolute;bottom:1px;left:4px;right:4px;height:2px;background:var(--move-ink)}
+.dr-ww-grip:active{cursor:grabbing}
+.dr-ww-move-range{position:absolute;border-radius:5px;background:color-mix(in srgb,var(--move-ink) 9%,transparent);box-shadow:inset 2px 0 var(--move-ink)}
+.dr-ww-move-rule{position:absolute;height:3px;border-radius:3px;background:var(--move-ink)}
+.dr-ww-move-rule::before{content:"";position:absolute;left:-2px;top:-2px;width:7px;height:7px;border-radius:50%;background:inherit}
+.dr-ww-move-menu,.dr-ww-drag-label{position:absolute;box-sizing:border-box;padding:5px;border-radius:9px;line-height:1.45;font-size:12px;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-1,#fff);box-shadow:0 5px 20px #0002;border:1px solid var(--dsw-alias-border-l2,#9994)}
+.dr-ww-move-menu{pointer-events:auto;width:min(190px,100%);display:grid;gap:2px;overflow:auto}
+.dr-ww-move-menu button{padding:6px 8px;text-align:left}
+.dr-ww-move-menu button:disabled{opacity:.45;cursor:default}
+.dr-ww-move-menu button[aria-pressed=true]{color:var(--move-ink);font-weight:600}
+.dr-ww-move-menu button[aria-pressed=true]::after{content:"✓";float:right}
+.dr-ww-drag-label{padding:5px 10px;max-width:min(250px,80%);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dr-ww-drag-label[data-invalid=true]{color:var(--dsw-alias-state-error-primary,#b45309)}
 .dr-ww-gutter{position:absolute;top:0;bottom:0;width:38px;left:calc(var(--dr-gap,26px) - 52px);pointer-events:none;user-select:none;overflow:hidden;font-size:11px;font-family:var(--dsw-font-mono,monospace);color:var(--dsw-alias-label-tertiary)} /* v1.0.128: one number per row, at the row's first line — the WYSIWYG editor's line numbers */
 .dr-md[data-dr-readable="1"] .dr-ww-gutter{left:auto;right:100%;margin-right:12px} /* the readable column: the numbers sit in the margin beside it */
 .dr-ww-gutter span{position:absolute;right:0;line-height:calc(var(--dr-line-height,1.7) * var(--dr-ww-fs,15px))}
@@ -840,14 +870,16 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 		 * `enabled` must be false while the scroll container is not mounted
 		 * (loading / edit mode): the container only appears after async content
 		 * is ready, so a mount-time-only effect would bind to nothing. */
-		function useScrollRestore(path, scrollRef, extra, enabled = true) {
+		function useScrollRestore(path, scrollRef, extra, enabled = true, initialScroll) {
+			const initial = useRef(initialScroll);
 			const extraRef = useRef(extra);
 			extraRef.current = extra;
 			useEffect(() => {
 				if (!enabled) return undefined;
 				const el = scrollRef.current;
 				if (!el) return undefined;
-				const saved = getPos(path);
+				const saved = initial.current == null ? getPos(path) : { scrollTop: initial.current };
+				initial.current = undefined;
 				if (saved && typeof saved.scrollTop === 'number') {
 					requestAnimationFrame(() => { el.scrollTop = saved.scrollTop; });
 				}
@@ -1508,7 +1540,7 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 				const first = body.split('\n').map((l) => l.trim()).find((l) => l !== '' && !l.startsWith('#'));
 				const yamlLike = (l) => /^["'][^"']+["']\s*:(?:\s|$)/u.test(l) || /^[^\s:#][^:]*:(?:\s|$)/u.test(l) || /^-\s+\S/u.test(l);
 				if (!first || !yamlLike(first)) return true; // not properties: ordinary markdown that happens to open with a rule
-				state.env.drFrontMatter = { body };
+				state.env.drFrontMatter = { body, lines: body.split('\n').length + 2 };
 				state.src = src.slice(open[0].length + close.index + close[0].length);
 				return true;
 			});
@@ -1800,14 +1832,73 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 					return self.renderToken(tokens, idx, options);
 				};
 				installMarkdownExtensions(md); // v1.0.90: front matter, footnotes, ==highlight==
+				installMentionMarker(md);
 				installMathRules(md); // v1.0.110: $…$ and $$…$$ — text until KaTeX is in
 				return loadKatex().then((k) => { md.options.drKatex = k; return md; }).catch(() => md).then((m) => { mdInstance = m; return m; }); // the synchronous seed follows once KaTeX is in (or failed to load): formulas never show as text first
 			}).catch((error) => { mdPromise = null; mdInstance = null; throw error; });
 			return mdPromise;
 		}
 
+		// The host hashes the whole source line before shortening its preview. Never
+		// guess from a repeated heading when the line has disappeared or is ambiguous.
+		function mentionLine(text, m) {
+			if (text == null || !m) return -1;
+			const lines = text.split(/\r?\n/u);
+			const matches = (line) => {
+				if (!line || !m.text || line.trim().slice(0, 240) !== m.text) return false;
+				if (m.raw && !(Number.isInteger(m.column) ? line.startsWith(m.raw, m.column) : line.includes(m.raw))) return false;
+				if (Number.isInteger(m.lineHash)) {
+					let hash = 2166136261;
+					for (let i = 0; i < line.length; i++) hash = Math.imul(hash ^ line.charCodeAt(i), 16777619);
+					return (hash >>> 0) === m.lineHash;
+				}
+				return m.text.length < 240; // legacy truncated previews cannot establish identity
+			};
+			if (matches(lines[m.line - 1])) return m.line - 1;
+			let found = -1;
+			for (let i = 0; i < lines.length; i++) {
+				if (!matches(lines[i])) continue;
+				if (found !== -1) return -1;
+				found = i;
+			}
+			return found;
+		}
+
+		// Only the document opened from a backlink needs a marker. Token maps are
+		// zero-based and exclude the YAML block stripped by dr_frontmatter.
+		function installMentionMarker(md) {
+			if (!md.core?.ruler) return;
+			md.core.ruler.push('dr_mention', (state) => {
+				const { targetLine, drFrontMatter } = state.env || {};
+				if (!(targetLine >= 0)) return;
+				const line = targetLine - (drFrontMatter?.lines || 0);
+				let block = null;
+				for (const token of state.tokens) {
+					if (!token.map || line < token.map[0] || line >= token.map[1]) continue;
+					if (token.nesting === 1 && !token.hidden && /^(paragraph|heading|list_item|tr|blockquote)_open$/.test(token.type)) block = token;
+					if (token.type !== 'inline' || !token.children) continue;
+					// A long unbroken paragraph can span many screens. Use the
+					// rendered line break, not just the start of that paragraph.
+					if (token.map[1] > token.map[0] + 1) {
+						let skip = line - token.map[0];
+						let i = 0;
+						while (skip && i < token.children.length) {
+							if (['softbreak', 'hardbreak'].includes(token.children[i++].type)) skip--;
+						}
+						if (!skip) {
+							token.children.splice(i, 0, new state.Token('dr_mention_mark', '', 0));
+							return;
+						}
+					}
+					if (block) block.attrSet('data-dr-mention', '1');
+					return;
+				}
+			});
+			md.renderer.rules.dr_mention_mark = () => '<span data-dr-mention="1" aria-hidden="true"></span>';
+		}
+
 		// readOnly (v1.0.80, right-sidebar tab): reading only — no edit button, never auto-enters edit mode
-		function MarkdownView({ path, settings, t, onStatus, onSidebar, onOpen, sidebar, onEditingChange, autoEdit, readOnly = false, onConflict, onWordCount = null }) {
+		function MarkdownView({ path, externalConflict, mention = null, returnScroll, settings, t, onStatus, onSidebar, onOpen, sidebar, onEditingChange, autoEdit, readOnly = false, onConflict, onWordCount = null }) {
 			const [state, setState] = useState({ status: 'loading' });
 			const [fontSize, setFontSize] = useState(() => {
 				const pos = getPos(path);
@@ -1831,6 +1922,7 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 				return () => { alive = false; controller.abort(); };
 			}, [path]);
 
+			const targetLine = useMemo(() => mentionLine(text, mention), [text, mention]);
 			// render markdown (reruns after edits save new text)
 			const rendered = useMemo(() => {
 				if (text === null) return null;
@@ -1840,10 +1932,10 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 				return getMarkdownIt().then((md) => {
 				const outline = [];
 				const occurrences = new Map();
-				const env = { dir, outline, occurrences, fmLabel: t('panel.frontMatter'), doc: true }; // `doc`: whole-document render
+				const env = { dir, outline, occurrences, targetLine, fmLabel: t('panel.frontMatter'), doc: true }; // `doc`: whole-document render
 				return { html: md.render(text, env), outline }; // v1.0.104: always the first paint — `![[embeds]]` start as references and are filled in below
 			});
-			}, [text, dir, settings.math]); // v1.0.110: the formula switch re-renders
+			}, [text, dir, settings.math, targetLine]); // v1.0.110: the formula switch re-renders
 
 			const [renderedState, setRenderedState] = useState(null);
 			useEffect(() => {
@@ -1864,6 +1956,13 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 				return () => onSidebar(null);
 			}, [renderedState]);
 
+			const editor = useEditMode({
+				path,
+				currentText: text, // null until loaded: an empty document is "loaded", not "pending"
+				onSaved: (next) => setState({ status: 'ready', text: next }),
+				t, onStatus, autoEdit, readOnly, onConflict,
+					autosave: settings?.autosave === true, // v1.0.96
+			});
 			// link guards: external -> new window; .md relative -> open; anchors -> scroll
 			useEffect(() => {
 				const root = bodyRef.current;
@@ -1899,7 +1998,7 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 				root.addEventListener('mouseover', onOver);
 				root.addEventListener('mouseout', onOut);
 				return () => { root.removeEventListener('click', onClick); root.removeEventListener('mouseover', onOver); root.removeEventListener('mouseout', onOut); };
-			}, [renderedState, dir, onOpen, onStatus, t]); // v1.0.94: the handler resolves wikilinks through these
+			}, [renderedState, dir, onOpen, onStatus, t, editor.editing]); // exiting edit mode mounts a new article
 
 			// v1.0.94: a `[[Note#Heading]]` target — scroll once the document has rendered
 			useEffect(() => {
@@ -1914,13 +2013,6 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 						setTimeout(() => tryScroll(0), 60);
 			}, [path, renderedState]);
 
-			const editor = useEditMode({
-				path,
-				currentText: text, // null until loaded: an empty document is "loaded", not "pending"
-				onSaved: (next) => setState({ status: 'ready', text: next }),
-				t, onStatus, autoEdit, readOnly, onConflict,
-					autosave: settings?.autosave === true, // v1.0.96
-			});
 			// v1.0.104: embeds are filled in after the first paint. The note used to stay BLANK until every `![[…]]` had been
 			// answered (one request after another, none with a timeout): one slow or hung request held the whole document hostage.
 			// (Lives below useEditMode: it reads the editing flag — while editing, the reading view is not shown and
@@ -1933,7 +2025,7 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 				let alive = true;
 				let timer = 0; // one re-render per 120 ms at most while the answers come in
 				let last = 0;
-				const env = { dir, outline: [], occurrences: new Map(), fmLabel: t('panel.frontMatter'), doc: true }; // the sidebar keeps the first paint's outline
+				const env = { dir, outline: [], occurrences: new Map(), targetLine, fmLabel: t('panel.frontMatter'), doc: true }; // the sidebar keeps the first paint's outline
 				const show = (html) => setEmbedHtml({ for: text, html });
 				getMarkdownIt().then((md) => drRenderMarkdown(md, text, dir, path, { env, visited: new Set([path]), signal: controller.signal, onPart: (html) => {
 					if (!alive || timer) return;
@@ -1942,7 +2034,7 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 					.then((out) => { if (timer) { clearTimeout(timer); timer = 0; } if (alive && typeof out?.html === 'string' && out.html) show(out.html); }) // the complete picture wins over a throttled partial one still waiting
 					.catch(() => { /* the references stay */ });
 				return () => { alive = false; controller.abort(); if (timer) clearTimeout(timer); };
-			}, [text, dir, path, embedWanted, t]);
+			}, [text, dir, path, embedWanted, t, targetLine]);
 			// lift the editing flag to the panel: an external-change event must not
 			// clobber an active editor, it shows a conflict bar instead
 			useEffect(() => {
@@ -2063,7 +2155,38 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 			// exists (it mounts with the rendered content, after async fetch)
 			const mdChunks = useMemo(() => (renderedState?.plain ? splitTextChunks(text ?? '') : null), [renderedState, text]);
 			const mdReady = state.status === 'ready' && !!renderedState && !editor.editing;
-			useScrollRestore(path, scrollRef, () => ({ kind: 'markdown', fontSize }), mdReady);
+			useScrollRestore(path, scrollRef, () => ({ kind: 'markdown', fontSize }), mdReady, mention ? 0 : returnScroll);
+			const [lost, setLost] = useState(false);
+			const initialText = useRef(null);
+			const userMoved = useRef(false);
+			useEffect(() => {
+				if (!mdReady || !mention || !bodyRef.current) return;
+				const root = bodyRef.current;
+				initialText.current ??= text;
+				if (userMoved.current || text !== initialText.current) return;
+				const stop = () => { userMoved.current = true; };
+				const events = ['wheel', 'pointerdown', 'touchstart', 'keydown'];
+				const scroll = scrollRef.current;
+				for (const name of events) scroll.addEventListener(name, stop, { passive: true });
+				let alive = true;
+				requestAnimationFrame(() => {
+					if (!alive || userMoved.current) return;
+					let el = root.querySelector('[data-dr-mention]');
+					// Only fall back to a unique heading for a legacy row without
+					// any line evidence. A changed line must not land at a namesake.
+					if (!el && !mention.text && mention.heading) {
+						const headings = renderedState.outline.filter((item) => item.text === mention.heading);
+						if (headings.length === 1) el = root.querySelector(`[id="${drCssEscape(headings[0].id)}"]`);
+					}
+					setLost(!el);
+					if (!el) return;
+					for (let node = el.parentElement; node && node !== root; node = node.parentElement) node.classList.remove('dr-callout-closed');
+					el.scrollIntoView?.({ block: 'center' });
+				});
+				return () => { alive = false; for (const name of events) scroll.removeEventListener(name, stop); };
+			}, [mdReady, renderedState, embedHtml, mention, text]);
+
+
 
 			if (state.status === 'error') return h('div', { className: 'dr-error' }, `${t('panel.error')}: ${state.message}`);
 			if (renderError) return h('div', { className: 'dr-error' }, `${t('panel.error')}: ${renderError} — ${t('panel.retryHint')}`);
@@ -2164,13 +2287,15 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 							h(Btn, { title: t('panel.fontReset'), onClick: () => setFontSize(settings.fontSize) }, 'A'),
 							renderedState.plain && h('span', { className: 'dr-badge', title: t('panel.mdPlainMode') }, t('panel.mdPlainMode')),
 					!readOnly && h(EditControls, { t, editing: false, dirty: false, busy: false, onEnter: editor.enter, onExit: editor.exit, onSave: editor.save }))),
+				lost && !editor.editing && h('div', { className: 'dr-bl-info', role: 'status', 'data-bl-lost': '1' }, t('panel.blLost'),
+					h('button', { className: 'dr-bl-action', type: 'button', onClick: () => searchBoxRef.current?.focus() }, t('panel.search'))),
 				h('div', { className: 'dr-stage', style: { '--dr-line-height': clampLh(settings.lineHeight), '--dr-pad': `${drSidePad(settings.sideSpacing)}px` } }, // v1.0.121: the text's side spacing, a setting
 					sidebar,
 					editor.editing
 						? h('div', { className: 'dr-scroll' },
 							wwMode
-								? h(WysiwygPane, { showLines: settings.showLineNumbers === true, value: editor.draft, onChange: editor.setDraft, onSave: editor.save, busy: editor.busy, label: path, onComposition: editor.setComposing, getConflict: editor.getConflict, dir, fontSize, listCfg: { bullets: settings.mdListBullets, ordered: settings.mdListOrdered }, apiRef: wwApiRef, onFlash: onStatus, t, baseRef: editor.baseRef, onOpen, readable: settings.readableWidth === false ? false : true })
-								: h(EditorPane, { showLines: settings.showLineNumbers === true, wiki: true, value: editor.draft, onChange: editor.setDraft, onSave: editor.save, busy: editor.busy, label: path, onComposition: editor.setComposing, getConflict: editor.getConflict, areaRef: editorSearch.areaRef, dir, onFlash: onStatus, t, baseRef: editor.baseRef, fontSize }))
+								? h(WysiwygPane, { moveBlocked: externalConflict || editor.composing || editor.conflict, showLines: settings.showLineNumbers === true, value: editor.draft, onChange: editor.setDraft, onSave: editor.save, busy: editor.busy, label: path, onComposition: editor.setComposing, getConflict: editor.getConflict, getDraftRevision: editor.getDraftRevision, dir, fontSize, listCfg: { bullets: settings.mdListBullets, ordered: settings.mdListOrdered }, apiRef: wwApiRef, onFlash: onStatus, t, baseRef: editor.baseRef, onOpen, readable: settings.readableWidth === false ? false : true })
+								: h(EditorPane, { showLines: settings.showLineNumbers === true, wiki: true, value: editor.draft, onChange: editor.setDraft, onSave: editor.save, busy: editor.busy, label: path, onComposition: editor.setComposing, getConflict: editor.getConflict, getDraftRevision: editor.getDraftRevision, areaRef: editorSearch.areaRef, dir, onFlash: onStatus, t, baseRef: editor.baseRef, fontSize }))
 						: h('div', { className: 'dr-scroll', ref: scrollRef },
 							renderedState.plain
 								? h('pre', { className: 'dr-text', ref: bodyRef, style: { fontSize: `${fontSize}px` } },
@@ -2275,7 +2400,7 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 					sidebar,
 					editor.editing
 						? h('div', { className: 'dr-scroll' },
-							h(EditorPane, { showLines: settings.showLineNumbers === true, value: editor.draft, onChange: editor.setDraft, onSave: editor.save, busy: editor.busy, label: path, onComposition: editor.setComposing, getConflict: editor.getConflict, areaRef: editorSearch.areaRef, baseRef: editor.baseRef }))
+							h(EditorPane, { showLines: settings.showLineNumbers === true, value: editor.draft, onChange: editor.setDraft, onSave: editor.save, busy: editor.busy, label: path, onComposition: editor.setComposing, getConflict: editor.getConflict, getDraftRevision: editor.getDraftRevision, areaRef: editorSearch.areaRef, baseRef: editor.baseRef }))
 						: h('div', { className: 'dr-scroll', ref: scrollRef },
 							h('pre', { className: 'dr-text', ref: bodyRef, style: { fontSize: `${fontSize}px` } },
 								textChunks
@@ -3654,74 +3779,166 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 	}
 
 	// ---------- backlinks (v1.0.101): the notes whose wikilinks point at this one ----------
-		const BACKLINKS_URL = (path) => `${ROUTE}/backlinks?path=${encodeURIComponent(path)}`;
-		const BACKLINKS_MAX = 50; // rows shown
-		/** The "反向链接" block of the content sidebar, above the related sessions: every library note whose
-		 * `[[link]]` resolves to the open one, with its line and the heading it sits under. Plain-text
-		 * mentions of the note's name follow apart, collapsed. A click opens the mentioning note at that
-		 * heading. One request per document; the previous one is aborted when the document changes. */
-		function Backlinks({ path, t, onOpen }) {
-			const [state, setState] = useState({ status: 'loading', links: [], unlinked: [] }); // status: loading | ready | error
-			const [showUnlinked, setShowUnlinked] = useState(false);
-			useEffect(() => {
-				const controller = new AbortController();
-				let alive = true;
-				setState({ status: 'loading', links: [], unlinked: [] });
-				fetch(BACKLINKS_URL(path), { signal: controller.signal })
-					.then(async (res) => { const data = await res.json().catch(() => ({})); if (!res.ok) throw new Error(data.error || `${res.status}`); return data; })
-					.then((data) => {
-						if (!alive) return;
-						const okList = (list) => (Array.isArray(list) ? list : []).filter((m) => m && typeof m.path === 'string' && typeof m.name === 'string');
-						setState({ status: 'ready', links: okList(data?.links).slice(0, BACKLINKS_MAX), unlinked: okList(data?.unlinked).slice(0, BACKLINKS_MAX) });
-					})
-					.catch((e) => { if (alive && e?.name !== 'AbortError') setState({ status: 'error', links: [], unlinked: [] }); });
-				return () => { alive = false; controller.abort(); };
-			}, [path]);
-			const secondary = 'var(--dsw-alias-label-secondary)';
-			const tertiary = 'var(--dsw-alias-label-tertiary)';
-			const lineText = (text, raw) => { // the line with its wikilink emphasised
-				const at = raw ? String(text ?? '').indexOf(raw) : -1;
-				if (at < 0) return String(text ?? '');
-				return [String(text).slice(0, at), h('span', { key: 'l', style: { color: 'var(--dsw-alias-label-accent, #2b6cb0)' } }, raw), String(text).slice(at + raw.length)];
+		const BACKLINKS_BATCH = 50;
+		const BACKLINKS_LIMIT = 200;
+		const backlinkId = (group, m) => JSON.stringify([group, m.path, m.line, m.column, m.raw, m.lineHash, m.text]);
+		// A legacy host returns outside:true both on a miss and on an index failure.
+		// Never turn an invalid reply (including a 200 with an error body) into a zero.
+		function backlinkSnapshot(data) {
+			if (!data || data.ok === false || data.error || data.status === 'indexError' || (data.outside && !data.status && data.reason)) throw new Error('index');
+			const status = data.status || (data.outside ? 'notIndexed' : data.reason === 'not a note' ? 'notNote' : 'ok');
+			if (!['ok', 'notIndexed', 'notNote', 'outside'].includes(status)) throw new Error('status');
+			const list = (rows) => {
+				if (!Array.isArray(rows) || rows.some((m) => !m || typeof m.path !== 'string' || !m.path || typeof m.name !== 'string')) throw new Error('rows');
+				return rows.slice(0, BACKLINKS_LIMIT);
 			};
-			const row = (m, k) => h('button', {
-				key: k, type: 'button', 'data-doc-reader-backlink': m.path, 'data-doc-reader-backlink-line': m.line, title: `${m.name} · L${m.line ?? '?'}`,
-				onClick: () => onOpen?.(m.path, m.heading ? { anchor: m.heading } : undefined),
-				style: { display: 'block', width: '100%', boxSizing: 'border-box', background: 'none', border: 'none', color: secondary, cursor: 'pointer', padding: '3px 6px', textAlign: 'left', borderRadius: '5px', lineHeight: 1.45, fontFamily: 'inherit', fontSize: '12px' },
-			},
-				h('span', { style: { display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: 'var(--dsw-alias-label-primary)' } }, m.name,
-					m.heading ? h('span', { style: { color: tertiary } }, ` § ${m.heading}`) : null),
-				h('span', { style: { display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: tertiary } }, lineText(m.text, m.raw)));
-			const list = state.links;
-			return h('div', { 'data-doc-reader-backlinks': state.status, style: { flex: 'none', borderTop: '.5px solid var(--dsw-alias-border-l1)', padding: '6px 4px 6px' } },
-				h('div', { style: { display: 'flex', alignItems: 'center', padding: '0 4px 4px' } },
-					h('span', { style: { fontSize: '11px', color: secondary, whiteSpace: 'nowrap' } }, t('panel.backlinks')),
-					state.status === 'ready' && list.length > 0 && h('span', { style: { marginLeft: '6px', color: tertiary } }, String(list.length))),
-				state.status === 'loading' && h('div', { style: { color: tertiary, padding: '3px 4px' } }, t('panel.backlinksLoading')),
-				state.status === 'error' && h('div', { role: 'status', style: { color: tertiary, padding: '3px 4px', lineHeight: 1.5 } }, t('panel.backlinksUnavailable')),
-				state.status === 'ready' && list.length === 0 && state.unlinked.length === 0 && h('div', { style: { color: tertiary, padding: '3px 4px' } }, t('panel.backlinksEmpty')),
-				h('div', { style: list.length ? { maxHeight: '30vh', overflowY: 'auto' } : { display: 'none' }, 'data-doc-reader-backlinks-list': list.length ? '1' : undefined }, list.map((m, i) => row(m, `l${i}`))),
-				// plain-text mentions: collapsed until asked for
-				state.unlinked.length > 0 && h('button', {
-					type: 'button', 'aria-expanded': showUnlinked, 'data-doc-reader-backlinks-unlinked-toggle': '1',
-					onClick: () => setShowUnlinked((v) => !v),
-					style: { display: 'flex', alignItems: 'center', gap: '4px', background: 'none', border: 'none', color: tertiary, cursor: 'pointer', padding: '4px 4px 0', font: 'inherit', fontSize: '11.5px' },
-				},
-					h('span', { 'aria-hidden': true, style: { display: 'inline-block', transform: showUnlinked ? 'rotate(90deg)' : 'none' } }, '›'),
-					h('span', null, `${t('panel.unlinkedMentions')} ${state.unlinked.length}`)),
-				state.unlinked.length > 0 && showUnlinked && h('div', { style: { maxHeight: '22vh', overflowY: 'auto' } }, state.unlinked.map((m, i) => h('button', {
-					key: `u${i}`, type: 'button', 'data-doc-reader-backlink': m.path, 'data-doc-reader-backlink-line': m.line, title: `${m.name} · L${m.line ?? '?'}`,
-					onClick: () => onOpen?.(m.path),
-					style: { display: 'flex', gap: '6px', alignItems: 'baseline', width: '100%', boxSizing: 'border-box', background: 'none', border: 'none', color: secondary, cursor: 'pointer', padding: '3px 6px', textAlign: 'left', borderRadius: '5px', lineHeight: 1.45, fontFamily: 'inherit', fontSize: '12px' },
-				},
-					h('span', { style: { flex: 'none', color: 'var(--dsw-alias-label-primary)', whiteSpace: 'nowrap' } }, m.name),
-					h('span', { style: { flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', color: tertiary } }, String(m.text ?? ''))))));
+			const scope = data.scope || {};
+			const common = ['noteLimit', 'entryLimit', 'depthLimit', 'unreadableDirs', 'unreadableFiles', 'tooLarge'].filter((k) => scope[k]);
+			if (data.truncated && !common.length) common.push('truncated');
+			return { status, links: list(data.links), unlinked: list(data.unlinked), linksMore: data.linksMore, unlinkedMore: data.unlinkedMore,
+				common, plain: ['plainTooLong', 'shortName'].filter((k) => scope[k]) };
+		}
+
+		// Keyed by path. A batch is just a slice of ONE snapshot, never another request.
+		function Backlinks({ path, t, onOpen, restore, onRestored }) {
+			const [state, setState] = useState({ status: 'loading', snapshot: null });
+			const [limits, setLimits] = useState(() => restore?.limits ?? { links: BACKLINKS_BATCH, unlinked: BACKLINKS_BATCH });
+			const [expanded, setExpanded] = useState(!!restore?.expanded);
+			const [changed, setChanged] = useState(false);
+			const root = useRef(null);
+			const returning = useRef(restore);
+			const nextRow = useRef(null);
+			const sequence = useRef(0);
+			const active = useRef(null);
+			const load = useCallback(async (fresh) => {
+				if (active.current) return;
+				const seq = ++sequence.current;
+				const controller = new AbortController();
+				const deadline = setTimeout(() => controller.abort(), 20000);
+				active.current = controller;
+				setState((old) => ({ ...old, status: 'loading' }));
+				try {
+					const res = await fetch(`${ROUTE}/backlinks?path=${encodeURIComponent(path)}${fresh ? '&fresh=1' : ''}`, { signal: controller.signal });
+					if (!res.ok) throw new Error(String(res.status));
+					const snapshot = backlinkSnapshot(await res.json());
+					if (seq !== sequence.current) return;
+					if (!returning.current) {
+						setLimits({ links: BACKLINKS_BATCH, unlinked: BACKLINKS_BATCH });
+						setChanged(false);
+					}
+					setState({ status: 'ready', snapshot });
+				} catch {
+					if (seq === sequence.current) setState((old) => ({ ...old, status: 'error' }));
+				} finally {
+					clearTimeout(deadline);
+					if (seq === sequence.current) active.current = null;
+				}
+			}, [path]);
+			useEffect(() => {
+				void load(!!returning.current);
+				let timer;
+				const resume = () => {
+					clearTimeout(timer);
+					if (!document.hidden) timer = setTimeout(() => { if (!document.hidden) void load(true); }, 300);
+				};
+				window.addEventListener('focus', resume);
+				document.addEventListener('visibilitychange', resume);
+				return () => {
+					clearTimeout(timer);
+					window.removeEventListener('focus', resume);
+					document.removeEventListener('visibilitychange', resume);
+					sequence.current++;
+					active.current?.abort();
+					active.current = null;
+				};
+			}, [load]);
+			const { status, snapshot } = state;
+			useLayoutEffect(() => {
+				if (nextRow.current) {
+					root.current?.querySelector(nextRow.current)?.focus();
+					nextRow.current = null;
+				}
+				const saved = returning.current;
+				if (!saved || status !== 'ready') return;
+				const items = snapshot[saved.group];
+				const index = items.findIndex((m) => backlinkId(saved.group, m) === saved.id);
+				if (index >= limits[saved.group]) {
+					setLimits((old) => ({ ...old, [saved.group]: Math.ceil((index + 1) / BACKLINKS_BATCH) * BACKLINKS_BATCH }));
+					return;
+				}
+				returning.current = null;
+				onRestored?.();
+				const el = root.current?.querySelector(`[data-bl-row="${saved.group}-${index}"]`);
+				const target = el || root.current;
+				if (!target) return;
+				if (!el) { setChanged(true); target.scrollTop = 0; }
+				target.focus({ preventScroll: true });
+				target.scrollIntoView?.({ block: 'nearest' });
+			}, [status, snapshot, limits]);
+			const loading = status === 'loading';
+			const failed = status === 'error';
+			const ready = snapshot?.status === 'ok';
+			const reasons = (keys) => keys.map((key) => t('panel.bl_' + key)).join(' · ');
+			const message = (value) => h('div', { className: 'dr-bl-info' }, value);
+			const countLabel = (key) => {
+				const n = snapshot[key].length;
+				const more = snapshot[key + 'More'];
+				const limited = snapshot.common.length || (key === 'unlinked' && snapshot.plain.length);
+				return (limited || more || (more == null && n === BACKLINKS_LIMIT) ? '≥' : '') + n;
+			};
+			const group = (key) => {
+				const plain = key === 'unlinked';
+				const items = snapshot[key];
+				const count = items.length;
+				const visible = Math.min(limits[key], count);
+				const more = snapshot[key + 'More'];
+				const total = countLabel(key);
+				const open = !plain || expanded;
+				const row = (m, i) => {
+					const text = String(m.text ?? '');
+					const at = m.raw ? text.indexOf(m.raw) : -1;
+					return h('button', {
+						key: i, type: 'button', className: 'dr-bl-row', 'data-bl-row': key + '-' + i,
+						'data-doc-reader-backlink': m.path, 'data-doc-reader-backlink-line': m.line, title: `${m.name} · L${m.line ?? '?'}\n${text}`,
+						onClick: () => onOpen?.(m.path, { backlink: { from: path, to: m.path, group: key, id: backlinkId(key, m), mention: m, limits, expanded,
+							scrollTop: root.current?.closest('.dr-stage')?.querySelector('.dr-scroll')?.scrollTop } }),
+					},
+						h('span', null, m.name, m.heading ? h('span', { className: 'dr-bl-muted' }, ' § ' + m.heading) : null),
+						h('span', { className: 'dr-bl-muted' }, at < 0 ? text : [text.slice(0, at), h('span', { key: 'l', className: 'dr-bl-link' }, m.raw), text.slice(at + m.raw.length)]));
+				};
+				return h(React.Fragment, null,
+					plain && h('button', { type: 'button', className: 'dr-bl-action', 'aria-expanded': expanded, 'data-doc-reader-backlinks-unlinked-toggle': '1',
+						onClick: () => setExpanded((v) => !v) }, (expanded ? '▾ ' : '▸ ') + t('panel.unlinkedMentions') + ' ' + total),
+					count >= BACKLINKS_LIMIT && more !== false && message(t(more ? 'panel.blOverflow' : 'panel.blLegacy')),
+					open && count > BACKLINKS_BATCH && message(t('panel.blShown') + ' ' + visible + ' / ' + total),
+					open && h('div', { className: 'dr-bl-list', 'data-doc-reader-backlinks-list': plain ? undefined : '1' }, items.slice(0, visible).map(row)),
+					open && visible < count && h('button', { type: 'button', className: 'dr-bl-action', 'data-bl-more': key,
+						onClick: () => {
+							nextRow.current = '[data-bl-row="' + key + '-' + visible + '"]';
+							setLimits((old) => ({ ...old, [key]: old[key] + BACKLINKS_BATCH }));
+						} }, t('panel.blMore') + ' ' + Math.min(BACKLINKS_BATCH, count - visible)));
+			};
+			return h('div', { ref: root, tabIndex: -1, className: 'dr-bl', 'data-doc-reader-backlinks': status, 'aria-busy': loading },
+				h('div', { className: 'dr-bl-head' },
+					h('span', null, t('panel.backlinks'), ready && snapshot.links.length > 0 ? ' ' + countLabel('links') : ''),
+					h('button', { type: 'button', className: 'dr-bl-action', disabled: loading, 'data-bl-refresh': '1', onClick: () => load(true) }, t(failed ? 'panel.retry' : 'panel.blRefresh'))),
+				h('div', { role: 'status' },
+					loading && message(t('panel.backlinksLoading')),
+					failed && message(t('panel.backlinksUnavailable')),
+					snapshot && (failed || loading) && message(t('panel.blPrevious')),
+					changed && message(t('panel.blChanged'))),
+				snapshot && !ready && message(t('panel.bl_' + snapshot.status)),
+				snapshot && !!snapshot.common.length && message(t('panel.blPartial') + ' · ' + reasons(snapshot.common)),
+				ready && !!snapshot.plain.length && message(t('panel.unlinkedMentions') + ' · ' + reasons(snapshot.plain)),
+				ready && !snapshot.links.length && !snapshot.unlinked.length && message(t(snapshot.common.length || snapshot.plain.length ? 'panel.blEmptyPartial' : 'panel.backlinksEmpty')),
+				ready && !!snapshot.links.length && group('links'),
+				ready && !!snapshot.unlinked.length && group('unlinked'));
 		}
 
 		// v1.0.82: `relatedPath` — the open document, when it lies inside the notes library —
 	// adds the "related sessions" block at the bottom. Such a document gets this sidebar
 	// even when the view reports no outline: the block is what the column is for then.
-	function ContentSidebar({ model, t, onCollapse, relatedPath = null, onOpenSession = null, onOpenFile = null }) {
+	function ContentSidebar({ model, t, onCollapse, relatedPath = null, onOpenSession = null, onOpenFile = null, restore = null, onRestored = null }) {
 			const [width, setWidth] = useState(() => {
 				const saved = readJson(LS.tocWidth, 200);
 				return Number.isFinite(saved) ? clamp(saved, 160, 480) : 200;
@@ -3747,7 +3964,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			};
 			useEffect(() => () => { dragCleanupRef.current?.(); }, []);
 						const related = typeof relatedPath === 'string' && relatedPath ? h(RelatedSessions, { path: relatedPath, t, onOpenSession, onCollapse: model ? null : onCollapse }) : null;
-						const backlinks = typeof relatedPath === 'string' && relatedPath ? h(Backlinks, { path: relatedPath, t, onOpen: onOpenFile }) : null; // v1.0.101: above the related sessions
+						const backlinks = typeof relatedPath === 'string' && relatedPath ? h(Backlinks, { key: relatedPath, path: relatedPath, t, onOpen: onOpenFile, restore, onRestored }) : null; // v1.0.101: above the related sessions
 			if (!model && !related) return null;
 			return h('aside', {
 				'aria-label': t(model ? 'panel.outline' : 'panel.relatedSessions'),
@@ -4503,7 +4720,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 		// ---------- editor pane (text / markdown edit mode) ----------
 		/** `baseRef` (optional): the useEditMode baseline ref — the diff/merge dialog
 	 * (v1.0.78) reads it through the adapter and repoints it after a merge. */
-	function EditorPane({ value, onChange, onSave, busy, label, areaRef: externalRef, dir, onFlash, t, baseRef, fontSize, wiki = false, onComposition, getConflict, showLines = false }) {
+	function EditorPane({ value, onChange, onSave, busy, label, areaRef: externalRef, dir, onFlash, t, baseRef, fontSize, wiki = false, onComposition, getConflict, getDraftRevision, showLines = false }) {
 				// v1.0.102: `[[` offers the library's notes (markdown documents only, never inside code)
 				const acAfter = (e) => { const el = e.currentTarget; if (wiki) drWikiAc.current?.update(el, { code: drInFence(el.value, el.selectionStart ?? 0), apply: (from, to, text) => drCommitArea(el, el.value.slice(0, from) + text + el.value.slice(to), from + text.length, from + text.length, (v) => changeRef.current?.(v)) }); };
 			const localRef = useRef(null);
@@ -4520,7 +4737,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			const aiRef = useContext(AiEditorCtx);
 			const lastAi = useRef(null); // { before, after, sel } while an AI edit is the newest change
 			const aiOwner = useRef({}); // stable identity of this editor instance for the panel's liveness check
-			useEffect(() => {
+			useLayoutEffect(() => {
 				if (!aiRef) return undefined;
 				aiRef.current = {
 					kind: 'source',
@@ -4531,13 +4748,14 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 						return { start: el.selectionStart, end: el.selectionEnd, text: el.value.slice(el.selectionStart, el.selectionEnd) };
 					},
 					before: (start, max) => (areaRef.current?.value ?? '').slice(Math.max(0, start - max), start),
+					getDraftRevision: () => getDraftRevision(areaRef.current?.value),
 					replace: (start, end, expect, text) => {
 						const el = areaRef.current;
-						if (!el || el.value.slice(start, end) !== expect) return false; // the draft moved under the selection
+						if (!el || start < 0 || end < start || end > el.value.length || el.value.slice(start, end) !== expect) return false;
 						lastAi.current = { before: el.value, after: el.value.slice(0, start) + text + el.value.slice(end), sel: { start, end } };
-						el.focus?.({ preventScroll: true });
 						el.setRangeText(text, start, end, 'end');
 						changeRef.current?.(el.value);
+						el.focus?.({ preventScroll: true });
 						return true;
 					},
 					// v1.0.78: diff / merge dialog surface. setText replaces the whole draft
@@ -4573,7 +4791,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				rebase: (base) => { if (typeof base === 'string' && baseRef) baseRef.current = base; },
 				};
 				return () => { aiRef.current = null; };
-			}, [aiRef]);
+			}, [aiRef, getDraftRevision]);
 			useEffect(() => {
 				const onKey = (e) => {
 					if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 's') {
@@ -5404,7 +5622,9 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			const level = Math.min(WW_LIST_LEVELS - 1, Math.max(0, Math.floor(it.indentLen / Math.max(2, WW_LIST_UNIT))));
 			if (it.style === WW_LIST_ORDERED[level] && it.suffix === WW_CFG.ordered[level]) {
 				const core = wwOrderedCore(WW_LIST_ORDERED[level], n, WW_CFG.ordered[level]);
-				if (core !== lines[m].slice(it.indentLen, it.coreLen)) out[m] = it.indent + core + ' ' + it.rest.replace(/^[ \t]/, '');
+				// Keep tabs and spacing literally. A bare marker promoted from a
+				// continuation still needs its editable space after the number.
+				if (core !== lines[m].slice(it.indentLen, it.coreLen)) out[m] = it.indent + core + (it.rest || ' ');
 			}
 		}
 		return out;
@@ -5425,11 +5645,12 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			return out;
 		}
 		function wwRenumberPlan(text) {
-			const lines = drMaskFenced(text.split('\n'));
+			const lines = text.split('\n');
+			const probe = drMaskFenced(lines);
 		// v1.0.71: the line scan is only a cheap PRE-PASS now — it decides whether
 		// anything would change at all (documents without renumberable lists never
 		// pay for a token parse); the verdict comes from the parser's token stream
-		if (wwRenumberLines(lines, 0, lines.length - 1, false).every((l, k) => l === lines[k])) return null;
+		if (wwRenumberLines(probe, 0, probe.length - 1, false).every((l, k) => l === probe[k])) return null;
 		const plan = wwListPlan(text);
 		// without the parser's verdict do NOT renumber: the line scan alone cannot
 		// tell a list item from a "3." line inside code or a paragraph
@@ -6008,8 +6229,8 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				}
 				let html = md.render(prepared, env);
 				const blockOf = (k) => parts.get(drEmbedKey(found[k][1], found[k][2]))?.html ?? '';
-				const blockRe = new RegExp(`<p>(?:\\s|<br\\s*\\/?>)*${marker}(\\d+)@@(?:\\s|<br\\s*\\/?>)*<\\/p>`, 'giu'); // an embed on its own line: a block
-				return html.replace(blockRe, (_m0, k) => blockOf(Number(k))).replace(new RegExp(`${marker}(\\d+)@@`, 'gu'), (_m0, k) => `<span class="dr-embed-inline">${blockOf(Number(k))}</span>`);
+				const blockRe = new RegExp(`<p( data-dr-mention="1")?>(?:\\s|<br\\s*\\/?>)*${marker}(\\d+)@@(?:\\s|<br\\s*\\/?>)*<\\/p>`, 'giu'); // an embed on its own line: a block
+				return html.replace(blockRe, (_m0, mark, k) => mark ? '<div' + mark + '>' + blockOf(Number(k)) + '</div>' : blockOf(Number(k))).replace(new RegExp(`${marker}(\\d+)@@`, 'gu'), (_m0, k) => `<span class="dr-embed-inline">${blockOf(Number(k))}</span>`);
 			}
 			/** Render `markdown` with every `![[embed]]` outside code expanded. Notes are rendered recursively
 			 * (depth-capped; a note already on the way is left as it stands — no loops), with a title that opens
@@ -6084,7 +6305,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				}
 				// v1.0.104: the embedded note renders with ITS folder as `dir` — its images were broken (the
 				// recursive render had no env at all, and remote images even went out to the network)
-				const nested = { ...(env ?? {}), dir: noteDir, outline: [], occurrences: new Map() };
+				const nested = { ...(env ?? {}), targetLine: -1, dir: noteDir, outline: [], occurrences: new Map() };
 				const inner = await drRenderMarkdown(md, markdown, noteDir, notePath, { depth: truncated ? DR_EMBED_MAX_DEPTH : depth + 1, visited: new Set([...visited, notePath]), env: nested, signal }); // a clipped preview does not expand nested embeds
 				const seq = (drEmbedPart.seq = (drEmbedPart.seq ?? 0) + 1);
 				const body = inner.html.replace(/\sid="([^"]*)"/gu, (_m0, id) => ` id="dr-embed-${seq}-${id}"`).replace(/href="#([^"]*)"/gu, (_m0, id) => ` href="#dr-embed-${seq}-${id}"`); // its headings get ids of their own
@@ -8433,6 +8654,755 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			return { stack: [], redo: [], at: 0, seq: 0, seqAt: 0 };
 		}
 
+
+		// Moves operate on the parser's source ranges and keep each intervening gap in its original slot.
+		// Offsets refer to the current draft (UTF-16), including any CRs in CRLF separators.
+		function wwMoveLines(text) {
+			const rows = [];
+			for (let at = 0; ; ) {
+				const nl = text.indexOf('\n', at);
+				const stop = nl < 0 ? text.length : nl;
+				const end = nl >= 0 && text[stop - 1] === '\r' ? stop - 1 : stop;
+				rows.push({ at, end, blank: /^[ \t]*$/u.test(text.slice(at, end)) });
+				if (nl < 0) return rows;
+				at = nl + 1;
+			}
+		}
+
+		function wwMoveLineAt(rows, at) {
+			let lo = 0, hi = rows.length;
+			while (lo + 1 < hi) {
+				const mid = (lo + hi) >>> 1;
+				if (rows[mid].at <= at) lo = mid;
+				else hi = mid;
+			}
+			return lo;
+		}
+
+		function wwMoveSpan(rows, a, b) {
+			if (!Number.isInteger(a) || !Number.isInteger(b) || a < 0 || b > rows.length || b <= a) return null;
+			while (a < b && rows[a].blank) a += 1;
+			while (a < b && rows[b - 1].blank) b -= 1;
+			return a < b ? { a, b, start: rows[a].at, end: rows[b - 1].end } : null;
+		}
+
+		function wwMoveFenceClosed(text, rows, token, a, b) {
+			if (b - a < 2 || !rows[b - 1] || !token.markup) return false;
+			const last = rows[b - 1];
+			const closing = /^[ \t]*(?:>[ \t]*)*([\x60]{3,}|~{3,})[ \t]*$/u.exec(text.slice(last.at, last.end));
+			if (!closing || closing[1][0] !== token.markup[0] || closing[1].length < token.markup.length) return false;
+			const count = b - a - 2;
+			const body = token.content ?? '';
+			return count === 0 ? body === '' : body.endsWith('\n') && body.split('\n').length - 1 === count;
+		}
+
+		function wwMoveRead(text, md) {
+			if (/\r(?!\n)/u.test(text)) return null; // the editor segments LF and CRLF
+			const rows = wwMoveLines(text);
+			const env = {};
+			let tokens;
+			try { tokens = md.parse(text, env); } catch { return null; }
+			if (!Array.isArray(tokens)) return null;
+			// The front-matter rule removes its source before parsing the rest of the note.
+			const fm = env.drFrontMatter?.lines ?? 0;
+			if (!Number.isInteger(fm) || fm < 0 || fm > rows.length) return null;
+			const parts = [];
+			const records = [];
+			if (fm) parts.push({ ...wwMoveSpan(rows, 0, fm), kind: 'protected', front: true, type: 'dr_frontmatter' });
+			const activeLists = [];
+			let depth = 0, part = null;
+			for (const t of tokens) {
+				const a = t.map?.[0] + fm;
+				const b = t.map?.[1] + fm;
+				const span = wwMoveSpan(rows, a, b);
+				records.push({ token: t, span });
+				const list = t.type === 'bullet_list_open' || t.type === 'ordered_list_open';
+				if (t.nesting === -1) {
+					depth -= 1;
+					if (depth === 0) part = null;
+					if (t.type === 'bullet_list_close' || t.type === 'ordered_list_close') activeLists.pop();
+					if (depth < 0) return null;
+					continue;
+				}
+				if (depth === 0) {
+					part = span ? { ...span, type: t.type, token: t, groups: [], unsafe: false, inline: null } : null;
+					if (part) {
+						part.kind = list ? 'list' : t.type === 'heading_open' ? 'heading'
+							: /^(?:paragraph_open|blockquote_open|fence|table_open|code_block|hr)$/u.test(t.type) ? 'block' : 'protected';
+						parts.push(part);
+					}
+				}
+				if (part?.type === 'paragraph_open' && t.type === 'inline') part.inline = t;
+				if (part && t.type === 'fence' && !wwMoveFenceClosed(text, rows, t, a, b)) part.unsafe = true;
+				if (part && depth > 0 && t.type === 'dr_fn_def_open') part.unsafe = true;
+				if (list) {
+					const group = { token: t, owned: [] };
+					part?.groups.push(group);
+					activeLists.push(group);
+				}
+				if (t.type === 'list_item_open' && activeLists.length) {
+					const group = activeLists[activeLists.length - 1];
+					group.owned.push(span);
+					if (part && !span) part.unsafe = true;
+				}
+				if (t.nesting === 1) depth += 1;
+				else if (depth === 0) part = null;
+			}
+			if (depth !== 0) return null;
+			const complete = [];
+			let at = 0;
+			const addUnknown = (before) => {
+				// Reference definitions and tokens without a map remain anchored in their original order.
+				const span = wwMoveSpan(rows, at, before);
+				if (span) complete.push({ ...span, type: 'unknown', kind: 'protected' });
+			};
+			for (const p of parts) {
+				if (p.a < at) return null;
+				addUnknown(p.a);
+				complete.push(p);
+				at = p.b;
+			}
+			addUnknown(rows.length);
+			return { rows, parts: complete, records, env, fm };
+		}
+
+		function wwMoveUnitSpan(text, rows, sg) {
+			if (!Number.isInteger(sg?.start) || !Number.isInteger(sg.end) || sg.start < 0 || sg.end < sg.start || sg.end > text.length) return false;
+			if (sg.start === sg.end || /^[ \t\r\n]*$/u.test(text.slice(sg.start, sg.end))) return null;
+			const a = wwMoveLineAt(rows, sg.start);
+			const b = wwMoveLineAt(rows, sg.end - 1) + 1;
+			const span = wwMoveSpan(rows, a, b);
+			if (!span || span.start < sg.start || span.end > sg.end) return false;
+			return span;
+		}
+
+		function wwMoveMark(token, { block = false, inline = true } = {}) {
+			if (!token) return null;
+			return [
+				token.type, token.tag, token.level, token.nesting, !!token.hidden, token.markup, token.attrs, token.meta,
+				block && token.type === 'list_item_open' ? '' : token.info,
+				inline ? token.content : '',
+				inline ? token.children?.map((t) => wwMoveMark(t)) : null,
+			];
+		}
+
+		// A break inside emphasis, a link, a code span or another inline construct is not a row boundary.
+		function wwMoveInlineRows(token, length) {
+			if (!Array.isArray(token?.children)) return null;
+			const lines = [[]], breaks = [];
+			let depth = 0;
+			for (const t of token.children) {
+				if (t.type === 'softbreak' || t.type === 'hardbreak') {
+					if (depth !== 0) return null;
+					breaks.push(t.type);
+					lines.push([]);
+				} else {
+					if (t.content?.includes('\n')) return null;
+					depth += t.nesting ?? 0;
+					if (depth < 0) return null;
+					lines[lines.length - 1].push(wwMoveMark(t));
+				}
+			}
+			return depth === 0 && lines.length === length ? { lines, breaks } : null;
+		}
+
+		const wwMoveOrdered = /^([ \t]*)(\d{1,9})([.)])(?=[ \t]|$)/u;
+
+		function wwMoveModel(text, segs, md) {
+			if (typeof text !== 'string' || !Array.isArray(segs) || typeof md?.parse !== 'function') return null;
+			const parsed = wwMoveRead(text, md);
+			if (!parsed) return null;
+			const { rows, parts } = parsed;
+			const byUnit = new Array(segs.length), items = new Array(segs.length), lines = new Array(segs.length);
+			const blocks = [];
+			const unitParts = [];
+			const joins = new Set();
+			let p = 0, prevEnd = 0;
+			for (let i = 0; i < segs.length; i++) {
+				const span = wwMoveUnitSpan(text, rows, segs[i]);
+				if (span === false) return null;
+				if (!span) continue;
+				if (span.start < prevEnd) return null;
+				prevEnd = span.end;
+				while (p < parts.length && parts[p].end <= span.start) p += 1;
+				if (p >= parts.length || parts[p].start > span.start) return null;
+				let q = p;
+				while (q + 1 < parts.length && span.end > parts[q].end && parts[q + 1].start < span.end) { joins.add(q); q += 1; }
+				if (span.end > parts[q].end) return null;
+				unitParts.push({ i, p, span });
+			}
+			const owner = [];
+			for (let p = 0; p < parts.length; ) {
+				let q = p;
+				while (joins.has(q)) q += 1;
+				const first = parts[p], last = parts[q];
+				const multiple = p !== q;
+				const block = {
+					kind: multiple || first.unsafe ? 'protected' : first.kind, start: first.start, end: last.end,
+					first: -1, last: -1, movable: false,
+					spec: first, front: first.front === true, entries: [], merged: multiple,
+				};
+				blocks.push(block);
+				for (let i = p; i <= q; i++) owner[i] = block;
+				p = q + 1;
+			}
+			for (const entry of unitParts) {
+				const block = owner[entry.p];
+				if (block.first < 0) block.first = entry.i;
+				block.last = entry.i;
+				block.entries.push(entry);
+				byUnit[entry.i] = block;
+			}
+
+			for (const block of blocks) {
+				const own = block.entries;
+				if (!own.length || own[0].span.start !== block.start || own[own.length - 1].span.end !== block.end) return null;
+				let from = block.start;
+				for (const { span } of own) {
+					if (!/^[ \t\r\n]*$/u.test(text.slice(from, span.start))) return null;
+					from = span.end;
+				}
+				if (block.kind === 'heading' || block.kind === 'protected') continue;
+				block.movable = true;
+
+				if (block.kind === 'list') {
+					// Every rendered item must correspond to exactly one editor unit on its marker line.
+					const starts = new Map(own.map((e, k) => [e.span.start, k]));
+					const itemRows = own.map((e) => ({ at: e.span.start }));
+					const specs = block.spec.groups;
+					if (own.some((e) => segs[e.i].unit !== 'item' || segs[e.i].group !== segs[own[0].i].group)
+						|| specs.reduce((n, g) => n + g.owned.length, 0) !== own.length) {
+						block.kind = 'protected';
+						block.movable = false;
+						continue;
+					}
+					const staged = new Map();
+					let aligned = true;
+					for (const group of specs) {
+						const siblings = [];
+						const ordered = group.token.type === 'ordered_list_open';
+						const start = ordered ? Number(group.token.attrGet?.('start') ?? 1) : null;
+						siblings.numbering = ordered ? { start, delimiter: group.token.markup } : null;
+						for (const item of group.owned) {
+							if (!item || !starts.has(item.start)) { aligned = false; break; }
+							const a = starts.get(item.start);
+							const first = own[a];
+							const lastCut = wwMoveLineAt(itemRows, item.end - 1);
+							const last = own[lastCut];
+							const m = ordered ? wwMoveOrdered.exec(text.slice(first.span.start, rows[first.span.a].end)) : null;
+							if (staged.has(first.i) || last.span.end !== item.end || (ordered && (!m || m[3] !== group.token.markup))) {
+								aligned = false;
+								break;
+							}
+							const range = {
+								kind: 'item', start: item.start, end: item.end, first: first.i, last: last.i, siblings,
+								movable: group.owned.length > 1 && (!ordered || (Number.isInteger(start) && start >= 0 && start + group.owned.length <= 1000000000)),
+								digits: m ? { at: m[1].length, raw: m[2] } : null,
+							};
+							siblings.push(range);
+							staged.set(first.i, range);
+						}
+						if (!aligned) break;
+					}
+					if (aligned && staged.size === own.length) for (const [i, range] of staged) items[i] = range;
+					else { block.kind = 'protected'; block.movable = false; }
+				}
+				if (block.spec.type === 'paragraph_open' && block.spec.b - block.spec.a > 1) {
+					const para = block.spec;
+					const inlineRows = wwMoveInlineRows(para.inline, para.b - para.a);
+					const safe = inlineRows && own.length === para.b - para.a
+						&& own.every((e, k) => e.span.a === para.a + k && e.span.b === e.span.a + 1 && segs[e.i].unit === 'para');
+					if (!safe) {
+						for (const e of own) lines[e.i] = { movable: false, kind: 'line', first: e.i, last: e.i };
+						continue;
+					}
+					const siblings = [];
+					for (const e of own) {
+						const range = { kind: 'line', start: e.span.start, end: e.span.end, first: e.i, last: e.i, movable: true, siblings, para };
+						siblings.push(range);
+						lines[e.i] = range;
+					}
+				}
+			}
+			for (let i = 0; i < blocks.length; i++) blocks[i].ordinal = i;
+			return { text, md, parsed, blocks, byUnit, items, lines };
+		}
+
+		function wwMoveSlot(ranges, from, to, slot) {
+			if (slot === to) return ranges[from];
+			if (from < to && slot >= from && slot < to) return ranges[slot + 1];
+			if (from > to && slot > to && slot <= from) return ranges[slot - 1];
+			return ranges[slot];
+		}
+
+		function wwMoveGapAllowed(model, source, gap) {
+			if (!model || !source?.movable || !Number.isInteger(gap)) return false;
+			const ranges = source.siblings ?? model.blocks;
+			const from = source.siblings ? ranges.indexOf(source) : source.ordinal;
+			if (ranges[from] !== source || gap < 0 || gap > ranges.length || gap === from || gap === from + 1) return false;
+			if (source.siblings) {
+				const owned = source.kind === 'item' ? model.items : source.kind === 'line' ? model.lines : null;
+				return owned?.[source.first] === source;
+			}
+			if (model.blocks[gap]?.front) return false;
+			const to = gap > from ? gap - 1 : gap;
+			// Cheap preview checks. The final plan also re-parses to catch context-dependent merges.
+			for (let i = Math.max(0, Math.min(from, to) - 1); i < Math.min(ranges.length - 1, Math.max(from, to) + 1); i++) {
+				const left = wwMoveSlot(ranges, from, to, i);
+				const right = wwMoveSlot(ranges, from, to, i + 1);
+				if (left.kind === 'list' && right.kind === 'list' && left.spec.type === right.spec.type
+					&& left.spec.token.markup === right.spec.token.markup && right.ordinal !== left.ordinal + 1) return false;
+				if (left.spec.type === 'paragraph_open' && right.spec.type === 'paragraph_open'
+					&& !/\n[ \t\r]*\n/u.test(model.text.slice(ranges[i].end, ranges[i + 1].start))) return false;
+			}
+			return true;
+		}
+
+		function wwMoveRefs(env) {
+			return JSON.stringify(Object.entries(env.references ?? {}).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0));
+		}
+
+		function wwMoveProof(model, after, lineMap, lineSource) {
+			const before = model.parsed;
+			if (before.fm !== after.fm || wwMoveRefs(before.env) !== wwMoveRefs(after.env)) return false;
+			const marks = new Map();
+			let lineDestination = null;
+			const originalInline = lineSource?.para.inline;
+			const sign = (token, span, a, b, end, excludeContent) => JSON.stringify([span ? a : null, span ? b : null, span ? end : null,
+				wwMoveMark(token, { block: true, inline: !excludeContent })]);
+			for (const { token, span } of before.records) {
+				let a = Infinity, b = -1, count = 0;
+				if (span) {
+					for (let n = span.a; n < span.b; n++) {
+						const dest = lineMap[n];
+						// Trailing whitespace is a gap, but internal nonblank ranges must travel together.
+						if (before.rows[n].blank) continue;
+						if (!Number.isInteger(dest)) return false;
+						a = Math.min(a, dest);
+						b = Math.max(b, dest);
+						count += 1;
+					}
+				}
+				if (token === originalInline) lineDestination = { a, b };
+				const key = sign(token, span, a, b, count, token === originalInline);
+				marks.set(key, (marks.get(key) ?? 0) + 1);
+			}
+			let movedInline = null;
+			for (const { token, span } of after.records) {
+				const count = span ? after.rows.slice(span.a, span.b).reduce((n, line) => n + Number(!line.blank), 0) : 0;
+				const omit = token.type === 'inline' && !!span && !!lineDestination && span.a === lineDestination.a && span.b - 1 === lineDestination.b;
+				if (omit) movedInline = token;
+				const key = sign(token, span, span?.a, (span?.b ?? 1) - 1, count, omit);
+				const n = marks.get(key);
+				if (!n) return false;
+				if (n === 1) marks.delete(key); else marks.set(key, n - 1);
+			}
+			if (marks.size) return false;
+			if (lineSource) {
+				if (!lineDestination) return false;
+				const { a, b, inline } = lineSource.para;
+				const original = wwMoveInlineRows(inline, b - a);
+				const moved = wwMoveInlineRows(movedInline, b - a);
+				if (!original || !moved) return false;
+				for (let n = a; n < b; n++) {
+					const k = lineMap[n] - lineDestination.a;
+					if (JSON.stringify(original.lines[n - a]) !== JSON.stringify(moved.lines[k])) return false;
+					if (original.breaks[n - a] && moved.breaks[k] && original.breaks[n - a] !== moved.breaks[k]) return false;
+				}
+			}
+			return true;
+		}
+
+		function wwMovePlan(model, source, gap, caret = -1, len = 0) {
+			if (!wwMoveGapAllowed(model, source, gap)) return null;
+			const ranges = source.siblings ?? model.blocks;
+			const from = source.siblings ? ranges.indexOf(source) : source.ordinal;
+			const to = gap > from ? gap - 1 : gap;
+			const numbering = ranges.numbering;
+			const { text, parsed } = model;
+			const chunks = [];
+			const strings = [];
+			let length = 0, movedAt = -1;
+			const append = (start, end, range = null, digits = null) => {
+				if (start === end) return;
+				let payload = text.slice(start, end);
+				if (digits) payload = payload.slice(0, digits.at) + digits.next + payload.slice(digits.at + digits.raw.length);
+				if (range === source) movedAt = length;
+				chunks.push({ start, end, at: length, size: payload.length, digits, content: range !== null });
+				strings.push(payload);
+				length += payload.length;
+			};
+			append(0, ranges[0].start);
+			for (let i = 0; i < ranges.length; i++) {
+				const range = wwMoveSlot(ranges, from, to, i);
+				let digits = null;
+				if (numbering && Number(range.digits.raw) !== numbering.start + i) {
+					digits = { ...range.digits, next: String(numbering.start + i).padStart(/^0\d/u.test(range.digits.raw) ? range.digits.raw.length : 0, '0') };
+				}
+				append(range.start, range.end, range, digits);
+				if (i + 1 < ranges.length) append(ranges[i].end, ranges[i + 1].start);
+			}
+			append(ranges[ranges.length - 1].end, text.length);
+			const next = strings.join('');
+			if (movedAt < 0 || next === text) return null;
+			const after = wwMoveRead(next, model.md);
+			if (!after) return null;
+			chunks.sort((a, b) => a.start - b.start);
+			const offset = (chunk, position) => {
+				let rel = position - chunk.start;
+				const edit = chunk.digits;
+				if (edit) {
+					if (rel >= edit.at + edit.raw.length) rel += edit.next.length - edit.raw.length;
+					else if (rel > edit.at) rel = edit.at + Math.min(rel - edit.at, edit.next.length);
+				}
+				return chunk.at + rel;
+			};
+			const lineMap = [];
+			let pos = 0;
+			for (const chunk of chunks) {
+				while (pos < parsed.rows.length && parsed.rows[pos].at < chunk.end) {
+					const at = offset(chunk, parsed.rows[pos].at);
+					const line = wwMoveLineAt(after.rows, at);
+					if (after.rows[line].at === at) lineMap[pos] = line;
+					pos += 1;
+				}
+			}
+			if (!wwMoveProof(model, after, lineMap, source.kind === 'line' ? source : null)) return null;
+			if (Number.isInteger(caret) && caret >= 0 && caret <= text.length) {
+				const chunk = chunks.find((c) => c.content && caret >= c.start && caret <= c.end)
+					?? chunks.find((c) => caret >= c.start && caret < c.end)
+					?? chunks[chunks.length - 1];
+				const at = offset(chunk, caret);
+				const end = Math.min(text.length, caret + (Number.isInteger(len) ? Math.max(0, len) : 0));
+				let selected = 0;
+				if (end > caret) {
+					let expected = at;
+					for (const piece of chunks) {
+						const lo = Math.max(caret, piece.start);
+						const hi = Math.min(end, piece.end);
+						if (lo >= hi) continue;
+						if (offset(piece, lo) !== expected) { expected = at; break; }
+						expected = offset(piece, hi);
+					}
+					selected = expected - at;
+				}
+				return { text: next, caret: at, len: selected, movedAt };
+			}
+			return { text: next, caret: -1, len: 0, movedAt };
+		}
+
+		// The handle lives beside the article. Repainting it must never remount an
+		// active textarea, interfere with a selection or add nodes to the Markdown.
+		function WWMoveLayer({ art, value, segs, md, active, t, onFlash, revision, commit, blocked }) {
+			const grip = useRef(null);
+			const menu = useRef(null);
+			const layer = useRef(null);
+			const mode = useRef('block');
+			const cache = useRef(null);
+			const current = useRef(null);
+			const gesture = useRef(null);
+			const suppress = useRef(false);
+			const pending = useRef(null);
+			const [hover, setHover] = useState(null);
+			const [open, setOpen] = useState(false);
+			const [preview, setPreview] = useState(null);
+			const live = useRef(null);
+			const scroller = () => art.current?.closest('.dr-scroll');
+			const unit = (i) => art.current?.querySelector('[data-ww-unit="' + i + '"]');
+			const modelFor = () => {
+				if (!md || blocked) return null;
+				const hit = cache.current;
+				if (hit?.segs === segs && hit.value === value && hit.md === md) return hit.model;
+				const model = wwMoveModel(value, segs, md);
+				cache.current = { segs, value, md, model };
+				return model;
+			};
+			const valid = (h) => h && !blocked && h.value === value && h.segs === segs && h.revision != null && revision(value) === h.revision;
+			const siblings = (h) => h.source.siblings || h.model.blocks;
+			const clear = () => {
+				current.current = null;
+				setHover(null);
+				setOpen(false);
+				setPreview(null);
+			};
+			const cancel = () => {
+				const g = gesture.current;
+				gesture.current = null;
+				if (g) {
+					window.cancelAnimationFrame?.(g.frame);
+					if (grip.current?.hasPointerCapture?.(g.id)) grip.current.releasePointerCapture(g.id);
+					suppress.current = true;
+				}
+				clear();
+			};
+			const label = (h) => t('panel.' + (h.unsafeLine ? 'moveWhole' : { line: 'moveLine', item: 'moveItem', list: 'moveList' }[h.source.kind] || (h.paragraph ? 'movePara' : 'moveBlock')));
+			const bounds = (range) => {
+				const first = unit(range.first);
+				if (!first) return null;
+				const last = range.first === range.last ? first : unit(range.last);
+				if (!last) return null;
+				const a = first.getBoundingClientRect(), b = last.getBoundingClientRect();
+				return { top: a.top, bottom: Math.max(a.bottom, b.bottom), left: a.left, right: a.right };
+			};
+			const show = (i, whole = false) => {
+				const model = modelFor();
+				const block = model?.byUnit[i];
+				const item = model?.items[i];
+				const line = model?.lines[i];
+				const paragraph = block?.spec.type === 'paragraph_open' && segs[i]?.unit === 'para';
+				const unsafeLine = mode.current === 'line' && line?.movable === false;
+				const onlyItem = item && item.siblings.length === 1 && block?.first === i;
+				const source = whole || onlyItem ? block : item || (mode.current === 'line' && line?.movable ? line : block);
+				const node = unit(i);
+				if (!source?.movable || !node || !block || (block.kind === 'list' && !item && !whole)) { clear(); return false; }
+				const range = bounds(source);
+				if (!range) { clear(); return false; }
+				const rect = node.getBoundingClientRect();
+				const base = layer.current.getBoundingClientRect();
+				const sc = scroller().getBoundingClientRect();
+				const gutter = art.current.querySelector('[data-ww-gutter]');
+				const edge = gutter ? gutter.getBoundingClientRect().left : art.current.getBoundingClientRect().left + (parseFloat(getComputedStyle(art.current).paddingLeft) || 0);
+				const x = Math.max(1, edge - base.left - 20);
+				const y = Math.max(sc.top, Math.min(sc.bottom - 23, rect.top)) - base.top;
+				const h = { value, segs, model, block, item, line, paragraph, source, unsafeLine, onlyItem, i, x, y, revision: revision(value),
+					rect: { left: range.left - base.left, top: range.top - base.top, width: range.right - range.left, height: range.bottom - range.top } };
+				current.current = h;
+				setHover(h);
+				return true;
+			};
+			const pick = (e) => {
+				if (blocked || gesture.current || open || e.buttons || layer.current?.contains(e.target)) return;
+				const artEl = art.current;
+				let el = e.target.closest?.('[data-ww-unit]');
+				if (!el && e.target.closest?.('.dr-ww-blank,[data-ww-ph]')) { clear(); return; }
+				if (!el && document.elementFromPoint) {
+					const r = artEl.getBoundingClientRect();
+					el = document.elementFromPoint(r.left + r.width / 2, e.clientY)?.closest?.('[data-ww-unit]');
+				}
+				if (!el || !artEl.contains(el)) { clear(); return; }
+				const i = Number(el.dataset.wwUnit);
+				if (current.current?.i !== i || !valid(current.current)) show(i);
+			};
+			// Only mounted rows are legal drop targets. The pointer is captured
+			// by the grip, so event.target cannot tell what is under the cursor.
+			const locate = (g) => {
+				const sc = scroller().getBoundingClientRect();
+				const { x, y, h } = g;
+				if (h.unsafeLine) return null;
+				if (x < sc.left || x >= sc.right || y < sc.top || y >= sc.bottom) return null;
+				const artRect = art.current.getBoundingClientRect();
+				const probeX = artRect.left + artRect.width / 2;
+				const hit = document.elementFromPoint?.(probeX, y);
+				if (hit?.closest('[data-ww-ph]')) return null;
+				const ranges = siblings(h);
+				let el = hit?.closest('[data-ww-unit]');
+				let atGap = false;
+				if (!el || !art.current.contains(el)) {
+					// Blank rows are gaps, never extra source units. Probe the near
+					// edge of a neighbouring row, without crossing a placeholder.
+					if (hit && !scroller().contains(hit)) return null;
+					const nodes = art.current.querySelectorAll('[data-ww-unit],[data-ww-ph]');
+					let distance = Infinity;
+					for (const n of nodes) {
+						const r = n.getBoundingClientRect();
+						const d = Math.max(r.top - y, y - r.bottom, 0);
+						if (d < distance) { distance = d; el = n; }
+					}
+					if (!el || el.hasAttribute('data-ww-ph')) return null;
+					atGap = true;
+				}
+				const i = Number(el.dataset.wwUnit);
+				let target = h.source.kind === 'item' ? h.model.items[i] : h.source.kind === 'line' ? h.model.lines[i] : h.model.byUnit[i];
+				// A parent <li> includes its children. Its trailing edge belongs to
+				// the final child in the DOM. Only that edge can mean "after parent".
+				if (h.source.kind === 'item' && target && target.siblings !== ranges) {
+					const parent = ranges.find(row => row.first < i && row.last === i);
+					const box = parent && bounds(parent);
+					if (!box || y < box.bottom - 7 || y > box.bottom + 5) return null;
+					target = parent;
+				}
+				const idx = ranges.indexOf(target);
+				if (!target || idx < 0 || target === h.source || target.kind === 'protected') return null;
+				const rect = bounds(target);
+				if (!rect) return null;
+				const after = y >= (rect.top + rect.bottom) / 2;
+				if (atGap && (y < rect.top && idx !== 0 || y > rect.bottom && idx !== ranges.length - 1) && Math.min(Math.abs(rect.top - y), Math.abs(rect.bottom - y)) > 42) return null;
+				// Do not pretend the middle of a container is an insertion point.
+				if ((target.kind === 'list' || segs[target.first].unit === 'plain') && rect.bottom - rect.top > 60 &&
+					y > rect.top + 22 && y < rect.bottom - 22) return null;
+				const gap = idx + Number(after);
+				const from = ranges.indexOf(h.source);
+				if (gap === from || gap === from + 1 || !wwMoveGapAllowed(h.model, h.source, gap)) return null;
+				const base = layer.current.getBoundingClientRect();
+				return { gap, style: { top: (after ? rect.bottom : rect.top) - base.top - 1, left: rect.left - base.left, width: rect.right - rect.left } };
+			};
+			const frame = () => {
+				const g = gesture.current;
+				if (!g?.moving) return;
+				if (!valid(g.h)) { cancel(); return; }
+				const sc = scroller(), r = sc.getBoundingClientRect();
+				const edge = Math.min(48, r.height / 4);
+				const dy = g.y - r.top < edge ? g.y - r.top - edge : Math.max(0, g.y - r.bottom + edge);
+				if (dy && g.y >= r.top && g.y < r.bottom && g.x >= r.left && g.x < r.right) sc.scrollTop += Math.sign(dy) * Math.ceil(Math.abs(dy) * .34);
+				const drop = locate(g);
+				const base = layer.current.getBoundingClientRect();
+				const x = Math.max(0, Math.min(g.x + 14, r.right - 250)) - base.left;
+				const y = Math.min(r.bottom - 36, Math.max(r.top, g.y + 18)) - base.top;
+				setPreview((prev) => prev && prev.x === x && prev.y === y && prev.drop?.style.top === drop?.style.top && prev.drop?.gap === drop?.gap ? prev : { drop, x, y });
+				// Images, zoom and render window changes can move a row even while
+				// the pointer rests. Do not reuse a stale measurement on release.
+				g.frame = window.requestAnimationFrame?.(frame);
+			};
+			const apply = (h, gap, keyboard) => {
+				if (!valid(h)) { cancel(); onFlash(t('panel.moveStale')); return; }
+				const moved = commit(h.model, h.source, gap);
+				clear();
+				if (moved == null) { onFlash(t('panel.moveBoundary')); return; }
+				pending.current = { at: moved, keyboard };
+				onFlash(t('panel.moveDone'));
+			};
+			const start = (e) => {
+				if (e.button !== 0 || e.isPrimary === false || gesture.current) return;
+				const h = current.current;
+				if (!valid(h)) { clear(); return; }
+				e.preventDefault();
+				suppress.current = false;
+				gesture.current = { id: e.pointerId, h, x0: e.clientX, y0: e.clientY, moving: false };
+				e.currentTarget.setPointerCapture?.(e.pointerId);
+			};
+			const move = (e) => {
+				const g = gesture.current;
+				if (!g || g.id !== e.pointerId) return;
+				g.x = e.clientX; g.y = e.clientY;
+				if (!g.moving && Math.hypot(g.x - g.x0, g.y - g.y0) >= 5) {
+					g.moving = true;
+					setOpen(false);
+					frame();
+				}
+			};
+			const finish = (e) => {
+				const g = gesture.current;
+				if (!g || g.id !== e.pointerId) return;
+				gesture.current = null;
+				if (!g.moving) return;
+				window.cancelAnimationFrame?.(g.frame);
+				suppress.current = true;
+				g.x = e.clientX; g.y = e.clientY;
+				if (!valid(g.h)) { clear(); return; }
+				const target = locate(g);
+				if (target) apply(g.h, target.gap, false);
+				else {
+					if (g.h.unsafeLine) onFlash(t('panel.moveWhole'));
+					clear();
+				}
+			};
+			const navigate = (dir) => {
+				const nodes = [...art.current.querySelectorAll('[data-ww-unit]')];
+				if (dir < 0) nodes.reverse();
+				const from = current.current?.i ?? (dir < 0 ? segs.length : -1);
+				for (const node of nodes) {
+					const i = Number(node.dataset.wwUnit);
+					if ((i - from) * dir <= 0) continue;
+					if (show(i)) { node.scrollIntoView?.({ block: 'nearest' }); break; }
+				}
+			};
+			live.current = { pick, cancel, leave: () => { if (!gesture.current && !open && document.activeElement !== grip.current) clear(); },
+				escape: (e) => {
+					if (e.key === 'Escape' && (gesture.current || open)) {
+						e.preventDefault(); e.stopPropagation();
+						if (open) { setOpen(false); grip.current?.focus({ preventScroll: true }); }
+						else cancel();
+					} else if (gesture.current) cancel();
+				} };
+			useEffect(() => {
+				const sc = scroller();
+				const onMove = e => live.current.pick(e);
+				const leave = () => live.current.leave();
+				const blur = () => live.current.cancel();
+				const outside = e => { if (!layer.current?.contains(e.target)) blur(); };
+				const key = e => live.current.escape(e);
+				sc.addEventListener('pointermove', onMove);
+				sc.addEventListener('pointerleave', leave);
+				sc.addEventListener('scroll', leave);
+				window.addEventListener('pointerdown', outside, true);
+				window.addEventListener('keydown', key, true);
+				window.addEventListener('blur', blur);
+				window.addEventListener('resize', blur);
+				return () => {
+					sc.removeEventListener('pointermove', onMove);
+					sc.removeEventListener('pointerleave', leave);
+					sc.removeEventListener('scroll', leave);
+					window.removeEventListener('pointerdown', outside, true);
+					window.removeEventListener('keydown', key, true);
+					window.removeEventListener('blur', blur);
+					window.removeEventListener('resize', blur);
+					window.cancelAnimationFrame?.(gesture.current?.frame);
+					gesture.current = null;
+				};
+			}, []);
+			useLayoutEffect(() => {
+				if (current.current && !valid(current.current)) cancel();
+				const landing = pending.current;
+				if (!landing) return;
+				pending.current = null;
+				const i = segs.findIndex(s => s.start <= landing.at && s.end > landing.at);
+				if (i < 0) return;
+				const node = unit(i);
+				if (landing.keyboard && node) { show(i); grip.current?.focus({ preventScroll: true }); }
+				if (node) requestAnimationFrame(() => { if (node.isConnected) node.scrollIntoView?.({ block: 'nearest' }); });
+			}, [value, segs, blocked]);
+			useLayoutEffect(() => {
+				if (open) menu.current?.querySelector('button:not(:disabled)')?.focus({ preventScroll: true });
+			}, [open]);
+			const h0 = hover;
+			const index = h0 ? siblings(h0).indexOf(h0.source) : -1;
+			const option = (cmd, name, disabled, pressed) => h('button', {
+				key: cmd, type: 'button', 'data-ww-move': cmd, disabled, 'aria-pressed': pressed,
+				onClick: () => {
+					if (!valid(h0)) { cancel(); return; }
+					if (cmd === 'up' || cmd === 'down') { apply(h0, index + (cmd === 'up' ? -1 : 2), true); return; }
+					if (cmd === 'line' || cmd === 'block') mode.current = cmd;
+					if (cmd === 'line' && h0.line && !h0.line.movable) onFlash(t('panel.moveWhole'));
+					show(h0.i, cmd === 'list'); setOpen(false);
+					grip.current?.focus({ preventScroll: true });
+				},
+			}, t('panel.' + name));
+			const sc = open && scroller();
+			const y = open && h0 ? Math.max(sc.scrollTop, Math.min(h0.y, sc.scrollTop + sc.clientHeight - 164)) : 0;
+			return h('div', { className: 'dr-ww-mover', ref: layer },
+				h0 && h('div', { className: 'dr-ww-move-range', style: h0.rect }),
+				h('button', {
+					type: 'button', className: 'dr-ww-grip', ref: grip, disabled: blocked || !value,
+					'data-ww-grip': h0?.i, 'data-mode': h0?.source.kind, 'aria-expanded': open,
+					title: h0 ? label(h0) + ' · ' + t('panel.moveHint') : t('panel.moveHint'),
+					'aria-label': h0 ? label(h0) : t('panel.moveHint'),
+					style: h0 ? { left: h0.x, top: h0.y } : { opacity: 0, pointerEvents: 'none', top: 0, left: 0 },
+					onPointerDown: start, onPointerMove: move, onPointerUp: finish, onPointerCancel: cancel,
+					onLostPointerCapture: () => { if (gesture.current) cancel(); },
+					onFocus: () => { if (!current.current && !(active >= 0 && show(active))) navigate(1); },
+					onKeyDown: e => {
+						if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); navigate(e.key === 'ArrowUp' ? -1 : 1); }
+						if (e.key === ' ' || e.key === 'Enter') suppress.current = false;
+					},
+					onClick: e => { if ((!suppress.current || e.detail === 0) && valid(current.current)) setOpen(v => !v); suppress.current = false; },
+				}, h('svg', { width: 12, height: 16, viewBox: '0 0 12 16', fill: 'currentColor', 'aria-hidden': true },
+					[3, 8, 13].flatMap(y0 => [3.5, 8.5].map(x => h('circle', { key: x + '-' + y0, cx: x, cy: y0, r: 1.45 }))))),
+				open && h0 && h('div', { className: 'dr-ww-move-menu', ref: menu, role: 'group', 'aria-label': label(h0),
+					style: { top: y, left: Math.max(0, Math.min(h0.x + 22, sc.clientWidth - 194)), maxHeight: sc.clientHeight },
+					onBlur: e => { if (e.relatedTarget && !layer.current.contains(e.relatedTarget)) clear(); },
+				},
+					h0.paragraph && option('block', 'moveByBlock', false, mode.current === 'block'),
+					h0.paragraph && option('line', 'moveByLine', false, mode.current === 'line'),
+					!h0.onlyItem && h0.block.kind === 'list' && h0.block.first === h0.i && (h0.source === h0.block ? option('item', 'moveItem') : option('list', 'moveList')),
+					option('up', 'moveUp', h0.unsafeLine || index <= 0 || !wwMoveGapAllowed(h0.model, h0.source, index - 1)),
+					option('down', 'moveDown', h0.unsafeLine || index + 1 >= siblings(h0).length || !wwMoveGapAllowed(h0.model, h0.source, index + 2))),
+				preview && h0 && h(React.Fragment, null,
+					preview.drop && h('div', { className: 'dr-ww-move-rule', 'data-ww-drop': preview.drop.gap, style: preview.drop.style }),
+					h('div', { className: 'dr-ww-drag-label', 'data-invalid': !preview.drop, style: { left: preview.x, top: preview.y } },
+						preview.drop ? label(h0) + ' · ' + value.slice(h0.source.start, h0.source.start + 35).split('\n')[0] : t('panel.moveInvalid'))));
+		}
+
+
 /** v1.0.128 (the owner's request): the WYSIWYG editor's line numbers — one number per unit, at the top of its first line, by the
 	 * unit's source line. Measured from the rendered rows (a row's height depends on wrapping, fonts and width) after every render of the
 	 * pane (`version` is the rows array, new each render) and again when the article is resized. v1.0.129: a component of its own —
@@ -8483,7 +9453,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				const part = embeds[drEmbedKey(m[1], m[2])];
 				return part?.html ? h(WWEmbedCard, { key: `e${u.id ?? u.flat}`, flat: u.flat, html: part.html, onPick }) : null;
 			};
-			function WysiwygPane({ value, onChange, onSave, busy, label, dir, fontSize, listCfg, apiRef, onFlash, t, baseRef, onOpen, readable, onComposition, getConflict, showLines = false }) {
+			function WysiwygPane({ value, moveBlocked, onChange, onSave, busy, label, dir, fontSize, listCfg, apiRef, onFlash, t, baseRef, onOpen, readable, onComposition, getConflict, getDraftRevision, showLines = false }) {
 			const BULLET_OK = new Set(['-', '*', '+']);
 			const SUFFIX_OK = new Set(['.', ')']);
 			WW_CFG.bullets = [0, 1, 2, 3, 4, 5].map((k) => (BULLET_OK.has(listCfg?.bullets?.[k]) ? listCfg.bullets[k] : WW_LIST_BULLETS[k]));
@@ -8581,7 +9551,18 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			const blockAt = (i) => containerRef.current?.querySelector(`[data-ww-unit="${i}"]`) ?? null;
 			/** image paste/drop inside the ACTIVE unit: upload, then splice the
 			 *  markdown into that unit's textarea at the captured caret */
-			const paneImageInsert = useCallback((files, insert, separate) => { void insertImageFiles(files, dir, onFlash, t, insert, separate); }, [dir, onFlash, t]);
+			// A keyed editor may survive a move. Its old upload callback still
+			// closes over the old unit index even if its textarea looks unchanged.
+			const moveEpoch = useRef(0);
+			const guardUpload = useCallback((insert) => {
+				const before = moveEpoch.current;
+				return (markdown) => {
+					if (!containerRef.current) return;
+					if (moveEpoch.current !== before) { onFlash?.(t('panel.moveUpload')); return; }
+					insert(markdown);
+				};
+			}, [onFlash, t]);
+			const paneImageInsert = useCallback((files, insert, separate) => { void insertImageFiles(files, dir, onFlash, t, guardUpload(insert), separate); }, [dir, onFlash, t, guardUpload]);
 
 			/** Capture the rendered unit's geometry before it is replaced: the
 			 * wrapper's content height, the first/last inner elements' margins
@@ -9974,6 +10955,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					format: (kind) => (typeof formatRef.current === 'function' ? formatRef.current(kind) : false),
 					getSelection: selAbs,
 					before: (start, max) => valueRef.current.slice(Math.max(0, start - max), start),
+					getDraftRevision: () => getDraftRevision(valueRef.current),
 					replace: (start, end, expect, text) => {
 						const cur = valueRef.current;
 						if (!(Number.isInteger(start) && Number.isInteger(end) && start >= 0 && end >= start && end <= cur.length)) return false;
@@ -10009,7 +10991,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			// v1.0.75: publish the imperative surface to the panel (inline AI edit)
 			const aiCtx = useContext(AiEditorCtx);
 			const aiOwner = useRef({}); // apiRef.current is rebuilt every render — liveness rides this instead
-			useEffect(() => {
+			useLayoutEffect(() => {
 				if (!aiCtx || !apiRef) return undefined;
 				aiCtx.current = { ...apiRef.current, owner: aiOwner.current };
 				return () => { aiCtx.current = null; };
@@ -10089,7 +11071,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					h(WWBlockEditor, { text: v.display, unitKind: 'para', ...editorProps, onChange: v.commit, onSplit: v.split, onExit: v.exit, onImageFile: paneImageInsert }))
 				: blankRow({ at: v.start }, key);
 			const blankRow = (b, key) => h('div', { key: key ?? `gap${b.at}`, className: 'dr-ww-para-line dr-ww-blank', onClick: (e) => { if (wasDragAt(e)) { wwGesture('click', { refused: 'drag-tail', at: b.at }); return; } activateGap(b.at); } });
-			const editorProps = { busy, pending, box: pendingBox, label, onComposition, getConflict, onUndo: undo, onRedo: redo, onVertical: verticalFrom, onJoin: joinFrom, onImageFile: paneImageInsert, onAutocomplete: (el, ctx) => drWikiAc.current?.update(el, ctx), onExpandSelection: selectAllDoc, onDocEdge: docEdgeFrom, caretNonce, onMoveLine: moveUnitLine, onDuplicateLine: duplicateUnitLine, onKillLine: killUnitLine, onToggleTask: () => toggleTaskLine(activeRef.current), onDropFiles: (files, insert) => insertDroppedFiles(files, dir, onFlash, t, insert) /* v1.0.98: dropped documents */, ownStep, snapshot: pushUndo, formatRef };
+			const editorProps = { busy, pending, box: pendingBox, label, onComposition, getConflict, onUndo: undo, onRedo: redo, onVertical: verticalFrom, onJoin: joinFrom, onImageFile: paneImageInsert, onAutocomplete: (el, ctx) => drWikiAc.current?.update(el, ctx), onExpandSelection: selectAllDoc, onDocEdge: docEdgeFrom, caretNonce, onMoveLine: moveUnitLine, onDuplicateLine: duplicateUnitLine, onKillLine: killUnitLine, onToggleTask: () => toggleTaskLine(activeRef.current), onDropFiles: (files, insert) => insertDroppedFiles(files, dir, onFlash, t, guardUpload(insert)) /* v1.0.98: dropped documents */, ownStep, snapshot: pushUndo, formatRef };
 			// ---- viewport windowing (v1.0.43) ----
 			// Large documents render ONLY the rows near the viewport; rows
 			// outside collapse into one placeholder div of the estimated
@@ -10286,7 +11268,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			// image paste/drop with NO active unit (v1.0.35): upload to ./assets
 			// and append the markdown at the document end
 			const appendImages = (files) => {
-				void insertImageFiles(files, dir, onFlash, t, (md) => {
+				paneImageInsert(files, (md) => {
 					const base = valueRef.current;
 					// blank-line separation so the image is its own block (a single
 					// newline would glue it onto the last paragraph as a continuation)
@@ -10297,7 +11279,16 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			// v1.0.129 (the fourth review): the layer is a component of its own (WWGutter) and measures after every render of the rows —
 			// what it measured is ITS state: a row that moved (its text re-wrapped) re-renders the layer alone. Holding the numbers here
 			// re-rendered every row a second time on each such keystroke (512 KB: 13 → 18 ms per key).
-			return h('article', {
+			const commitMove = (model, source, gap) => {
+				const result = wwMovePlan(model, source, gap, caretAbs(), selLen());
+				if (!result || result.text === valueRef.current || result.text.length > WW_MAX_SIZE) return null;
+				moveEpoch.current++;
+				softOffRef.current();
+				applyDoc(result.text, result.caret, result.len);
+				ownStep(); // following input cannot coalesce with this move
+				return result.movedAt;
+			};
+			return h(React.Fragment, null, h('article', {
 				ref: containerRef, className: `dr-md dr-ww${softAll ? ' dr-ww-selecting' : ''}${gutterOn ? ' dr-ww-lines' : ''}`, style: { fontSize: `${fontSize ?? 15}px`, '--dr-ww-fs': `${fontSize ?? 15}px` },
 				'data-dr-readable': readable === false ? undefined : '1', // v1.0.90: readable line length (a CSS rule on this attribute)
 				onAuxClick: (e) => { if (e.target.closest?.('a[href]')) e.preventDefault(); }, // v1.0.90: the middle button does not open a link either
@@ -10309,7 +11300,9 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				onDrop: (e) => { if (e.defaultPrevented) return; const files = imageFilesFrom(e.dataTransfer); if (files.length) { e.preventDefault(); appendImages(files); } },
 			},
 				gutterOn ? h(WWGutter, { version: nodes, lineOf, segsRef }) : null, // v1.0.128: the line numbers — a layer of its own beside the rows, nothing inside them
-				nodes.length > 0 ? nodes : h('div', { className: 'dr-ww-block dr-ww-empty', onClick: clickEmpty }));
+				nodes.length > 0 ? nodes : h('div', { className: 'dr-ww-block dr-ww-empty', onClick: clickEmpty })),
+				h(WWMoveLayer, { art: containerRef, value, segs, md: mdRef.current, active, t, onFlash,
+					revision: getDraftRevision, commit: commitMove, blocked: !!(moveBlocked || busy || softAll) }));
 		}
 
 		/** Shared edit-mode state machine for text/markdown viewers. `readOnly`
@@ -10336,7 +11329,17 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 		const drStash = (text, base) => ({ text, base: typeof base === 'string' ? base : null, at: Date.now() });
 		function useEditMode({ path, currentText, onSaved, t, onStatus, autoEdit = false, readOnly = false, onConflict, autosave = false }) {
 			const [editing, setEditing] = useState(false);
-			const [draft, setDraft] = useState('');
+			const [draft, setDraftState] = useState('');
+			const draftRef = useRef('');
+			const draftRevisionRef = useRef(0);
+			const setDraft = useCallback((next) => {
+				if (next === draftRef.current) return;
+				draftRef.current = next;
+				draftRevisionRef.current += 1; // advance before React paints, including edits that undo to earlier text
+				setDraftState(next);
+			}, []);
+			// The adapter may still be showing the previous render when React batches a draft edit.
+			const getDraftRevision = useCallback((presented) => presented === draftRef.current ? draftRevisionRef.current : null, []);
 			const [busy, setBusy] = useState(false);
 			const [conflict, setConflict] = useState(false); // v1.0.96: a refused save — autosave stands back until it is resolved
 			const conflictRef = useRef(false);
@@ -10490,8 +11493,6 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			// every keystroke — a synchronous full-document localStorage write
 			// per key. The draft rides a ref now; a debounced idle write covers
 			// crashes, unmount/switch still write at once.
-			const draftRef = useRef('');
-			draftRef.current = draft;
 			// v1.0.71 (review S8): re-arm on every draft CHANGE. The timer used to be armed
 			// once per edit session — 800 ms after ENTERING edit mode it looked at an
 			// unchanged draft, wrote nothing, and never ran again, so a crash lost
@@ -10541,7 +11542,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				const prev = reportedRef.current;
 				if (prev) reportDirty(prev.path, false);
 			}, []);
-			return { editing, draft, busy, dirty, conflict, enter, exit, save, setDraft, baseRef: baseView, eol: eolRef, setComposing, getConflict: () => conflictRef.current }; // baseRef: read by the diff/merge dialog (v1.0.78), written by the adapters through the view (v1.0.91)
+			return { editing, draft, busy, dirty, composing, conflict, enter, exit, save, setDraft, getDraftRevision, baseRef: baseView, eol: eolRef, setComposing, getConflict: () => conflictRef.current }; // baseRef: read by the diff/merge dialog (v1.0.78), written by the adapters through the view (v1.0.91)
 		}
 
 		/** v1.0.95: the insert menu of the edit toolbar. Fixed under its button; closes on a pick, on
@@ -10823,10 +11824,9 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			aiCatalogCache = { at: Date.now(), promise };
 			return promise;
 		};
-		/** Inline AI edit dialog. The selection and its editor adapter are captured
-		 * when the dialog opens; "replace" / "insert after" go through the adapter,
-		 * which refuses when the draft under the captured range has changed. */
-		function AiEditOverlay({ job, settings, liveRef, onModel, onClose, onApplied, t }) {
+		/** Inline AI edit dialog. A result can only edit the draft revision that
+		 * supplied its selection. Expired results are kept for copying. */
+		function AiEditOverlay({ job, settings, liveRef, pathRef, onModel, onClose, onApplied, t }) {
 			const [mode, setMode] = useState('rewrite');
 			const [instruction, setInstruction] = useState('');
 			const [state, setState] = useState('idle'); // idle | loading | ready | error
@@ -10835,7 +11835,8 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			const [stale, setStale] = useState(false);
 			const copy = useCopyFeedback(t, t('panel.translateCopy')); // v2.0.2: "Copied" only once the clipboard has the text
 			const [catalog, setCatalog] = useState([]);
-			const runId = useRef(0); // a late answer from an abandoned run is dropped
+			const requestRef = useRef(null);
+			useEffect(() => () => { requestRef.current?.abort(); }, []);
 			useEffect(() => {
 				const onKey = (e) => { if (e.key === 'Escape') onClose(); };
 				window.addEventListener('keydown', onKey);
@@ -10843,16 +11844,25 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				aiCatalog().then((list) => { if (alive) setCatalog(list); });
 				return () => { alive = false; window.removeEventListener('keydown', onKey); };
 			}, [onClose]);
+			const currentEditor = () => {
+				const editor = liveRef.current;
+				if (!editor || editor.owner !== job.owner || pathRef.current !== job.path || editor.getDraftRevision() !== job.revision) return null;
+				const { start, end } = job.selection;
+				return editor.getText().slice(start, end) === job.text ? editor : null;
+			};
+			const canApply = !stale && !!currentEditor();
 			const run = () => {
+				if (requestRef.current) return;
+				if (stale || !currentEditor()) { setStale(true); return; }
 				const extra = instruction.trim();
 				if (mode === 'custom' && !extra) { setState('error'); setError(t('panel.aiEmptyInstruction')); return; }
-				const id = ++runId.current;
+				const controller = new AbortController();
+				requestRef.current = controller;
 				setState('loading');
 				setError('');
-				setStale(false);
 				const picked = typeof settings.aiModel === 'string' ? settings.aiModel.split('::') : [];
 				fetch(AI_URL, {
-					method: 'POST', headers: { 'content-type': 'application/json' },
+					method: 'POST', headers: { 'content-type': 'application/json' }, signal: controller.signal,
 					body: JSON.stringify({
 						text: job.text, mode,
 						...(extra ? { instruction: extra } : {}),
@@ -10861,27 +11871,24 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					}),
 				})
 					.then(async (res) => { const d = await res.json().catch(() => ({})); if (!res.ok) throw new Error(d.error || `${res.status}`); return d; })
-					.then((d) => { if (id !== runId.current) return; setResult(String(d.text ?? '')); setState('ready'); })
-					.catch((e) => { if (id !== runId.current) return; setError(e?.message ?? String(e)); setState('error'); });
+					.then((d) => { if (controller.signal.aborted) return; setResult(String(d.text ?? '')); setState('ready'); })
+					.catch((e) => { if (controller.signal.aborted) return; setError(e?.message ?? String(e)); setState('error'); })
+					.finally(() => { if (requestRef.current === controller) requestRef.current = null; });
 			};
-			// the capturing editor instance must still be the panel's live one (a stable owner —
-			// the WYSIWYG adapter object itself is rebuilt on every render)
-			const live = !!job.editor && !!job.selection && !!job.owner && !!liveRef.current && liveRef.current.owner === job.owner;
 			const apply = (how) => {
-				if (!live || !result) return;
+				if (state !== 'ready' || !result) return;
+				// Recheck the live editor and the original non-empty range inside the click.
+				// The insertion itself is zero-width and cannot validate an old selection.
+				const editor = currentEditor();
+				if (stale || !editor) { setStale(true); return; }
 				const { start, end } = job.selection;
-				let from = start;
-				let to = end;
-				let expect = job.text;
-				let text = result;
-				if (how === 'insert') {
-					from = end;
-					to = end;
-					expect = '';
+				const insert = how === 'insert';
+				let text = drToLf(result);
+				if (insert) {
 					// keep Latin words apart ("word" + "next" would glue without a space)
-					if (/[A-Za-z0-9]$/u.test(job.editor.before(end, 1)) && /^[A-Za-z0-9]/u.test(text)) text = ` ${text}`;
+					if (/[A-Za-z0-9]$/u.test(job.text) && /^[A-Za-z0-9]/u.test(text)) text = ` ${text}`;
 				}
-				if (!job.editor.replace(from, to, expect, text)) { setStale(true); return; }
+				if (!editor.replace(insert ? end : start, end, insert ? '' : job.text, text)) { setStale(true); return; }
 				onApplied(how);
 			};
 			const options = catalog.flatMap((p) => p.models.map((m) => ({ value: `${p.name}::${m}`, label: `${p.name} / ${m}` })));
@@ -10903,13 +11910,13 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 						onKeyDown: (e) => { if (e.key === 'Enter' && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); run(); } },
 						style: { fontSize: '13px', lineHeight: 1.6, padding: '6px 8px', resize: 'vertical', boxSizing: 'border-box', color: 'var(--dsw-alias-label-primary)', background: 'var(--dsw-alias-bg-layer-1)', border: '.5px solid var(--dsw-alias-border-l2)', borderRadius: '6px', fontFamily: 'inherit' } }) : null,
 					h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
-						h(Btn, { title: t('panel.aiRun'), disabled: state === 'loading', 'data-doc-reader-ai-run': '1', onClick: run }, state === 'loading' ? t('panel.aiRunning') : t('panel.aiRun')),
+						h(Btn, { title: t('panel.aiRun'), disabled: state === 'loading' || !canApply, 'data-doc-reader-ai-run': '1', onClick: run }, state === 'loading' ? t('panel.aiRunning') : t('panel.aiRun')),
 						state === 'error' ? h('span', { className: 'dr-error', role: 'alert', 'data-doc-reader-ai-error': '1' }, `${t('panel.aiFailed')}: ${error}`) : null,
-						stale ? h('span', { className: 'dr-error', role: 'alert', 'data-doc-reader-ai-stale': '1' }, t('panel.aiStale')) : null),
+						!canApply ? h('span', { className: 'dr-error', role: 'alert', 'data-doc-reader-ai-stale': '1' }, t('panel.aiStale')) : null),
 					h('pre', { 'data-doc-reader-ai-result': '1', style: { margin: 0, flex: 1, minHeight: 0, overflow: 'auto', whiteSpace: 'pre-wrap', fontSize: '13px', lineHeight: 1.7, color: 'var(--dsw-alias-label-primary)', fontFamily: 'inherit' } }, state === 'loading' ? t('panel.aiRunning') : result),
 					state === 'ready' ? h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: '6px' } },
-						live ? h(Btn, { title: t('panel.aiReplace'), 'data-doc-reader-ai-replace': '1', onClick: () => apply('replace') }, t('panel.aiReplace')) : null,
-						live ? h(Btn, { title: t('panel.aiInsert'), 'data-doc-reader-ai-insert': '1', onClick: () => apply('insert') }, t('panel.aiInsert')) : null,
+						canApply ? h(Btn, { title: t('panel.aiReplace'), 'data-doc-reader-ai-replace': '1', onClick: () => apply('replace') }, t('panel.aiReplace')) : null,
+						canApply ? h(Btn, { title: t('panel.aiInsert'), 'data-doc-reader-ai-insert': '1', onClick: () => apply('insert') }, t('panel.aiInsert')) : null,
 						copy.failure ? h('span', { className: 'dr-error', role: 'alert', 'data-doc-reader-ai-copy-failed': '1' }, copy.failure) : null,
 						h(Btn, { title: t('panel.translateCopy'), 'data-doc-reader-ai-copy': '1', onClick: () => copy.copy(result) }, copy.label)) : null));
 		}
@@ -12165,6 +13172,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					return () => { alive = false; };
 				}, []);
 
+				const [trip, setTrip] = useState(null);
 				const openSeqRef = useRef(0);
 				const pathRef = useRef(null);
 				pathRef.current = path;
@@ -12190,7 +13198,10 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 						return;
 					}
 					if (opts?.restore) { drRestoreStreak += 1; if (drRestoreStreak > 2) { sessionEditRef.current = false; return; } } else drRestoreStreak = 0; // v1.0.129: a document that crashed the panel twice in a row on reload is not reopened a third time
-					if (opts?.anchor) drPendingAnchor = { path: p, id: String(opts.anchor) }; // v1.0.94: `[[Note#Heading]]` — the view scrolls once it has rendered
+					// Commit navigation only after the winning HEAD succeeds.
+					setTrip(opts?.backlink || (opts?.returnTo ? { restore: opts.returnTo } : null));
+					if (opts?.returnTo) { setSideHiddenFor(null); setContentSideVisible(true); }
+					drPendingAnchor = opts?.anchor ? { path: p, id: String(opts.anchor) } : null; // v1.0.94: `[[Note#Heading]]` — the view scrolls once it has rendered
 										pushRecent(p, getSettings().recentLimit);
 										setRecentVersion((v) => v + 1);
 										lastOpenPathRef.current = p;
@@ -12438,18 +13449,20 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				}, [ctxMenu]);
 				// selection translation via the optional Host translator bridge
 				const [translateState, setTranslateState] = useState(null); // { status, text?, error? }
-				// inline AI edit (v1.0.75): the selection and its live editor adapter are
-				// captured when the dialog opens (the adapter re-validates the draft under
-				// the range before anything is written)
+				// Capture the editing session and draft revision before this selection leaves the editor.
 				const aiEditorRef = useRef(null);
-				const [aiJob, setAiJob] = useState(null); // { text, selection: { start, end }, editor, before, title }
+				const aiJobIdRef = useRef(0);
+				const [aiJob, setAiJob] = useState(null);
 				const startAi = () => {
 					const adapter = aiEditorRef.current;
 					const picked = adapter?.getSelection?.() ?? null;
-					if (!picked || !picked.text.trim()) return;
+					const revision = adapter?.getDraftRevision();
+					if (!adapter?.owner || typeof path !== 'string' || !picked?.text.trim() || typeof revision !== 'number') return;
+					if (adapter.getText().slice(picked.start, picked.end) !== picked.text) return;
 					setQuoteAt(null);
 					setAiJob({
-						text: picked.text, selection: { start: picked.start, end: picked.end }, editor: adapter, owner: adapter.owner ?? null,
+						id: ++aiJobIdRef.current, path, owner: adapter.owner, revision,
+						text: picked.text, selection: { start: picked.start, end: picked.end },
 						before: adapter.before ? String(adapter.before(picked.start, AI_BEFORE_CHARS) ?? '') : '', title: displayName,
 					});
 				};
@@ -12630,6 +13643,9 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					: null;
 				const viewProps = {
 					path, settings, t: localT, onStatus: flash, onSidebar: setSidebarModel, onOpen: open, onWordCount: setWordCount,
+					externalConflict: externalChange?.path === path,
+					mention: trip?.to === path ? trip.mention : null,
+					returnScroll: trip?.restore?.from === path ? trip.restore.scrollTop : undefined,
 					// v1.0.90: a save that found the disk changed raises the conflict bar (diff / merge / reload / keep editing)
 					onConflict: (p) => { if (typeof p === 'string') setExternalChange({ path: p, at: Date.now() }); },
 					autoEdit: sessionEditRef.current,
@@ -12637,7 +13653,8 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					// sessions of a library note — which alone justify the column when the
 					// view reports no outline
 					sidebar: hasColumn && sideShown
-						? h(ContentSidebar, { model: sidebarModel, t, onCollapse: () => setContentSideVisible(false), relatedPath, onOpenSession, onOpenFile: open })
+						? h(ContentSidebar, { model: sidebarModel, t, onCollapse: () => setContentSideVisible(false), relatedPath, onOpenSession, onOpenFile: open,
+							restore: trip?.restore?.from === path ? trip.restore : null, onRestored: () => setTrip(null) })
 						: null,
 				};
 				return h(AiEditorCtx.Provider, { value: aiEditorRef },
@@ -12645,6 +13662,8 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					h('style', null, CSS),
 					h('div', { className: 'dr-toolbar' },
 						h('span', { className: 'dr-logo' }, Glyph.logo(16), localT('panel.title')),
+						trip && trip.to === path && h('button', { type: 'button', className: 'dr-btn', 'data-bl-return': '1',
+							onClick: () => open(trip.from, { returnTo: trip }) }, '← ' + localT('panel.blReturn')),
 						typeof path === 'string' && h('span', { className: 'dr-rename' },
 							renameActive
 								? h(RenameInput, {
@@ -12730,7 +13749,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 						// across refreshes; one glance answers "old code or real bug"
 						h('span', { className: 'dr-status-ver', style: { opacity: 0.75 } }, `v${CLIENT_VERSION}`)),
 					translateState && h(TranslateOverlay, { state: translateState, onClose: () => setTranslateState(null), t: localT, engineLabel: translateState.engineLabel, onRetry: () => { if (lastTranslateTextRef.current) runTranslate(lastTranslateTextRef.current); } }),
-				aiJob && h(AiEditOverlay, { job: aiJob, settings, liveRef: aiEditorRef, t: localT, onClose: () => setAiJob(null),
+				aiJob && h(AiEditOverlay, { key: aiJob.id, job: aiJob, settings, liveRef: aiEditorRef, pathRef, t: localT, onClose: () => setAiJob(null),
 					onModel: (value) => { const next = { ...settings, aiModel: value }; setSettings(next); writeJson(LS.settings, next); },
 					onApplied: () => { setAiJob(null); flash(localT('panel.aiApplied')); } }),
 				diffState && h(DiffOverlay, { state: diffState, t: localT,
@@ -12834,9 +13853,48 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					fmtBold: 'Bold', fmtItalic: 'Italic', fmtStrike: 'Strikethrough', fmtCode: 'Inline code', fmtHighlight: 'Highlight', fmtLink: 'Link', wikiNotFound: '"{name}" — no note of that name in the notes library', insertMenu: 'Insert', insertDate: 'Date', insertTime: 'Time', insertDivider: 'Divider', insertCode: 'Code block', insertTable: 'Table (2 × 2)', insertTask: 'Task', insertQuote: 'Blockquote', insertLink: 'Link', insertCallout: 'Callout', insertLinkText: 'text', insertTemplate: 'Apply a template', templateListTitle: 'Templates', templateNone: 'The template folder holds no Markdown template', templateBack: 'Back', templateNeedFolder: 'Set the template folder (inside the notes library) in ⚙ first', insertCalloutTitle: 'Title', insertCol: 'Column', insertNoCaret: 'Put the caret where it should go first', setAutosave: 'Autosave (2 seconds after you stop typing)', setDailyDir: 'Folder for today\'s note', dailyDirPlaceholder: 'empty = the notes library itself', dailyNote: 'Today\'s note', autoSaved: 'Saved automatically', setTemplateDir: 'Template folder (in the notes library)', templateDirPlaceholder: 'e.g. templates', setDailyTemplate: 'Template for today\'s note (file name)', dailyTemplatePlaceholder: 'empty = an empty note', templateMissing: 'Template not found', dropTooLarge: 'The dropped file is over 10 MB', dropExists: 'A file of that name is already in assets/ — the link points at it', dropFailed: 'Could not add the dropped file', taskToggle: 'Task — Ctrl/Cmd+Shift+9', wwTooLarge: 'Over {limit}K characters — source editor', wwTooLargeTitle: 'The document is longer than the WYSIWYG limit (524,288 characters, by string length), so it opens in the source editor. The editing commands work there too.', keptMineUnsaved: 'Your draft is kept. Press Ctrl/Cmd+S to write it over the disk version.', reloadConfirm: 'Discard your unsaved changes and reload the file from disk?',
 					reloadedFromDisk: 'Reloaded — file changed on disk', externalChanged: 'This file changed on disk while you are editing it', reloadNow: 'Reload from disk', keepEditing: 'Keep editing',
 					viewDiff: 'View changes', diffTitle: 'The file changed on disk', diffIntro: 'Changes in the disk version, relative to your draft:', diffLegendDel: 'lines removed from the draft', diffLegendAdd: 'lines added by the disk version', diffGap: '⋯ {n} unchanged lines — click to show', diffTakeDisk: 'Use disk version', diffKeepMine: 'Keep my draft', diffMerge: 'Merge both', diffCopy: 'Copy diff', diffMine: 'My draft', diffDisk: 'Disk version', diffTooLarge: 'More than {n} changed lines — merging is off. Compare the two versions below, then use the disk version or keep your draft.', diffLoadFailed: 'Could not read the disk version', diffNoEditor: 'The editor is not available — use the disk version or keep editing', diffNoChange: 'No differences: the disk version matches your draft.', diffMerged: 'Merged the disk changes into the draft — not saved yet. Press Ctrl/Cmd+S to save.', diffMergedConflicts: '{n} conflict(s) — your version was kept there. Check these places, then save.', diffMergedNewer: 'The file changed again while the dialog was open — merged against the newest disk version.',
-					rowConfig: 'Settings', cfgCtxInject: 'Inject active document outline into chat context', cfgCtxInjectHint: 'Lets the assistant see which document you are reading', cfgAutoReload: 'Auto-reload on external changes', cfgAutoReloadHint: 'Reload the reader when the file changes on disk', cfgTool: 'doc_reader agent tool', cfgToolHint: 'Let the assistant read local documents in chat', cfgCommand: '/doc slash command', cfgCommandHint: 'Open recent documents from the chat box', cfgOutlineCount: 'Outline entries injected', cfgNoteTool: 'Let the assistant write notes', cfgNoteToolHint: 'Lets the assistant create, append to and replace notes in your notes library (the note tool)', cfgNoteConfirm: 'Confirm before the assistant writes', cfgNoteConfirm_always: 'Every time', cfgNoteConfirm_first: 'First time per session', cfgNoteConfirm_never: 'Never', cfgNoteConfirmHint: 'Writes stay inside the notes library; an edited note is backed up first (kept 30 days)', translate: 'Translate', translating: 'Translating…', translationFailed: 'Translation failed', translateTitle: 'Translation', translateTarget: 'Translate into', retry: 'Retry', copied: 'Copied ✓', translateEngine: 'Translation engine', translateEngineBing: 'Bing (free, anonymous)', translateEngineGoogle: 'Google (free, anonymous)', translateEngineDsh: 'DSH model (configured provider)', translateModelLabel: 'Model', translateGoogleEndpointLabel: 'Google-compatible endpoint', translateGoogleEndpointHint: 'empty = translate.googleapis.com — any public https reverse proxy works', translateGoogleEndpointRule: 'Public https domain names only — IP addresses and names resolving to private or reserved addresses are refused, and nothing is stored. Checked again on every use; redirects are not followed.', endpointMigrated: 'The translation endpoint saved by an older version was moved into Settings (the Host stores and checks it now)', endpointMigrateRefused: 'The translation endpoint saved by an older version was not taken over — open ⚙ settings to fix it', endpointMigratePending: 'The translation endpoint saved by an older version could not be handed over yet — it is retried on the next open, or open ⚙ settings', translateCopy: 'Copy', aiEdit: 'AI edit', aiTitle: 'AI edit', aiModel: 'Model', aiModelDefault: 'DSH default model', aiMode: 'Instruction', aiMode_rewrite: 'Rewrite', aiMode_polish: 'Polish', aiMode_expand: 'Expand', aiMode_continue: 'Continue', aiMode_summarize: 'Summarize', aiMode_custom: 'Custom', aiInstructionPlaceholder: 'Describe what to do with this text', aiRun: 'Generate', aiRunning: 'Generating…', aiFailed: 'AI failed', aiReplace: 'Replace selection', aiInsert: 'Insert after selection', aiStale: 'The selection changed — select the text again and retry.', aiApplied: 'Applied the AI edit (Ctrl/Cmd+Z to undo)', aiEmptyInstruction: 'Describe what to do with the text first', saveAsNote: 'Save as note', noteSaving: 'Saving…', noteSavedOpen: 'Saved as note — click to open', noteSaveFailed: 'Could not save the note',
+					rowConfig: 'Settings', cfgCtxInject: 'Inject active document outline into chat context', cfgCtxInjectHint: 'Lets the assistant see which document you are reading', cfgAutoReload: 'Auto-reload on external changes', cfgAutoReloadHint: 'Reload the reader when the file changes on disk', cfgTool: 'doc_reader agent tool', cfgToolHint: 'Let the assistant read local documents in chat', cfgCommand: '/doc slash command', cfgCommandHint: 'Open recent documents from the chat box', cfgOutlineCount: 'Outline entries injected', cfgNoteTool: 'Let the assistant write notes', cfgNoteToolHint: 'Lets the assistant create, append to and replace notes in your notes library (the note tool)', cfgNoteConfirm: 'Confirm before the assistant writes', cfgNoteConfirm_always: 'Every time', cfgNoteConfirm_first: 'First time per session', cfgNoteConfirm_never: 'Never', cfgNoteConfirmHint: 'Writes stay inside the notes library; an edited note is backed up first (kept 30 days)', translate: 'Translate', translating: 'Translating…', translationFailed: 'Translation failed', translateTitle: 'Translation', translateTarget: 'Translate into', retry: 'Retry', copied: 'Copied ✓', translateEngine: 'Translation engine', translateEngineBing: 'Bing (free, anonymous)', translateEngineGoogle: 'Google (free, anonymous)', translateEngineDsh: 'DSH model (configured provider)', translateModelLabel: 'Model', translateGoogleEndpointLabel: 'Google-compatible endpoint', translateGoogleEndpointHint: 'empty = translate.googleapis.com — any public https reverse proxy works', translateGoogleEndpointRule: 'Public https domain names only — IP addresses and names resolving to private or reserved addresses are refused, and nothing is stored. Checked again on every use; redirects are not followed.', endpointMigrated: 'The translation endpoint saved by an older version was moved into Settings (the Host stores and checks it now)', endpointMigrateRefused: 'The translation endpoint saved by an older version was not taken over — open ⚙ settings to fix it', endpointMigratePending: 'The translation endpoint saved by an older version could not be handed over yet — it is retried on the next open, or open ⚙ settings', translateCopy: 'Copy', aiEdit: 'AI edit', aiTitle: 'AI edit', aiModel: 'Model', aiModelDefault: 'DSH default model', aiMode: 'Instruction', aiMode_rewrite: 'Rewrite', aiMode_polish: 'Polish', aiMode_expand: 'Expand', aiMode_continue: 'Continue', aiMode_summarize: 'Summarize', aiMode_custom: 'Custom', aiInstructionPlaceholder: 'Describe what to do with this text', aiRun: 'Generate', aiRunning: 'Generating…', aiFailed: 'AI failed', aiReplace: 'Replace selection', aiInsert: 'Insert after selection', aiStale: 'The document or draft changed. You can copy any result or close this dialog and select the text again.', aiApplied: 'Applied the AI edit (Ctrl/Cmd+Z to undo)', aiEmptyInstruction: 'Describe what to do with the text first', saveAsNote: 'Save as note', noteSaving: 'Saving…', noteSavedOpen: 'Saved as note — click to open', noteSaveFailed: 'Could not save the note',
 					openInMainPanel: 'Open in the reader panel', openInOfficialPreview: 'Open with the built-in preview', readInRightbar: 'Read in the right sidebar', quoteNoSelection: 'Select some text in the document first', pathUnresolved: 'Cannot determine the file location: the address carries no absolute path. Open it in the reader panel instead.', rightTabEmpty: 'Open a document to read it here', quoteToChat: 'Quote to chat', quotedToChat: 'Quoted into the chat input', quoteCopied: 'Quote copied — paste it into the chat', quoteFailed: 'Could not quote — copy manually', menuCopy: 'Copy', menuSearchInDoc: 'Search in document', copied: 'Copied', copyFailed: 'Copy failed — copy manually', copyPath: 'Copy file path', searchUnavailable: 'Search is not available in this view', atDocs: 'Recent documents', searchJumped: 'Searched in chapter', shortcutOpen: 'Open the doc reader and focus its path box', converting: 'Converting document…',
 					menuBrowseFolder: 'Browse this folder in the reader', menuOpenFailed: 'Could not open it in the reader',
+					blRefresh: 'Refresh',
+					blPrevious: 'Showing previous results',
+					blChanged: 'This entry has changed or moved. Showing the start of the list.',
+					blPartial: 'Partial search',
+					blEmptyPartial: 'No references found in the notes searched',
+					blShown: 'Showing',
+					blMore: 'Show next',
+					blOverflow: 'Over 200 results. Only the first 200 are listed. Select a smaller notes folder to narrow the search.',
+					blLegacy: 'First 200 results. The host did not report whether more exist.',
+					bl_notIndexed: 'This note is not in the index. Check the folder, file access and scan limits.',
+					bl_notNote: 'Backlinks are available for Markdown notes only.',
+					bl_outside: 'Outside the notes folder',
+					bl_noteLimit: '2,000-note limit',
+					bl_entryLimit: 'Folder entry limit reached',
+					bl_depthLimit: 'Folders beyond level 6 skipped',
+					bl_unreadableDirs: 'Some folders were unreadable',
+					bl_unreadableFiles: 'Some notes were unreadable',
+					bl_tooLarge: 'Skipped notes over 2 MiB',
+					bl_plainTooLong: 'Skipped notes over 65,536 UTF-16 units',
+					bl_shortName: 'Note name too short for plain-text search',
+					bl_truncated: 'Only part of the library was indexed',
+					blReturn: 'Back to backlinks',
+					blLost: 'Could not locate this mention. Search this note instead.',
+					moveBlock: 'Move block',
+					moveLine: 'Move line',
+					movePara: 'Move paragraph',
+					moveItem: 'Move item and children',
+					moveList: 'Move entire list',
+					moveByBlock: 'Drag by block',
+					moveByLine: 'Drag by line',
+					moveUp: 'Move up',
+					moveDown: 'Move down',
+					moveInvalid: 'Cannot move here',
+					moveBoundary: 'This would change the Markdown structure',
+					moveWhole: 'This line depends on another line. Move the paragraph instead.',
+					moveStale: 'The note changed. Drag again.',
+					moveUpload: 'The attachment was uploaded, but the note moved. Insert the link again.',
+					moveDone: 'Moved. Undo to restore.',
+					moveHint: 'Drag to move or click for options',
 					relatedSessions: 'Related sessions', backlinks: 'Backlinks', wikiAc: 'Link a note', wikiLinksUpdated: '{n} links updated', wikiLinksMissed: '{n} links could not be updated', autosavePaused: 'Autosave is paused until this conflict is resolved (keep my changes / merge / reload)', draftStashFailed: 'The unsaved-changes stash could not be written (browser storage is full) — save your document', backlinksLoading: 'Looking for links to this note…', crashed: 'The reader ran into an error', reload: 'Reload the reader', backlinksEmpty: 'No note links to this one', backlinksUnavailable: 'Backlinks are unavailable right now', unlinkedMentions: 'Unlinked mentions', relatedLoading: 'Looking up related sessions…', relatedEmpty: 'No session mentions this note', relatedUnavailable: 'Related sessions are unavailable right now', untitledSession: 'Untitled session', relJustNow: 'Just now', relMinutesAgo: '{n} min ago', relHoursAgo: '{n} h ago', relDaysAgo: '{n} d ago', relHits: '{n} hits', settingsRepoTip: 'Project home on GitHub (opens in your browser)', settingsStar: 'Find it useful? Leave a star', settingsDone: 'Done', settingsInstant: 'Changes are saved immediately; the reader panel picks them up the next time it opens.', saving: 'Saving…', cardInvalid: 'The card content is invalid, so it cannot be saved as a note.', cardShowMore: 'Show more', cardShowLess: 'Show less', cardNoReply: 'No answer from the app — check the notes library before retrying.', cardContent: 'Note content', cardDismiss: 'Not now',
 				},
 			},
@@ -12869,9 +13927,48 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					fmtBold: '粗体', fmtItalic: '斜体', fmtStrike: '删除线', fmtCode: '行内代码', fmtHighlight: '高亮', fmtLink: '链接', wikiNotFound: '笔记库里没有找到「{name}」', insertMenu: '插入', insertDate: '日期', insertTime: '时间', insertDivider: '分隔线', insertCode: '代码块', insertTable: '表格(2 × 2)', insertTask: '任务', insertQuote: '引用', insertLink: '链接', insertCallout: '标注块', insertLinkText: '文字', insertTemplate: '套用模板', templateListTitle: '模板', templateNone: '模板文件夹里没有 Markdown 模板', templateBack: '返回', templateNeedFolder: '请先在 ⚙ 里设置模板文件夹（笔记库内）', insertCalloutTitle: '标题', insertCol: '列', insertNoCaret: '先把光标放到要插入的位置', setAutosave: '自动保存(停止输入 2 秒后)', setDailyDir: '今日笔记所在文件夹', dailyDirPlaceholder: '留空 = 笔记库根目录', dailyNote: '今日笔记', autoSaved: '已自动保存', setTemplateDir: '模板文件夹(笔记库内)', templateDirPlaceholder: '例如 模板', setDailyTemplate: '今日笔记的模板(文件名)', dailyTemplatePlaceholder: '留空 = 空笔记', templateMissing: '没有找到模板', dropTooLarge: '拖入的文件超过 10 MB', dropExists: 'assets/ 里已有同名文件，链接指向它', dropFailed: '拖入文件失败', taskToggle: '任务 — Ctrl/Cmd+Shift+9', wwTooLarge: '超过 {limit}K 字符 — 源码编辑器', wwTooLargeTitle: '文档超过了所见即所得的上限(按字符数计 524,288),改用源码编辑器;编辑命令在这里同样可用。', keptMineUnsaved: '已保留你的草稿。按 Ctrl/Cmd+S 保存就会覆盖磁盘上的版本。', reloadConfirm: '放弃未保存的改动，重新加载磁盘上的文件？',
 					reloadedFromDisk: '文件在磁盘上已变更，已自动重载', externalChanged: '编辑中的文件已在磁盘上被修改', reloadNow: '重载磁盘版本', keepEditing: '继续编辑',
 					viewDiff: '查看差异', diffTitle: '磁盘上的文件有改动', diffIntro: '磁盘上的新版本相对于你的草稿的改动:', diffLegendDel: '行将从草稿移除', diffLegendAdd: '行由磁盘版本新增', diffGap: '⋯ {n} 行未改动,点击展开', diffTakeDisk: '采用磁盘版', diffKeepMine: '保留我的草稿', diffMerge: '合并两者', diffCopy: '复制差异', diffMine: '我的草稿', diffDisk: '磁盘版本', diffTooLarge: '改动超过 {n} 行,不做合并。请在下方对照两个版本,再选择采用磁盘版或保留草稿。', diffLoadFailed: '读取磁盘版本失败', diffNoEditor: '编辑器不可用,可重载磁盘版或继续编辑', diffNoChange: '没有差异,磁盘版本与你的草稿一致。', diffMerged: '已把磁盘上的改动合并进草稿(尚未保存),按 Ctrl/Cmd+S 保存。', diffMergedConflicts: '{n} 处冲突,已保留你的版本。请检查这些位置后再保存。', diffMergedNewer: '查看期间磁盘文件又有变化,已按磁盘上的最新版本合并。',
-					rowConfig: '设置', cfgCtxInject: '把当前文档大纲注入对话上下文', cfgCtxInjectHint: '让助手知道你正在阅读的文档', cfgAutoReload: '外部修改自动刷新', cfgAutoReloadHint: '文件在磁盘上变化时自动重载阅读器', cfgTool: 'doc_reader 对话工具', cfgToolHint: '让助手在对话中读取本地文档', cfgCommand: '/doc 斜杠命令', cfgCommandHint: '在输入框快速打开最近文档', cfgOutlineCount: '注入的大纲条数', cfgNoteTool: '允许 AI 写入笔记库', cfgNoteToolHint: '开启后对话中的助手可以新建、追加、替换笔记库里的笔记(工具名 note)', cfgNoteConfirm: 'AI 写入笔记前的确认', cfgNoteConfirm_always: '每次', cfgNoteConfirm_first: '每个会话首次', cfgNoteConfirm_never: '从不', cfgNoteConfirmHint: '写入范围仅限笔记库;改动已有笔记前会自动备份(保留 30 天)', translate: '翻译', translating: '翻译中…', translationFailed: '翻译失败', translateTitle: '翻译结果', translateTarget: '翻译目标语言', retry: '重试', copied: '已复制 ✓', translateEngine: '翻译引擎', translateEngineBing: '必应(免费匿名)', translateEngineGoogle: 'Google(免费匿名)', translateEngineDsh: 'DSH 模型(已配置的服务商)', translateModelLabel: '模型', translateGoogleEndpointLabel: 'Google 兼容端点', translateGoogleEndpointHint: '留空用 translate.googleapis.com,可填公网 https 反代', translateGoogleEndpointRule: '只接受公网 https 域名:IP 地址、解析到内网或保留地址的域名都会被拒绝,不会保存。每次使用时再校验一次,不跟随重定向。', endpointMigrated: '旧版本保存的翻译端点已迁到设置(现在由 Host 保存并校验)', endpointMigrateRefused: '旧版本保存的翻译端点未迁移——打开 ⚙ 设置修改', endpointMigratePending: '旧版本保存的翻译端点暂时无法迁移——下次打开时重试,或打开 ⚙ 设置', translateCopy: '复制', aiEdit: 'AI 编辑', aiTitle: 'AI 编辑', aiModel: '模型', aiModelDefault: '跟随 DSH 默认模型', aiMode: '指令', aiMode_rewrite: '改写', aiMode_polish: '润色', aiMode_expand: '扩写', aiMode_continue: '续写', aiMode_summarize: '总结要点', aiMode_custom: '自定义', aiInstructionPlaceholder: '描述你想怎么处理这段文字', aiRun: '生成', aiRunning: '生成中…', aiFailed: 'AI 处理失败', aiReplace: '替换选区', aiInsert: '插入选区之后', aiStale: '选区已变化,请重新选择后再试', aiApplied: '已应用 AI 修改(Ctrl/Cmd+Z 可撤销)', aiEmptyInstruction: '请先填写自定义指令', saveAsNote: '存为笔记', noteSaving: '保存中…', noteSavedOpen: '已存为笔记 — 点击打开', noteSaveFailed: '存为笔记失败',
+					rowConfig: '设置', cfgCtxInject: '把当前文档大纲注入对话上下文', cfgCtxInjectHint: '让助手知道你正在阅读的文档', cfgAutoReload: '外部修改自动刷新', cfgAutoReloadHint: '文件在磁盘上变化时自动重载阅读器', cfgTool: 'doc_reader 对话工具', cfgToolHint: '让助手在对话中读取本地文档', cfgCommand: '/doc 斜杠命令', cfgCommandHint: '在输入框快速打开最近文档', cfgOutlineCount: '注入的大纲条数', cfgNoteTool: '允许 AI 写入笔记库', cfgNoteToolHint: '开启后对话中的助手可以新建、追加、替换笔记库里的笔记(工具名 note)', cfgNoteConfirm: 'AI 写入笔记前的确认', cfgNoteConfirm_always: '每次', cfgNoteConfirm_first: '每个会话首次', cfgNoteConfirm_never: '从不', cfgNoteConfirmHint: '写入范围仅限笔记库;改动已有笔记前会自动备份(保留 30 天)', translate: '翻译', translating: '翻译中…', translationFailed: '翻译失败', translateTitle: '翻译结果', translateTarget: '翻译目标语言', retry: '重试', copied: '已复制 ✓', translateEngine: '翻译引擎', translateEngineBing: '必应(免费匿名)', translateEngineGoogle: 'Google(免费匿名)', translateEngineDsh: 'DSH 模型(已配置的服务商)', translateModelLabel: '模型', translateGoogleEndpointLabel: 'Google 兼容端点', translateGoogleEndpointHint: '留空用 translate.googleapis.com,可填公网 https 反代', translateGoogleEndpointRule: '只接受公网 https 域名:IP 地址、解析到内网或保留地址的域名都会被拒绝,不会保存。每次使用时再校验一次,不跟随重定向。', endpointMigrated: '旧版本保存的翻译端点已迁到设置(现在由 Host 保存并校验)', endpointMigrateRefused: '旧版本保存的翻译端点未迁移——打开 ⚙ 设置修改', endpointMigratePending: '旧版本保存的翻译端点暂时无法迁移——下次打开时重试,或打开 ⚙ 设置', translateCopy: '复制', aiEdit: 'AI 编辑', aiTitle: 'AI 编辑', aiModel: '模型', aiModelDefault: '跟随 DSH 默认模型', aiMode: '指令', aiMode_rewrite: '改写', aiMode_polish: '润色', aiMode_expand: '扩写', aiMode_continue: '续写', aiMode_summarize: '总结要点', aiMode_custom: '自定义', aiInstructionPlaceholder: '描述你想怎么处理这段文字', aiRun: '生成', aiRunning: '生成中…', aiFailed: 'AI 处理失败', aiReplace: '替换选区', aiInsert: '插入选区之后', aiStale: '文档或草稿已变化。可以复制结果，或关闭对话框后重新选段。', aiApplied: '已应用 AI 修改(Ctrl/Cmd+Z 可撤销)', aiEmptyInstruction: '请先填写自定义指令', saveAsNote: '存为笔记', noteSaving: '保存中…', noteSavedOpen: '已存为笔记 — 点击打开', noteSaveFailed: '存为笔记失败',
 					openInMainPanel: '在主面板打开', openInOfficialPreview: '用官方预览打开', readInRightbar: '在右栏阅读', quoteNoSelection: '请先在文档中选中要引用的文字', pathUnresolved: '无法确定文件位置：该地址不是绝对路径，请改用主面板打开', rightTabEmpty: '在对话里打开一个文档，即可在这里阅读', quoteToChat: '引用到对话', quotedToChat: '已引用到对话输入框', quoteCopied: '引用已复制，粘贴到对话输入框即可', quoteFailed: '引用失败，请手动复制', menuCopy: '复制', menuSearchInDoc: '在文档中搜索', copied: '已复制', copyFailed: '复制失败，请手动复制', copyPath: '复制文件路径', searchUnavailable: '当前视图不支持搜索', atDocs: '最近文档', searchJumped: '已跳转搜索', shortcutOpen: '打开文档阅读器并聚焦路径输入', converting: '正在转换文档…',
 					menuBrowseFolder: '在阅读器中浏览此文件夹', menuOpenFailed: '无法在阅读器中打开',
+					blRefresh: '刷新',
+					blPrevious: '当前显示上次结果',
+					blChanged: '原条目已变动，已回到列表顶部。',
+					blPartial: '检索范围受限',
+					blEmptyPartial: '已检索范围内未找到引用',
+					blShown: '已显示',
+					blMore: '再显示',
+					blOverflow: '超过 200 条，仅列前 200 条。可在设置中选择更小的笔记目录缩小范围。',
+					blLegacy: '已返回 200 条，宿主未说明是否还有更多。',
+					bl_notIndexed: '笔记未收录，请检查目录、文件权限和检索范围。',
+					bl_notNote: '仅 Markdown 笔记支持反向链接。',
+					bl_outside: '不在笔记库内',
+					bl_noteLimit: '最多检索 2,000 篇笔记',
+					bl_entryLimit: '目录项达到上限',
+					bl_depthLimit: '跳过超过 6 层的目录',
+					bl_unreadableDirs: '部分目录无法读取',
+					bl_unreadableFiles: '部分笔记无法读取',
+					bl_tooLarge: '跳过大于 2 MiB 的笔记',
+					bl_plainTooLong: '跳过超过 65,536 个 UTF-16 单元的笔记',
+					bl_shortName: '笔记名过短，未检索普通提及',
+					bl_truncated: '仅检索了部分笔记库',
+					blReturn: '返回反向链接',
+					blLost: '无法确认原提及位置，可在文内搜索。',
+					moveBlock: '移动整块',
+					moveLine: '移动本行',
+					movePara: '移动整段',
+					moveItem: '移动本项及子项',
+					moveList: '移动整个列表',
+					moveByBlock: '按块拖动',
+					moveByLine: '按行拖动',
+					moveUp: '上移',
+					moveDown: '下移',
+					moveInvalid: '此处不能放置',
+					moveBoundary: '会改变原文结构，已取消移动',
+					moveWhole: '存在跨行格式，请移动整段',
+					moveStale: '笔记已变化，请重新拖动',
+					moveUpload: '附件已上传，笔记顺序已改变，请重新插入链接',
+					moveDone: '已移动，可撤销',
+					moveHint: '拖动调整位置，点击打开菜单',
 					relatedSessions: '相关会话', backlinks: '反向链接', wikiAc: '链接到笔记', wikiLinksUpdated: '已更新 {n} 处双链', wikiLinksMissed: '另有 {n} 处链接没能自动更新', autosavePaused: '自动保存已暂停，处理这次冲突后恢复（保留我的修改 / 合并 / 重载）', draftStashFailed: '未保存改动的暂存写不进去（浏览器存储已满），请及时保存', backlinksLoading: '正在查找链接到这里的笔记…', crashed: '阅读器出了错', reload: '重新加载阅读器', backlinksEmpty: '没有笔记链接到这里', backlinksUnavailable: '暂时无法查询反向链接', unlinkedMentions: '未链接的提及', relatedLoading: '正在查找相关会话…', relatedEmpty: '没有提到这篇笔记的会话', relatedUnavailable: '暂时无法查询相关会话', untitledSession: '未命名会话', relJustNow: '刚刚', relMinutesAgo: '{n} 分钟前', relHoursAgo: '{n} 小时前', relDaysAgo: '{n} 天前', relHits: '{n} 处命中', settingsRepoTip: '项目主页（GitHub，在浏览器中打开）', settingsStar: '觉得好用？点个 Star', settingsDone: '完成', settingsInstant: '改动立即保存，阅读器面板重新打开后生效。', saving: '保存中…', cardInvalid: '卡片内容无效，无法存为笔记。', cardShowMore: '展开', cardShowLess: '收起', cardNoReply: '没有收到应用的应答，重试前请先查看笔记库。', cardContent: '笔记内容', cardDismiss: '暂不',
 				},
 			},
@@ -12904,9 +14001,48 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					fmtBold: '粗體', fmtItalic: '斜體', fmtStrike: '刪除線', fmtCode: '行內程式碼', fmtHighlight: '醒目提示', fmtLink: '連結', wikiNotFound: '筆記庫裡沒有找到「{name}」', insertMenu: '插入', insertDate: '日期', insertTime: '時間', insertDivider: '分隔線', insertCode: '程式碼區塊', insertTable: '表格(2 × 2)', insertTask: '待辦事項', insertQuote: '引用', insertLink: '連結', insertCallout: '標註區塊', insertLinkText: '文字', insertTemplate: '套用範本', templateListTitle: '範本', templateNone: '範本資料夾裡沒有 Markdown 範本', templateBack: '返回', templateNeedFolder: '請先在 ⚙ 裡設定範本資料夾（筆記庫內）', insertCalloutTitle: '標題', insertCol: '欄', insertNoCaret: '先把游標放到要插入的位置', setAutosave: '自動儲存(停止輸入 2 秒後)', setDailyDir: '今日筆記所在資料夾', dailyDirPlaceholder: '留空 = 筆記庫根目錄', dailyNote: '今日筆記', autoSaved: '已自動儲存', setTemplateDir: '模板資料夾(筆記庫內)', templateDirPlaceholder: '例如 範本', setDailyTemplate: '今日筆記的範本(檔名)', dailyTemplatePlaceholder: '留空 = 空筆記', templateMissing: '沒有找到範本', dropTooLarge: '拖入的檔案超過 10 MB', dropExists: 'assets/ 裡已有同名檔案，連結指向它', dropFailed: '拖入檔案失敗', taskToggle: '待辦事項 — Ctrl/Cmd+Shift+9', wwTooLarge: '超過 {limit}K 字元 — 原始碼編輯器', wwTooLargeTitle: '文件超過了所見即所得的上限(按字元數計 524,288),改用原始碼編輯器;編輯命令在這裡同樣可用。', keptMineUnsaved: '已保留你的草稿。按 Ctrl/Cmd+S 儲存就會覆寫磁碟上的版本。', reloadConfirm: '放棄未儲存的變更，重新載入磁碟上的檔案？',
 					reloadedFromDisk: '檔案在磁碟上已變更，已自動重新載入', externalChanged: '編輯中的檔案已在磁碟上被修改', reloadNow: '重新載入磁碟版本', keepEditing: '繼續編輯',
 					viewDiff: '查看差異', diffTitle: '磁碟上的檔案有變更', diffIntro: '磁碟上的新版本相對於你的草稿的變更:', diffLegendDel: '行將從草稿移除', diffLegendAdd: '行由磁碟版本新增', diffGap: '⋯ {n} 行未變更,點擊展開', diffTakeDisk: '採用磁碟版', diffKeepMine: '保留我的草稿', diffMerge: '合併兩者', diffCopy: '複製差異', diffMine: '我的草稿', diffDisk: '磁碟版本', diffTooLarge: '變更超過 {n} 行,不做合併。請在下方對照兩個版本,再選擇採用磁碟版或保留草稿。', diffLoadFailed: '讀取磁碟版本失敗', diffNoEditor: '編輯器不可用,可重新載入磁碟版或繼續編輯', diffNoChange: '沒有差異,磁碟版本與你的草稿一致。', diffMerged: '已把磁碟上的變更合併進草稿(尚未儲存),按 Ctrl/Cmd+S 儲存。', diffMergedConflicts: '{n} 處衝突,已保留你的版本。請檢查這些位置後再儲存。', diffMergedNewer: '檢視期間磁碟檔案又有變化,已按磁碟上的最新版本合併。',
-					rowConfig: '設定', cfgCtxInject: '把目前文件大綱注入對話上下文', cfgCtxInjectHint: '讓助手知道你正在閱讀的文件', cfgAutoReload: '外部修改自動重新載入', cfgAutoReloadHint: '檔案在磁碟上變化時自動重新載入閱讀器', cfgTool: 'doc_reader 對話工具', cfgToolHint: '讓助手在對話中讀取本機文件', cfgCommand: '/doc 斜線命令', cfgCommandHint: '在輸入框快速開啟最近文件', cfgOutlineCount: '注入的大綱條數', cfgNoteTool: '允許 AI 寫入筆記庫', cfgNoteToolHint: '開啟後對話中的助手可以新建、追加、替換筆記庫裡的筆記(工具名 note)', cfgNoteConfirm: 'AI 寫入筆記前的確認', cfgNoteConfirm_always: '每次', cfgNoteConfirm_first: '每個會話首次', cfgNoteConfirm_never: '從不', cfgNoteConfirmHint: '寫入範圍僅限筆記庫;改動已有筆記前會自動備份(保留 30 天)', translate: '翻譯', translating: '翻譯中…', translationFailed: '翻譯失敗', translateTitle: '翻譯結果', translateTarget: '翻譯目標語言', retry: '重試', copied: '已複製 ✓', translateEngine: '翻譯引擎', translateEngineBing: '必應(免費匿名)', translateEngineGoogle: 'Google(免費匿名)', translateEngineDsh: 'DSH 模型(已設定的服務商)', translateModelLabel: '模型', translateGoogleEndpointLabel: 'Google 相容端點', translateGoogleEndpointHint: '留空用 translate.googleapis.com,可填公網 https 反向代理', translateGoogleEndpointRule: '只接受公網 https 網域名稱:IP 位址、解析到內網或保留位址的網域名稱都會被拒絕,不會儲存。每次使用時再校驗一次,不跟隨重新導向。', endpointMigrated: '舊版本儲存的翻譯端點已遷到設定(現在由 Host 儲存並校驗)', endpointMigrateRefused: '舊版本儲存的翻譯端點未遷移——開啟 ⚙ 設定修改', endpointMigratePending: '舊版本儲存的翻譯端點暫時無法遷移——下次開啟時重試,或開啟 ⚙ 設定', translateCopy: '複製', aiEdit: 'AI 編輯', aiTitle: 'AI 編輯', aiModel: '模型', aiModelDefault: '跟隨 DSH 預設模型', aiMode: '指令', aiMode_rewrite: '改寫', aiMode_polish: '潤飾', aiMode_expand: '擴寫', aiMode_continue: '續寫', aiMode_summarize: '總結要點', aiMode_custom: '自訂', aiInstructionPlaceholder: '描述你想怎麼處理這段文字', aiRun: '產生', aiRunning: '產生中…', aiFailed: 'AI 處理失敗', aiReplace: '取代選取範圍', aiInsert: '插入至選取範圍之後', aiStale: '選取範圍已變更,請重新選取後再試', aiApplied: '已套用 AI 修改(Ctrl/Cmd+Z 可復原)', aiEmptyInstruction: '請先填寫自訂指令', saveAsNote: '存成筆記', noteSaving: '儲存中…', noteSavedOpen: '已存成筆記 — 點擊開啟', noteSaveFailed: '存成筆記失敗',
+					rowConfig: '設定', cfgCtxInject: '把目前文件大綱注入對話上下文', cfgCtxInjectHint: '讓助手知道你正在閱讀的文件', cfgAutoReload: '外部修改自動重新載入', cfgAutoReloadHint: '檔案在磁碟上變化時自動重新載入閱讀器', cfgTool: 'doc_reader 對話工具', cfgToolHint: '讓助手在對話中讀取本機文件', cfgCommand: '/doc 斜線命令', cfgCommandHint: '在輸入框快速開啟最近文件', cfgOutlineCount: '注入的大綱條數', cfgNoteTool: '允許 AI 寫入筆記庫', cfgNoteToolHint: '開啟後對話中的助手可以新建、追加、替換筆記庫裡的筆記(工具名 note)', cfgNoteConfirm: 'AI 寫入筆記前的確認', cfgNoteConfirm_always: '每次', cfgNoteConfirm_first: '每個會話首次', cfgNoteConfirm_never: '從不', cfgNoteConfirmHint: '寫入範圍僅限筆記庫;改動已有筆記前會自動備份(保留 30 天)', translate: '翻譯', translating: '翻譯中…', translationFailed: '翻譯失敗', translateTitle: '翻譯結果', translateTarget: '翻譯目標語言', retry: '重試', copied: '已複製 ✓', translateEngine: '翻譯引擎', translateEngineBing: '必應(免費匿名)', translateEngineGoogle: 'Google(免費匿名)', translateEngineDsh: 'DSH 模型(已設定的服務商)', translateModelLabel: '模型', translateGoogleEndpointLabel: 'Google 相容端點', translateGoogleEndpointHint: '留空用 translate.googleapis.com,可填公網 https 反向代理', translateGoogleEndpointRule: '只接受公網 https 網域名稱:IP 位址、解析到內網或保留位址的網域名稱都會被拒絕,不會儲存。每次使用時再校驗一次,不跟隨重新導向。', endpointMigrated: '舊版本儲存的翻譯端點已遷到設定(現在由 Host 儲存並校驗)', endpointMigrateRefused: '舊版本儲存的翻譯端點未遷移——開啟 ⚙ 設定修改', endpointMigratePending: '舊版本儲存的翻譯端點暫時無法遷移——下次開啟時重試,或開啟 ⚙ 設定', translateCopy: '複製', aiEdit: 'AI 編輯', aiTitle: 'AI 編輯', aiModel: '模型', aiModelDefault: '跟隨 DSH 預設模型', aiMode: '指令', aiMode_rewrite: '改寫', aiMode_polish: '潤飾', aiMode_expand: '擴寫', aiMode_continue: '續寫', aiMode_summarize: '總結要點', aiMode_custom: '自訂', aiInstructionPlaceholder: '描述你想怎麼處理這段文字', aiRun: '產生', aiRunning: '產生中…', aiFailed: 'AI 處理失敗', aiReplace: '取代選取範圍', aiInsert: '插入至選取範圍之後', aiStale: '文件或草稿已變更。可以複製結果，或關閉對話框後重新選取文字。', aiApplied: '已套用 AI 修改(Ctrl/Cmd+Z 可復原)', aiEmptyInstruction: '請先填寫自訂指令', saveAsNote: '存成筆記', noteSaving: '儲存中…', noteSavedOpen: '已存成筆記 — 點擊開啟', noteSaveFailed: '存成筆記失敗',
 					openInMainPanel: '在主面板開啟', openInOfficialPreview: '用內建預覽開啟', readInRightbar: '在右欄閱讀', quoteNoSelection: '請先在文件中選取要引用的文字', pathUnresolved: '無法確定文件位置：該位址不是絕對路徑，請改用主面板開啟', rightTabEmpty: '在對話裡開啟一個文件，即可在這裡閱讀', quoteToChat: '引用到對話', quotedToChat: '已引用到對話輸入框', quoteCopied: '引用已複製，貼到對話輸入框即可', quoteFailed: '引用失敗，請手動複製', menuCopy: '複製', menuSearchInDoc: '在文件中搜尋', copied: '已複製', copyFailed: '複製失敗，請手動複製', copyPath: '複製文件路徑', searchUnavailable: '目前檢視不支援搜尋', atDocs: '最近文件', searchJumped: '已跳轉搜尋', shortcutOpen: '開啟文件閱讀器並聚焦路徑輸入', converting: '正在轉換文件…',
 					menuBrowseFolder: '在閱讀器中瀏覽此資料夾', menuOpenFailed: '無法在閱讀器中開啟',
+					blRefresh: '重新整理',
+					blPrevious: '目前顯示上次結果',
+					blChanged: '原條目已變動，已回到清單頂端。',
+					blPartial: '檢索範圍受限',
+					blEmptyPartial: '已檢索範圍內未找到引用',
+					blShown: '已顯示',
+					blMore: '再顯示',
+					blOverflow: '超過 200 條，僅列前 200 條。可在設定中選擇較小的筆記目錄縮小範圍。',
+					blLegacy: '已傳回 200 條，主程式未說明是否還有更多。',
+					bl_notIndexed: '筆記未收錄，請檢查目錄、檔案權限與檢索範圍。',
+					bl_notNote: '僅 Markdown 筆記支援反向連結。',
+					bl_outside: '不在筆記庫內',
+					bl_noteLimit: '最多檢索 2,000 篇筆記',
+					bl_entryLimit: '目錄項達到上限',
+					bl_depthLimit: '略過超過 6 層的目錄',
+					bl_unreadableDirs: '部分目錄無法讀取',
+					bl_unreadableFiles: '部分筆記無法讀取',
+					bl_tooLarge: '略過大於 2 MiB 的筆記',
+					bl_plainTooLong: '略過超過 65,536 個 UTF-16 單元的筆記',
+					bl_shortName: '筆記名過短，未檢索一般提及',
+					bl_truncated: '僅檢索了部分筆記庫',
+					blReturn: '返回反向連結',
+					blLost: '無法確認原提及位置，可在文內搜尋。',
+					moveBlock: '移動整塊',
+					moveLine: '移動本行',
+					movePara: '移動整段',
+					moveItem: '移動本項及子項',
+					moveList: '移動整個清單',
+					moveByBlock: '按塊拖動',
+					moveByLine: '按行拖動',
+					moveUp: '上移',
+					moveDown: '下移',
+					moveInvalid: '此處不能放置',
+					moveBoundary: '會改變原文結構，已取消移動',
+					moveWhole: '有跨行格式，請移動整段',
+					moveStale: '筆記已變更，請重新拖動',
+					moveUpload: '附件已上傳，筆記順序已變更，請重新插入連結',
+					moveDone: '已移動，可復原',
+					moveHint: '拖動調整位置，點擊開啟選單',
 					relatedSessions: '相關會話', backlinks: '反向連結', wikiAc: '連結到筆記', wikiLinksUpdated: '已更新 {n} 處雙鏈', wikiLinksMissed: '另有 {n} 處連結沒能自動更新', autosavePaused: '自動儲存已暫停，處理這次衝突後恢復（保留我的修改 / 合併 / 重新載入）', draftStashFailed: '未儲存變更的暫存寫不進去（瀏覽器儲存已滿），請及時儲存', backlinksLoading: '正在尋找連結到這裡的筆記…', crashed: '閱讀器出了錯', reload: '重新載入閱讀器', backlinksEmpty: '沒有筆記連結到這裡', backlinksUnavailable: '暫時無法查詢反向連結', unlinkedMentions: '未連結的提及', relatedLoading: '正在尋找相關會話…', relatedEmpty: '沒有提到這篇筆記的會話', relatedUnavailable: '暫時無法查詢相關會話', untitledSession: '未命名會話', relJustNow: '剛剛', relMinutesAgo: '{n} 分鐘前', relHoursAgo: '{n} 小時前', relDaysAgo: '{n} 天前', relHits: '{n} 處命中', settingsRepoTip: '專案首頁（GitHub，在瀏覽器中開啟）', settingsStar: '覺得好用？點個 Star', settingsDone: '完成', settingsInstant: '改動立即儲存，閱讀器面板重新開啟後生效。', saving: '儲存中…', cardInvalid: '卡片內容無效，無法存成筆記。', cardShowMore: '展開', cardShowLess: '收合', cardNoReply: '沒有收到應用的回應，重試前請先查看筆記庫。', cardContent: '筆記內容', cardDismiss: '暫不',
 				},
 			},
@@ -13064,7 +14200,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 		}
 		// test seam (tools/client-test.mjs): the pure address helpers, and View for its readOnly behaviour
 		try { window.__docReaderRightTab = { RIGHT_TAB_ID, RIGHT_TAB_KIND, fileAddressFor, parseSessionFileAddress, rightTabTitle, View }; } catch { /* no window */ }
-		try { window.__drPure = { DR_SAVE_TIMEOUT_MS, migratePathKeys, splitMdUnits, splitMdBlocks, wwRenumberPlan, wwListPlan, wwRenumberLines, drMaskFenced, drTaskPlan, drTaskLine, drCountWords, drHeadingPlan, drLinkPlan, drInFence }; } catch { /* no window */ } // v1.0.129: the suite's seam to the pure text helpers (read-only)
+		try { window.__drPure = { wwMoveModel, wwMovePlan, wwMoveGapAllowed, DR_SAVE_TIMEOUT_MS, migratePathKeys, splitMdUnits, splitMdBlocks, wwRenumberPlan, wwListPlan, wwRenumberLines, drMaskFenced, drTaskPlan, drTaskLine, drCountWords, drHeadingPlan, drLinkPlan, drInFence }; } catch { /* no window */ } // v1.0.129: the suite's seam to the pure text helpers (read-only)
 
 		// Body of the reader's right-sidebar tab, registered under RIGHT_TAB_ID.
 		// Host props: the injected `useTabInfo()` hook (→ { sidebar, panel, tab:

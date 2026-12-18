@@ -43,6 +43,11 @@ jobs:
         run: cd /tmp/vendor && node "$GITHUB_WORKSPACE/tools/client-test.mjs"
       - name: Smoke suite
         run: cd /tmp/vendor && node "$GITHUB_WORKSPACE/tools/smoke-test.mjs"
+      - name: Move fuzz (seeded edit / undo / redo / reopen rounds)
+        run: |
+          cd /tmp/vendor
+          node "$GITHUB_WORKSPACE/tools/v1090-fuzz.mjs" --move 24 20261218
+          node "$GITHUB_WORKSPACE/tools/v1090-fuzz.mjs" --move 24 93420351
       - name: Validate the market index with the official validator
         run: |
           mkdir /tmp/idx && cd /tmp/idx

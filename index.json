@@ -28,8 +28,8 @@
         "zh": "文档阅读器"
       },
       "description": {
-        "en": "Document & image reader and Markdown notes editor for DeepSeek Harness — PDF/DOCX/EPUB/HTML/Markdown/Office, lossless WYSIWYG editing, selection translate (Bing / Google / your DSH model), doc_reader and note agent tools, chat context injection, /doc and /note commands.",
-        "zh": "DSH 文档阅读器与笔记编辑器：读 PDF、Word、EPUB、HTML、Markdown、图片与 Office，所见即所得无损编辑，选段翻译（必应 / Google / DSH 模型），doc_reader 读文档与 note 写笔记两个 Agent 工具，上下文注入与 /doc、/note 命令。"
+        "en": "Document & image reader and Markdown notes editor for DeepSeek Harness — PDF/DOCX/EPUB/HTML/Markdown/Office, lossless WYSIWYG editing with drag-to-reorder, backlinks that locate the citing passage, selection translate (Bing / Google / your DSH model), doc_reader and note agent tools with guarded inline AI edits, chat context injection, /doc and /note commands.",
+        "zh": "DSH 文档阅读器与笔记编辑器：读 PDF、Word、EPUB、HTML、Markdown、图片与 Office，所见即所得无损编辑（正文可拖动排序），反链回查定位到引用段落，选段翻译（必应 / Google / DSH 模型），doc_reader 读文档与 note 写笔记两个 Agent 工具（AI 改写有过期保护），上下文注入与 /doc、/note 命令。"
       },
       "icon": "https://raw.githubusercontent.com/wangjianghu/dsh-document-reader/main/icon.svg",
       "author": "wangjianghu",
@@ -53,6 +53,16 @@
         "labels": []
       },
       "versions": [
+        {
+          "version": "2.2.0",
+          "publishTimestamp": 1797600006,
+          "source": {
+            "type": "npm"
+          },
+          "engines": {
+            "dsh": ">=0.2.0"
+          }
+        },
         {
           "version": "2.0.2",
           "publishTimestamp": 1796824933,

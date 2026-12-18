@@ -1526,21 +1526,32 @@ function renderGroups(groups) {
 /**
  * Collect the searchable files under `root`, depth-first with names sorted so
  * the output is stable. `depth` counts path components below the root (a
- * direct child is 1). Returns { files, truncated, stoppedAt, unreadable, error }.
+ * direct child is 1). Report the bounds separately for the backlink index.
  */
 async function walkNotesTree(root, { notesOnly = false } = {}) {
 	const files = [];
-	const state = { truncated: false, stoppedAt: null, unreadable: 0, error: '' };
-	let skipped = 0; // entries passed over in notesOnly mode (they still count towards a hard stop)
+	const state = { truncated: false, stoppedAt: null, unreadable: 0, error: '', noteLimit: false, entryLimit: false, depthLimit: 0 };
+	let visited = 0;
 	const info = root ? await stat(root).catch(() => null) : null;
 	if (!info?.isDirectory()) return { files, ...state, error: '笔记目录不存在或不是文件夹' };
+	const stop = (reason, dirPath) => {
+		state[reason] = true;
+		state.truncated = true;
+		state.stoppedAt = dirPath;
+	};
 	const visit = async (dirPath, depth) => {
-		if (state.truncated || depth > NOTES_SEARCH_MAX_DEPTH) return;
+		if (state.truncated) return;
+		if (depth > NOTES_SEARCH_MAX_DEPTH) { state.depthLimit += 1; return; }
 		let entries;
-		try { entries = await readdir(dirPath, { withFileTypes: true }); } catch { state.unreadable += 1; return; }
+		try { entries = await readdir(dirPath, { withFileTypes: true }); } catch {
+			state.unreadable += 1;
+			if (notesOnly && depth === 1) state.error = '无法读取笔记目录';
+			return;
+		}
 		entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 		for (const entry of entries) {
 			if (state.truncated) return;
+			if (notesOnly && ++visited > WIKI_WALK_MAX_ENTRIES) { stop('entryLimit', dirPath); return; }
 			if (entry.name.startsWith('.')) continue;
 			if (entry.isSymbolicLink()) continue;
 			if (entry.isDirectory()) {
@@ -1551,12 +1562,9 @@ async function walkNotesTree(root, { notesOnly = false } = {}) {
 			if (notesOnly) {
 				// v1.0.104 (the wikilink index): only notes count against the cap — a library with 1900 PDFs
 				// used to push its notes out of the index and with them out of every backlink and rename
-				if (!WIKI_NOTE_EXTS.includes(extensionOf(entry.name).toLowerCase())) {
-					if (++skipped >= WIKI_WALK_MAX_ENTRIES) { state.truncated = true; state.stoppedAt = dirPath; }
-					continue;
-				}
+				if (!WIKI_NOTE_EXTS.includes(extensionOf(entry.name))) continue;
 			} else if (!SEARCHABLE.has(extensionOf(entry.name))) continue;
-			if (files.length >= NOTES_SEARCH_MAX_FILES) { state.truncated = true; state.stoppedAt = dirPath; return; }
+			if (files.length >= NOTES_SEARCH_MAX_FILES) { stop('noteLimit', dirPath); return; }
 			files.push(join(dirPath, entry.name));
 		}
 	};
@@ -1826,6 +1834,7 @@ async function handleSave(ctx, req, res, runtime) {
     ctx.logger?.warn?.(`doc-reader save failed (${code ?? error?.message ?? error})`);
     return fail(res, status, reason);
   }
+  wikiContentWritten(file);
   runtime?.touchWatch(file); // our own save must not echo back as an external change
   runtime?.clearDirty(file); // saved: the draft no longer differs from the disk
   const payload = JSON.stringify({ ok: true });
@@ -1895,6 +1904,7 @@ async function handleRename(ctx, req, res, runtime) { // runtime (v1.0.102): the
     } else {
       await rn(target, dirTo);
     }
+    invalidateWikiIndex();
     await orderRename(dirname(target), basename(target), dirStem);
     // v1.0.102: links by path into the renamed folder follow it
     const movedNotes = await mdNotesUnder(dirTo).catch(() => []);
@@ -1938,6 +1948,7 @@ async function handleRename(ctx, req, res, runtime) { // runtime (v1.0.102): the
       });
       if (taken) return 'exists';
     }
+    invalidateWikiIndex(); // the new path can change the coverage of a walk with a bound
     await orderRename(dirname(target), basename(target), basename(to));
     await runtime?.rekeyDirty?.(target, to); // v1.0.104
     // v1.0.102: the wikilinks that pointed at the old name follow the note (Obsidian updates internal links)
@@ -2258,7 +2269,7 @@ async function handleCreate(ctx, req, res, runtime) {
     throw error;
   }
   if (type !== 'dir') runtime?.touchWatch(target); // a brand-new file must not echo as an external change
-  if (type !== 'dir') invalidateWikiIndex(); // v1.0.105: a new note is reachable by embeds and backlinks at once (the index used to live on for 3 s without it)
+  invalidateWikiIndex(); // new entries can change the indexed paths and the walk bounds
   await orderInsert(dir, `${stem}${ext}`, 0); // new entries land at the TOP of their folder
   const payload = JSON.stringify({ ok: true, path: target });
   res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
@@ -2584,6 +2595,7 @@ async function runNoteAction(ctx, runtime, args, exec) {
   await assertUnchangedNote(root, raw, target, rawText); // the disk text, endings included
   const backup = await backupNote(target);
   await writeNoteAtomically(target, next);
+  wikiContentWritten(target);
   runtime?.broadcast({ type: 'change', path: target }); // an open reader reloads it or shows the conflict bar
   const where = action === 'append' && typeof args?.heading === 'string' && args.heading.trim() ? `(标题「${args.heading.trim()}」下)` : '';
   return `${action === 'append' ? '已追加到' : '已替换 1 处'}:${target}${where}(原文件备份:${backup})`;
@@ -2826,6 +2838,7 @@ async function handleDelete(ctx, req, res, runtime) {
       return res.end(payload);
     }
     await withFileLock(realFile, () => rm(realFile, { recursive: true, force: false })); // v1.0.129
+    invalidateWikiIndex();
     await orderRemove(dirname(realFile), basename(realFile));
     try {
       const before = runtime.state.recent.length;
@@ -3662,6 +3675,7 @@ async function handleMove(ctx, req, res, runtime) {
         if (error?.code === 'EXDEV') return 'cross-disk'; // v1.0.104: an opaque 500 before
         throw error;
       }
+      invalidateWikiIndex(); // a move can change both membership and the order of a bounded walk
       await runtime?.rekeyDirty?.(src, target); // v1.0.104
       await orderRemove(dirname(src), name);
       await orderInsert(dest, name, index);
@@ -3713,13 +3727,12 @@ async function handleKatexFont(req, res, url) {
 }
 
 // ---------- wikilink index (v1.0.101): backlinks, autocomplete, embeds, rename propagation ----------
-// Every markdown note of the library with the wikilinks it holds. An entry is refreshed only when
-// its (mtime, size) changed, so after the first walk a question costs a walk plus a stat per note.
+// Reuse unchanged file records between index builds. A manual refresh reads the files again.
 // Bounded like the notes search: hidden entries, `assets`, symbolic links and the depth / file caps.
 const WIKI_LINK = /(!?)\[\[([^\]\n|#]{0,512})(?:#([^\]\n|]{0,512}))?(?:\|([^\]\n]{0,1024}))?\]\]/gu; // bounded (v1.0.104): with `*`, a line of ten thousand "[[a|" took seconds and the whole Host stood still
 const WIKI_NOTE_EXTS = ['.md', '.markdown'];
 const WIKI_MAX_FILE_BYTES = 2 * 1024 * 1024; // a larger note is indexed as link-free — and the rename answer says so (v1.0.104)
-const WIKI_MAX_UNLINKED_BYTES = 64 * 1024; // the plain-text mention scan skips larger notes
+const WIKI_MAX_UNLINKED_UNITS = 64 * 1024; // JS string length, independent of file size in bytes
 const WIKI_MAX_MENTIONS = 200;
 const WIKI_MAX_NOTES_LISTED = 2000;
 const WIKI_EMBED_MAX_BYTES = 1024 * 1024;
@@ -3729,9 +3742,9 @@ const WIKI_MENTION_COPY_MAX = 16 * 1024; // …a lowercase copy for the mention 
 const WIKI_WALK_MAX_ENTRIES = 20000; // v1.0.104: entries the notes-only walk visits before it stops
 const WIKI_INDEX_TTL_MS = 3000;
 const WIKI_READ_CONCURRENCY = 8;
-const wikiCache = new Map(); // path -> { mtimeMs, size, lineStarts, links, headings, text, lower? }
+let wikiCache = new Map(); // path -> { key, lineStarts, links, headings, text, lower? }
 let wikiCacheText = 0; // UTF-16 units of note text (and its lowercase copy) held by wikiCache
-let wikiIndexState = null; // { root, builtAt, index } | { root, builtAt, promise }
+let wikiIndexState = null; // { root, builtAt, index } | { root, promise }
 const wikiKey = (s) => String(s ?? '').normalize('NFC').toLowerCase(); // v1.0.104: macOS names are NFD and links are typed NFC; "Ä" and "ä" are one key
 const stripNoteExt = (name) => name.replace(/\.(md|markdown)$/iu, '');
 const HEADING_LINE = /^(#{1,6})[ \t]+(.+)$/gmu; // the closing #s are trimmed in code (v1.0.104): `(.+?)[ \t]*#*[ \t]*$` went quadratic on "# a" + spaces + #s
@@ -3756,13 +3769,16 @@ function wikiInlineCodeAt(line, at) {
  *  follows it); the link rewriting of a move replaces exact text and reads no context (v2.0.2).
  *  Inline code is not taken out here — wikiInlineCodeAt decides that, per position. Returns the line starts.
  *  The KNOWN IMPRECISION of a paragraph line indented by four spaces after a blank line lives in inCodeBlock. */
-function walkProseLines(text, visit) {
-	const lineStarts = [0];
-	for (let i = 0; i < text.length; i += 1) if (text.charCodeAt(i) === 10) lineStarts.push(i + 1);
+function walkProseLines(text, visit, lineStarts) {
+	if (!lineStarts) {
+		lineStarts = [0];
+		for (let i = 0; i < text.length; i += 1) if (text.charCodeAt(i) === 10) lineStarts.push(i + 1);
+	}
 	const state = { fence: null, indented: false, prevBlank: true };
 	let inComment = false;
 	for (let k = 0; k < lineStarts.length; k += 1) {
-		const start = lineStarts[k];
+		// The BOM is on disk but is absent from the reader's first line.
+		const start = lineStarts[k] + (k === 0 && text.charCodeAt(0) === 0xfeff ? 1 : 0);
 		let line = text.slice(start, lineStarts[k + 1] ?? text.length);
 		if (line.endsWith('\n')) line = line.slice(0, -1);
 		if (line.endsWith('\r')) line = line.slice(0, -1);
@@ -3779,7 +3795,7 @@ function walkProseLines(text, visit) {
 				if (close < 0) { inComment = true; prose = line.slice(0, openAt); } else prose = `${line.slice(0, openAt)}${' '.repeat(close + 3 - openAt)}${line.slice(close + 3)}`;
 			}
 		}
-		visit(k, start, line, prose, base);
+		if (visit(k, start, line, prose, base) === false) break;
 		state.prevBlank = blank;
 	}
 	return lineStarts;
@@ -3805,9 +3821,22 @@ function wikiRecordOf(text) {
 	return { lineStarts, links, headings, text };
 }
 
-async function buildWikiIndex(root) {
+const wikiFileKey = (info) => `${info.dev}:${info.ino}:${info.size}:${info.mtimeMs}:${info.ctimeMs}`;
+const wikiPathOrder = (a, b) => {
+	const ap = a.path.replace(/\\/gu, '/');
+	const bp = b.path.replace(/\\/gu, '/');
+	if (ap < bp) return -1;
+	if (ap > bp) return 1;
+	return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
+};
+
+async function buildWikiIndex(root, cachedRecords) {
 	const walk = await walkNotesTree(root, { notesOnly: true }); // v1.0.104: attachments no longer use up the note cap
-	const index = { root, files: new Map(), paths: new Set(), byside: new Set(), canonical: new Map(), byExactName: new Map(), notes: [], truncated: walk.truncated, error: walk.error, unreadable: walk.unreadable, large: 0 };
+	const index = {
+		root, files: new Map(), paths: new Set(), byside: new Set(), canonical: new Map(), byExactName: new Map(), notes: [],
+		truncated: walk.truncated, error: walk.error, large: 0, long: 0,
+		noteLimit: walk.noteLimit, entryLimit: walk.entryLimit, depthLimit: walk.depthLimit, unreadableDirs: walk.unreadable, unreadableFiles: 0,
+	};
 	if (walk.error) return index;
 	const mdFiles = walk.files;
 	let next = 0;
@@ -3816,42 +3845,33 @@ async function buildWikiIndex(root) {
 			const file = mdFiles[next++];
 			if (!file) return;
 			try {
-				const info = await lstat(file).catch(() => null);
-				if (!info || !info.isFile() || info.isSymbolicLink()) continue;
-				let record = wikiCache.get(file);
-				if (!record || record.mtimeMs !== info.mtimeMs || record.size !== info.size) {
-					if (record) wikiCacheText -= wikiCacheTextOf(record);
-					record = { mtimeMs: info.mtimeMs, size: info.size, lineStarts: [0], links: [], headings: [], text: '', large: false };
-					if (info.size <= WIKI_MAX_FILE_BYTES) Object.assign(record, wikiRecordOf(await readFile(file, 'utf8')));
-					else record.large = true;
-					wikiCache.delete(file);
-					wikiCache.set(file, record);
-					wikiCacheText += wikiCacheTextOf(record);
+				const info = await lstat(file);
+				if (!info.isFile()) { index.unreadableFiles += 1; continue; }
+				const key = wikiFileKey(info);
+				let record = cachedRecords?.get(file);
+				if (record?.key !== key) {
+					record = info.size > WIKI_MAX_FILE_BYTES
+						? { key, large: true, lineStarts: [0], links: [], headings: [], text: '' }
+						: { key, ...wikiRecordOf(await readFile(file, 'utf8')) };
 				}
 				index.files.set(file, record);
 				index.paths.add(file);
 				index.byside.add(`${wikiKey(dirname(file))}/${wikiKey(basename(file))}`);
 				const name = stripNoteExt(basename(file));
-				const rel = stripNoteExt(file.slice(root.length + 1).replace(/\\/gu, '/'));
+				const rel = stripNoteExt(relative(root, file).replace(/\\/gu, '/'));
 				index.notes.push({ path: file, name, rel });
 				if (record.large) index.large += 1;
-				const key = wikiKey(name);
-				const winner = index.canonical.get(key);
-				if (winner === undefined || file.length < winner.length || (file.length === winner.length && file < winner)) index.canonical.set(key, file); // the shortest path; ties by path
+				if (record.text.length > WIKI_MAX_UNLINKED_UNITS) index.long += 1;
+				const nameKey = wikiKey(name);
+				const winner = index.canonical.get(nameKey);
+				if (winner === undefined || file.length < winner.length || (file.length === winner.length && file < winner)) index.canonical.set(nameKey, file); // the shortest path; ties by path
 				const exact = index.byExactName.get(name);
 				if (exact === undefined || file.length < exact.length || (file.length === exact.length && file < exact)) index.byExactName.set(name, file);
-			} catch { /* one unreadable note must not fail the index */ }
+			} catch { index.unreadableFiles += 1; }
 		}
 	};
 	await Promise.all(Array.from({ length: Math.min(WIKI_READ_CONCURRENCY, mdFiles.length) }, worker));
-	index.notes.sort((a, b) => (a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0));
-	// v1.0.104: entries of notes that are gone (renamed, moved, deleted) are dropped instead of waiting for the cap
-	for (const key of [...wikiCache.keys()]) {
-		if (index.files.has(key)) continue;
-		wikiCacheText -= wikiCacheTextOf(wikiCache.get(key));
-		wikiCache.delete(key);
-	}
-	trimWikiCache();
+	index.notes.sort(wikiPathOrder);
 	return index;
 }
 
@@ -3865,19 +3885,32 @@ function trimWikiCache() {
 	}
 }
 
-/** The library's index, rebuilt at most every WIKI_INDEX_TTL_MS (one build at a time). */
-async function getWikiIndex(runtime, { fresh = false } = {}) {
-	let root = '';
-	try { root = notesRootOf(runtime?.config?.get?.()).dir; } catch { root = ''; }
+function wikiRootOf(runtime) {
+	try { return notesRootOf(runtime?.config?.get?.()).dir; } catch { return ''; }
+}
+
+/** Coalesce builds for the current root until a successful write invalidates them. */
+async function getWikiIndex(runtime, { fresh = false, reread = false, root = wikiRootOf(runtime) } = {}) {
 	const now = Date.now();
-	if (!fresh && wikiIndexState?.index && wikiIndexState.root === root && now - wikiIndexState.builtAt < WIKI_INDEX_TTL_MS) return wikiIndexState.index;
-	if (!fresh && wikiIndexState?.promise && wikiIndexState.root === root) return wikiIndexState.promise;
-	const state = { root, builtAt: now, promise: null };
-	state.promise = buildWikiIndex(root);
+	if (wikiIndexState?.root === root) {
+		if (wikiIndexState.promise) return wikiIndexState.promise;
+		if (!fresh && now - wikiIndexState.builtAt < WIKI_INDEX_TTL_MS) return wikiIndexState.index;
+	}
+	const state = { root, promise: buildWikiIndex(root, reread ? null : wikiCache) };
 	wikiIndexState = state;
 	try {
 		const index = await state.promise;
-		if (wikiIndexState === state) wikiIndexState = { root, builtAt: Date.now(), index };
+		if (wikiIndexState === state) {
+			if (index.error) {
+				wikiIndexState = null; // allow a retry as soon as the library is readable again
+			} else {
+				wikiCache = new Map(index.files);
+				wikiCacheText = 0;
+				for (const record of wikiCache.values()) wikiCacheText += wikiCacheTextOf(record);
+				trimWikiCache();
+				wikiIndexState = { root, builtAt: Date.now(), index };
+			}
+		}
 		return index;
 	} catch (error) {
 		if (wikiIndexState === state) wikiIndexState = null;
@@ -3889,6 +3922,21 @@ async function getWikiIndex(runtime, { fresh = false } = {}) {
  * later does not answer from the index built BEFORE the move (it said "no note links to this one"). */
 function invalidateWikiIndex() {
 	wikiIndexState = null;
+}
+
+function wikiContentWritten(file) {
+	if (WIKI_NOTE_EXTS.includes(extensionOf(file))) invalidateWikiIndex();
+}
+
+function wikiDirectTarget(stemPath, from, index) {
+	for (const base of [from ? dirname(from) : '', index.root]) {
+		if (!base) continue;
+		for (const ext of WIKI_NOTE_EXTS) {
+			const file = join(base, stemPath + ext);
+			if (index.paths.has(file)) return file;
+		}
+	}
+	return null;
 }
 
 /** Whether the wikilink `link`, written in the note `from`, points at `note` ({ path, rel, name, canonical }) —
@@ -3903,20 +3951,25 @@ function wikiLinkPointsTo(link, from, index, note) {
 	const stem = wikiKey(stripNoteExt(parts[parts.length - 1]));
 	if (parts.length === 1) {
 		if (stem !== wikiKey(note.name)) return false;
+		const spelling = stripNoteExt(parts[0]);
+		const direct = wikiDirectTarget(spelling, from, index);
+		if (direct !== null) return direct === note.path;
 		if (from && dirname(from) === dirname(note.path)) return true; // beside the referring note
 		const dirKey = wikiKey(dirname(from));
 		if (from && (index.byside.has(`${dirKey}/${stem}.md`) || index.byside.has(`${dirKey}/${stem}.markdown`))) return false; // another note of that name sits beside the link
-		const exact = index.byExactName.get(stripNoteExt(parts[0]).trim()); // v1.0.104: spelled exactly like one of two names that differ in case only, a link means that one
-		if (exact !== undefined && exact !== note.path) return false;
+		const exact = index.byExactName.get(spelling); // v1.0.104: note names that differ only in case
+		if (exact !== undefined) return exact === note.path;
 		return note.canonical === true;
 	}
 	const rel = wikiKey(parts.slice(0, -1).concat(stem).join('/'));
-	return wikiKey(note.rel) === rel || wikiKey(note.rel).endsWith(`/${rel}`);
+	const noteRel = wikiKey(note.rel);
+	if (noteRel !== rel && !noteRel.endsWith(`/${rel}`)) return false;
+	return wikiResolveTarget(clean, from, index) === note.path; // a path suffix can otherwise count for multiple notes
 }
 
 function wikiNoteOf(index, path) {
 	const name = stripNoteExt(basename(path));
-	const rel = stripNoteExt(path.slice(index.root.length + 1).replace(/\\/gu, '/'));
+	const rel = stripNoteExt(relative(index.root, path).replace(/\\/gu, '/'));
 	return { path, rel, name, canonical: index.canonical.get(wikiKey(name)) === path };
 }
 
@@ -3927,84 +3980,179 @@ function wikiResolveTarget(target, from, index) {
 	const parts = clean.split('/').map((p) => p.trim()).filter(Boolean);
 	if (!parts.length || parts.some((p) => p === '..' || p === '.')) return null;
 	const last = parts[parts.length - 1];
-	const hasExt = /\.(md|markdown)$/iu.test(last);
-	const stem = hasExt ? stripNoteExt(last) : last;
-	if (parts.length === 1 && from) {
-		for (const file of [`${join(dirname(from), stem)}.md`, `${join(dirname(from), stem)}.markdown`]) if (index.paths.has(file)) return file;
-	}
-	const direct = hasExt ? join(index.root, parts.join('/')) : `${join(index.root, parts.slice(0, -1).concat(stem).join('/'))}.md`;
-	if (index.paths.has(direct)) return direct;
-	const relPath = wikiKey(parts.slice(0, -1).concat(wikiKey(stem)).join('/'));
+	const stem = stripNoteExt(last);
+	const stemPath = parts.slice(0, -1).concat(stem).join('/');
+	const direct = wikiDirectTarget(stemPath, from, index);
+	if (direct !== null) return direct;
+	const relPath = wikiKey(stemPath);
 	let best = null;
-	let bestExact = false; // v1.0.104: a link spelled exactly like a note's name prefers that note over a same-keyed other
-	for (const file of index.paths) {
-		const noExtRaw = stripNoteExt(file.slice(index.root.length + 1).replace(/\\/gu, '/'));
-		const noExt = wikiKey(noExtRaw);
-		const hit = parts.length > 1 ? (noExt === relPath || noExt.endsWith(`/${relPath}`)) : noExt.split('/').pop() === wikiKey(stem);
+	let bestExact = false;
+	for (const { path: file, rel, name } of index.notes) {
+		const noExt = wikiKey(rel);
+		const hit = parts.length > 1 ? (noExt === relPath || noExt.endsWith(`/${relPath}`)) : wikiKey(name) === relPath;
 		if (!hit) continue;
-		const exact = parts.length === 1 && stripNoteExt(basename(file)) === stem;
+		// Prefer a full relative path to the same suffix, and exact spelling for a bare name.
+		const exact = parts.length > 1 ? noExt === relPath : name === stem;
 		const better = (exact && !bestExact) || (exact === bestExact && (!best || file.length < best.length || (file.length === best.length && file < best)));
 		if (better) { best = file; bestExact = exact; }
 	}
 	return best;
 }
 
-function jsonOk(res, body) {
-	res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
+function jsonOk(res, body, status = 200) {
+	res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
 	res.end(JSON.stringify(body));
 }
 
 /** The note's text in lower case for the mention scan: small notes keep a copy with their record (counted in the
  * cache budget), a big one is lowercased per request — a copy of every 64 KB note would double the library's footprint. */
-function wikiLowerOf(record) {
+function wikiLowerOf(file, record) {
 	if (record.text.length > WIKI_MENTION_COPY_MAX) return wikiKey(record.text);
-	if (record.lower === undefined) { record.lower = wikiKey(record.text); wikiCacheText += record.lower.length; }
+	if (record.lower === undefined) {
+		record.lower = wikiKey(record.text);
+		if (wikiCache.get(file) === record) {
+			wikiCacheText += record.lower.length;
+			trimWikiCache();
+		}
+	}
 	return record.lower;
 }
 
-function wikiMentionOf(file, record, link) {
-	const start = record.lineStarts[link.line] ?? 0;
-	const end = record.lineStarts[link.line + 1] ?? record.text.length;
-	let heading = '';
-	for (const h of record.headings) {
-		if (h.line > link.line) break;
-		heading = h.text;
-	}
-	return { path: file, name: stripNoteExt(basename(file)), line: link.line + 1, heading, embed: link.embed, raw: link.raw, text: record.text.slice(start, end).trim().slice(0, 240) };
+/** A line has the same fingerprint in the Host index and the Markdown reader, including its whitespace. */
+function wikiLineHash(line) {
+	let hash = 0x811c9dc5;
+	for (let i = 0; i < line.length; i += 1) hash = Math.imul(hash ^ line.charCodeAt(i), 0x01000193);
+	return hash >>> 0;
 }
 
-/** GET /backlinks?path=<encoded note> — the notes whose wikilinks point at this note, with the line and
- * the heading they sit under (v1.0.101); plus "unlinked" lines that only name the note in plain text. */
+function wikiMentionOf(note, record, line, column, link) {
+	let start = record.lineStarts[line];
+	if (start === 0 && record.text.charCodeAt(0) === 0xfeff) start += 1;
+	const end = record.lineStarts[line + 1] ?? record.text.length;
+	const source = record.text.slice(start, end).replace(/\r?\n$|\r$/u, '');
+	// Seek the preceding heading without repeatedly walking a long note's outline.
+	let lo = 0;
+	let hi = record.headings.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (record.headings[mid].line <= line) lo = mid + 1;
+		else hi = mid;
+	}
+	return {
+		path: note.path, name: note.name, line: line + 1, column: link ? link.at - start : column,
+		heading: record.headings[lo - 1]?.text ?? '', ...(link ? { embed: link.embed, raw: link.raw } : {}),
+		text: source.trim().slice(0, 240), lineHash: wikiLineHash(source),
+	};
+}
+
+const WIKI_NON_PLAIN = new RegExp(WIKI_LINK.source + '|`+', 'gu');
+let wikiGraphemes;
+
+/** Match the folded text and translate the offset back to the original UTF-16 line. */
+function wikiPlainTextColumn(text, nameLower) {
+	const folded = wikiKey(text);
+	const at = folded.indexOf(nameLower);
+	if (at <= 0) return at;
+	if (wikiKey(text.slice(0, at)) === folded.slice(0, at) && wikiKey(text.slice(at)).startsWith(nameLower)) return at;
+	// Combining marks and lowercase expansions change the index in the folded copy.
+	wikiGraphemes ??= new Intl.Segmenter();
+	let length = 0;
+	for (const { segment, index } of wikiGraphemes.segment(text)) {
+		length += wikiKey(segment).length;
+		if (at < length) return index;
+	}
+	return -1;
+}
+
+function wikiPlainMentionColumn(prose, nameLower) {
+	let start = 0;
+	let codeRun = 0;
+	for (const match of prose.matchAll(WIKI_NON_PLAIN)) {
+		if (codeRun === 0) {
+			const at = wikiPlainTextColumn(prose.slice(start, match.index), nameLower);
+			if (at >= 0) return start + at;
+		}
+		if (match[0].startsWith('`')) {
+			if (codeRun === 0) codeRun = match[0].length;
+			else if (codeRun === match[0].length) codeRun = 0;
+		}
+		start = match.index + match[0].length;
+	}
+	if (codeRun !== 0) return -1;
+	const at = wikiPlainTextColumn(prose.slice(start), nameLower);
+	return at < 0 ? -1 : start + at;
+}
+
+function backlinkScope(index, target, shortName = false) {
+	return {
+		noteLimit: index?.noteLimit ?? false, entryLimit: index?.entryLimit ?? false,
+		depthLimit: index?.depthLimit ?? 0, unreadableDirs: index?.unreadableDirs ?? 0, unreadableFiles: index?.unreadableFiles ?? 0,
+		tooLarge: (index?.large ?? 0) - Number(target?.large === true),
+		plainTooLong: (index?.long ?? 0) - Number((target?.text.length ?? 0) > WIKI_MAX_UNLINKED_UNITS),
+		shortName,
+	};
+}
+
+function emptyBacklinks(res, status, index, reason = '') {
+	const failed = status === 'indexError';
+	return jsonOk(res, {
+		ok: !failed, status, reason, ...(status !== 'notNote' ? { outside: true } : {}),
+		links: [], unlinked: [], linksMore: false, unlinkedMore: false, scanned: 0,
+		truncated: index?.truncated ?? false, scope: backlinkScope(index),
+		...(failed ? { error: reason } : {}),
+	}, failed ? 503 : 200);
+}
+
+/** GET /backlinks?path=<encoded note>[&fresh=1] — wikilinks and unlinked lines, with
+ * independent result limits and the scan bounds that may affect them. */
 async function handleBacklinks(ctx, req, res, url, runtime) {
 	const resolved = await resolveReadable(url.searchParams.get('path'));
 	if (resolved.error) return fail(res, 400, resolved.error);
-	if (!WIKI_NOTE_EXTS.includes(resolved.ext.toLowerCase())) return jsonOk(res, { ok: true, links: [], unlinked: [], reason: 'not a note' });
+	if (!WIKI_NOTE_EXTS.includes(resolved.ext)) return emptyBacklinks(res, 'notNote', null, 'not a note');
+	const root = wikiRootOf(runtime);
+	if (!root) return emptyBacklinks(res, 'indexError', null, '笔记索引失败');
+	const rel = relative(root, resolved.file);
+	if (!rel || isAbsolute(rel) || escapesRoot(rel)) return emptyBacklinks(res, 'outside');
 	let index;
-	try { index = await getWikiIndex(runtime); } catch (error) { return fail(res, 502, `笔记索引失败:${error?.message ?? error}`); }
-	if (index.error || !index.paths.has(resolved.file)) return jsonOk(res, { ok: true, links: [], unlinked: [], outside: true, reason: index.error || '' });
+	const fresh = url.searchParams.get('fresh') === '1';
+	try { index = await getWikiIndex(runtime, { fresh, reread: fresh, root }); } catch { return emptyBacklinks(res, 'indexError', null, '笔记索引失败'); }
+	if (index.error) return emptyBacklinks(res, 'indexError', index, index.error);
+	if (!index.paths.has(resolved.file)) return emptyBacklinks(res, 'notIndexed', index);
 	const note = wikiNoteOf(index, resolved.file);
 	const nameLower = wikiKey(note.name);
+	const shortName = nameLower.length < 2;
 	const links = [];
 	const unlinked = [];
+	let linksMore = false;
+	let unlinkedMore = false;
 	let seen = 0;
-	for (const [file, record] of index.files) {
-		if (file === note.path) continue;
-		if ((seen += 1) % 32 === 0) await new Promise((resolve) => setImmediate(resolve)); // let other requests in between, whatever this note holds
-		for (const link of record.links) {
-			if (links.length < WIKI_MAX_MENTIONS && wikiLinkPointsTo(link, file, index, note)) links.push(wikiMentionOf(file, record, link));
+	for (const source of index.notes) {
+		if (linksMore && (unlinkedMore || shortName)) break;
+		const record = index.files.get(source.path);
+		if (source.path === note.path || record.large) continue;
+		if ((seen += 1) % 32 === 0) await new Promise((resolve) => setImmediate(resolve));
+		if (!linksMore) {
+			for (const link of record.links) {
+				if (!wikiLinkPointsTo(link, source.path, index, note)) continue;
+				if (links.length === WIKI_MAX_MENTIONS) { linksMore = true; break; }
+				links.push(wikiMentionOf(source, record, link.line, 0, link));
+			}
 		}
-		if (nameLower.length < 2 || record.text.length > WIKI_MAX_UNLINKED_BYTES) continue;
-		// v1.0.104: one lowercase copy per note, kept with the record — the scan lowercased every line of
-		// every note on every request (2000 notes × 64 KB: 117 ms of a blocked Host event loop per request)
-		if (!wikiLowerOf(record).includes(nameLower)) continue;
-		for (let k = 0; k < record.lineStarts.length && unlinked.length < WIKI_MAX_MENTIONS; k += 1) {
-			const lineText = record.text.slice(record.lineStarts[k], record.lineStarts[k + 1] ?? record.text.length);
-			if (!lineText.toLowerCase().includes(nameLower)) continue;
-			if (!lineText.replace(WIKI_LINK, ' ').toLowerCase().includes(nameLower)) continue; // only inside a wikilink: that is a link, counted above
-			unlinked.push({ path: file, name: stripNoteExt(basename(file)), line: k + 1, text: lineText.trim().slice(0, 240) });
-		}
+		if (unlinkedMore || shortName || record.text.length > WIKI_MAX_UNLINKED_UNITS || !wikiLowerOf(source.path, record).includes(nameLower)) continue;
+		walkProseLines(record.text, (line, start, raw, prose, base) => {
+			if (!prose) return;
+			const at = wikiPlainMentionColumn(prose, nameLower);
+			if (at < 0) return;
+			if (unlinked.length === WIKI_MAX_MENTIONS) { unlinkedMore = true; return false; }
+			unlinked.push(wikiMentionOf(source, record, line, base - start + at));
+		}, record.lineStarts);
 	}
-	return jsonOk(res, { ok: true, links, unlinked, scanned: index.files.size, truncated: index.truncated });
+	const target = index.files.get(note.path);
+	return jsonOk(res, {
+		ok: true, status: 'ok', links, unlinked, linksMore, unlinkedMore, truncated: index.truncated,
+		scanned: seen,
+		scope: backlinkScope(index, target, shortName),
+	});
 }
 
 /** GET /wiki-notes — every markdown note of the library ({ path, name, rel }), for the `[[` autocomplete. */
@@ -4238,7 +4386,7 @@ async function propagateWikiRenamesNow(runtime, inside, root) {
 					await writeFileAtomic(file, out, info.mode);
 					return { done };
 				});
-				if (outcome.done > 0) { files += 1; links += outcome.done; wikiCache.delete(file); }
+				if (outcome.done > 0) { files += 1; links += outcome.done; }
 				if (outcome.code) failed.push({ path: file, code: outcome.code });
 			} catch (error) {
 				failed.push({ path: file, code: error?.code ?? 'error' });

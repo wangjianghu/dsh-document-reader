@@ -4,6 +4,8 @@
 // exercises security guards, whitelist behaviour, rename/save semantics.
 import http from 'node:http';
 import { mkdtempSync, writeFileSync, symlinkSync, rmSync, mkdirSync, readFileSync, readdirSync, existsSync, statSync, unlinkSync, chmodSync } from 'node:fs';
+import fsPromises from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir, homedir } from 'node:os';
 import { basename, dirname, join, normalize, relative } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -1611,6 +1613,356 @@ unlinkSync(join(nroot, 'proj', 'sub', 'Deep Note.md')); unlinkSync(join(nroot, '
   check('notes search: a root that is not a folder is an explicit error', /笔记目录不存在或不是文件夹/u.test(out) && !/0 命中/u.test(out), out);
   await postJson(`${ROUTE}/config`, { ...cfgBeforeSearch, notesDir: cfgBeforeSearch.notesDir || '' });
 }
+
+// DR-02/03/04/07/08. Patch the built-ins only while exercising synthetic paths.
+// The production route still does its own lstat, reads and cache/error handling.
+async function withBacklinkFs(stubs, run) {
+  const original = {};
+  for (const [name, wrap] of Object.entries(stubs)) {
+    original[name] = fsPromises[name];
+    fsPromises[name] = wrap(original[name]);
+  }
+  syncBuiltinESMExports();
+  try { return await run(); }
+  finally { Object.assign(fsPromises, original); syncBuiltinESMExports(); }
+}
+
+const backlinksFor = async (path, fresh = false) => {
+  const q = new URLSearchParams({ path, ...(fresh ? { fresh: '1' } : {}) });
+  const response = await req(`${ROUTE}/backlinks?${q}`);
+  return { http: response.status, ...JSON.parse(response.text) };
+};
+
+{
+  const before = JSON.parse((await req(`${ROUTE}/config`)).text);
+  const root = mkdtempSync(join(tmpdir(), 'dr-backlink-count-'));
+  try {
+    await postJson(`${ROUTE}/config`, { notesDir: root });
+    const counts = [0, 49, 50, 51, 199, 200, 201];
+    const write = (name, content) => writeFileSync(join(root, name), content);
+    for (const count of counts) {
+      const linkTarget = `链条${count}`;
+      const plainTarget = `提及${count}`;
+      write(linkTarget + '.md', '# target\n');
+      write(plainTarget + '.md', '# target\n');
+      const link = `[[${linkTarget}]]\n`;
+      const plain = `普通的 ${plainTarget} 和 ${plainTarget}。\n`;
+      const writeSources = (n, prefix) => write(`来源${count}-${prefix}.md`, '# 标题\n\n' + link.repeat(n) + plain.repeat(n));
+      writeSources(Math.floor(count / 2), '后');
+      writeSources(Math.ceil(count / 2), '前');
+    }
+    for (const count of counts) {
+      const links = await backlinksFor(join(root, `链条${count}.md`));
+      const unlinked = await backlinksFor(join(root, `提及${count}.md`));
+      check(`backlinks count ${count}: links retain up to 200 and probe one extra`,
+        links.http === 200 && links.status === 'ok' && links.links.length === Math.min(200, count)
+        && links.linksMore === (count > 200) && links.unlinked.length === 0 && links.unlinkedMore === false
+        && links.truncated === false && Number.isInteger(links.scanned), JSON.stringify(links.linksMore));
+      check(`backlinks count ${count}: unlinked counts lines and has its own limit`,
+        unlinked.http === 200 && unlinked.status === 'ok' && unlinked.unlinked.length === Math.min(200, count)
+        && unlinked.unlinkedMore === (count > 200) && unlinked.links.length === 0 && unlinked.linksMore === false
+        && unlinked.truncated === false, JSON.stringify(unlinked.unlinkedMore));
+    }
+    const target = join(root, '链条201.md');
+    const earlier = join(root, '来源201-前.md');
+    const later = join(root, '来源201-后.md');
+    const first = await backlinksFor(target);
+    let released = false;
+    const otherRead = Promise.withResolvers();
+    const completed = [];
+    const reversed = await withBacklinkFs({
+      readFile: (read) => async (path, ...args) => {
+        if (path === earlier) await Promise.race([otherRead.promise, sleep(500)]);
+        const result = await read(path, ...args);
+        if (path === later) { released = true; completed.push(path); otherRead.resolve(); }
+        if (path === earlier) completed.push(path);
+        return result;
+      },
+    }, () => backlinksFor(target, true));
+    check('backlinks: forcing the later source to finish first leaves the first 200 rows byte-for-byte equal',
+      released && completed[0] === later && first.links[0].path === earlier
+      && JSON.stringify(first.links) === JSON.stringify(reversed.links), JSON.stringify(completed));
+
+    write('定位目标.md', '# target\n');
+    mkdirSync(join(root, '旁支'));
+    mkdirSync(join(root, '外层', '旁支'), { recursive: true });
+    write('旁支/定位目标.markdown', '# same name\n');
+    write('外层/旁支/定位目标.md', '# same suffix\n');
+    write('旁支/相邻.md', '[[定位目标]]\n');
+    write('外层/相对链接.md', '[[旁支/定位目标]]\n');
+    const line = ' 🔎 [[定位目标#要点|别名]] ![[定位目标]]  ';
+    write('定位来源.md', [`\uFEFF${line}`, '', '## 重复 标题', '定位目标提及两次，定位目标。',
+      '[[旁支/定位目标]]', '', '```md', '[[定位目标]] 定位目标', '```', ''].join('\r\n'));
+    const hit = await backlinksFor(join(root, '定位目标.md'), true);
+    const hash = [...Array(line.length).keys()].reduce((sum, at) => Math.imul(sum ^ line.charCodeAt(at), 16777619), 2166136261) >>> 0;
+    check('backlinks: same-line alias and embed have distinct UTF-16 columns and a full-line hash without BOM/CRLF',
+      hit.links.length === 2 && hit.links[0].line === 1 && hit.links[0].column === line.indexOf('[[') && hit.links[0].raw === '[[定位目标#要点|别名]]'
+      && hit.links[1].embed === true && hit.links[1].column === line.indexOf('![[') && hit.links.every((row) => row.lineHash === hash && row.text === line.trim()),
+      JSON.stringify(hit.links));
+    check('backlinks: a plain line counts once, retains its heading and ignores fenced code',
+      hit.unlinked.length === 1 && hit.unlinked[0].line === 4 && hit.unlinked[0].column === 0 && hit.unlinked[0].heading === '重复 标题',
+      JSON.stringify(hit.unlinked));
+    const exact = await backlinksFor(join(root, '旁支', '定位目标.markdown'));
+    const suffix = await backlinksFor(join(root, '外层', '旁支', '定位目标.md'));
+    check('backlinks: the explicit library path and the path beside the source each resolve to one note',
+      exact.links.length === 2 && exact.links.some((row) => row.name === '定位来源')
+      && suffix.links.length === 1 && suffix.links[0].name === '相对链接');
+    write('Unicode目标.md', '# target\n');
+    write('unicode.md', 'a\u0301 Unicode目标\n');
+    const unicode = await backlinksFor(join(root, 'Unicode目标.md'), true);
+    check('backlinks: a decomposed prefix keeps its original UTF-16 column after matching',
+      unicode.unlinked.length === 1 && unicode.unlinked[0].column === 3, JSON.stringify(unicode.unlinked));
+    write('双组目标.md', '# both groups');
+    write('双组来源.md', '[[双组目标]]\n'.repeat(200) + '双组目标\n'.repeat(201));
+    const plainOverflow = await backlinksFor(join(root, '双组目标.md'), true);
+    write('双组来源.md', '[[双组目标]]\n'.repeat(201) + '双组目标\n'.repeat(200));
+    const linkOverflow = await backlinksFor(join(root, '双组目标.md'), true);
+    check('backlinks: one group can exceed 200 while the other has exactly 200',
+      plainOverflow.links.length === 200 && plainOverflow.unlinked.length === 200 && !plainOverflow.linksMore && plainOverflow.unlinkedMore
+      && linkOverflow.links.length === 200 && linkOverflow.unlinked.length === 200 && linkOverflow.linksMore && !linkOverflow.unlinkedMore);
+  } finally {
+    await postJson(`${ROUTE}/config`, before);
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+{
+  const before = JSON.parse((await req(ROUTE + '/config')).text);
+  const root = mkdtempSync(join(tmpdir(), 'dr-backlink-scope-'));
+  const largeRoot = mkdtempSync(join(tmpdir(), 'dr-backlink-limit-'));
+  const entryRoot = mkdtempSync(join(tmpdir(), 'dr-backlink-entry-'));
+  try {
+    const target = join(root, '范围目标.md');
+    writeFileSync(target, '# target');
+    const prefix = '范围目标范围目标\n';
+    const link = '[[范围目标]]\n';
+    writeFileSync(join(root, 'units-exact.md'), prefix + '字'.repeat(65536 - prefix.length));
+    writeFileSync(join(root, 'units-over.md'), link + prefix + 'x'.repeat(65537 - link.length - prefix.length));
+    writeFileSync(join(root, 'bytes-exact.md'), link + 'x'.repeat(2 * 1024 * 1024 - Buffer.byteLength(link)));
+    writeFileSync(join(root, 'bytes-over.md'), link + 'x'.repeat(2 * 1024 * 1024));
+    const blockedFile = join(root, 'blocked-read.md');
+    const blockedDir = join(root, 'blocked-dir');
+    writeFileSync(blockedFile, link);
+    mkdirSync(blockedDir);
+    writeFileSync(join(blockedDir, 'hidden-by-error.md'), link);
+    const deep = join(root, 'a', 'b', 'c', 'd', 'e');
+    mkdirSync(join(deep, 'f'), { recursive: true });
+    writeFileSync(join(deep, 'depth6.md'), link);
+    const depth7 = join(deep, 'f', 'depth7.md');
+    writeFileSync(depth7, link);
+    const plain = join(root, 'target.txt');
+    writeFileSync(plain, 'plain text');
+    await postJson(ROUTE + '/config', { notesDir: root });
+    const deny = (path) => Object.assign(new Error('fixture permission denied at ' + path), { code: 'EACCES' });
+    const scoped = await withBacklinkFs({
+      readFile: (read) => async (path, ...args) => { if (path === blockedFile) throw deny(path); return read(path, ...args); },
+      readdir: (read) => async (path, ...args) => { if (path === blockedDir) throw deny(path); return read(path, ...args); },
+    }, () => backlinksFor(target));
+    check('backlinks scope: depth 6 counts, depth 7 does not, directory and note read failures are counted separately',
+      scoped.http === 200 && scoped.scanned === 4 && scoped.scope.depthLimit === 1 && scoped.scope.unreadableDirs === 1
+      && scoped.scope.unreadableFiles === 1 && scoped.links.some((row) => row.name === 'depth6')
+      && !scoped.links.some((row) => ['depth7', 'hidden-by-error', 'blocked-read'].includes(row.name)), JSON.stringify(scoped));
+    check('backlinks scope: 2 MiB exact counts for links, bigger files affect both groups, and the 64 Ki limit is in UTF-16 units',
+      scoped.scope.tooLarge === 1 && scoped.scope.plainTooLong === 2 && scoped.links.length === 3
+      && scoped.links.some((row) => row.name === 'units-over') && scoped.links.some((row) => row.name === 'bytes-exact')
+      && scoped.unlinked.length === 1 && scoped.unlinked[0].name === 'units-exact', JSON.stringify(scoped.scope));
+    const deepTarget = await backlinksFor(depth7);
+    const nonNote = await backlinksFor(plain);
+    const outside = await backlinksFor(md);
+    check('backlinks scope: notIndexed, notNote, and outside are distinct while old flags remain',
+      deepTarget.status === 'notIndexed' && deepTarget.outside === true && deepTarget.scope.depthLimit === 1
+      && nonNote.status === 'notNote' && nonNote.reason === 'not a note' && outside.status === 'outside' && outside.outside === true);
+    const failure = await withBacklinkFs({
+      readdir: (read) => async (path, ...args) => { if (path === root) throw deny(path); return read(path, ...args); },
+    }, () => backlinksFor(target, true));
+    check('backlinks scope: a failed root scan is a retryable 503 and its payload has no file paths',
+      failure.http === 503 && failure.status === 'indexError' && failure.ok === false && failure.links.length === 0
+      && failure.scope.unreadableDirs === 1 && !JSON.stringify(failure).includes(root), JSON.stringify(failure));
+    const retry = await backlinksFor(target);
+    check('backlinks scope: after an index error, a normal retry can rebuild within the TTL',
+      retry.http === 200 && retry.status === 'ok' && retry.scope.unreadableDirs === 0 && retry.scope.unreadableFiles === 0 && retry.links.length === 5);
+    writeFileSync(join(root, '甲.md'), '# short name');
+    writeFileSync(join(root, 'short-source.md'), '[[甲]]\n甲只是提及\n');
+    const short = await backlinksFor(join(root, '甲.md'), true);
+    check('backlinks scope: a one-unit name still gets links and skips only plain mentions',
+      short.links.length === 1 && short.unlinked.length === 0 && short.scope.shortName === true);
+    const oversizedTarget = await backlinksFor(join(root, 'bytes-over.md'));
+    const longTarget = await backlinksFor(join(root, 'bytes-exact.md'));
+    check('backlinks scope: excluded source counts do not include a large or long target itself',
+      oversizedTarget.status === 'ok' && oversizedTarget.scope.tooLarge === 0 && longTarget.scope.plainTooLong === 1);
+
+    const included = join(largeRoot, 'a-target.md');
+    writeFileSync(included, '# target\n');
+    writeFileSync(join(largeRoot, 'b-source.md'), '[[a-target]]\n');
+    for (let i = 0; i < 1998; i += 1) writeFileSync(join(largeRoot, 'm' + String(i).padStart(4, '0') + '.md'), 'filler');
+    await postJson(ROUTE + '/config', { notesDir: largeRoot });
+    const exact = await backlinksFor(included);
+    const excluded = join(largeRoot, 'zzz-target.md');
+    writeFileSync(excluded, '[[a-target]]\n');
+    const cap = await backlinksFor(included, true);
+    const notIndexed = await backlinksFor(excluded);
+    check('backlinks scope: exactly 2000 are covered and the 2001st differs from a covered target',
+      !exact.truncated && !exact.scope.noteLimit && exact.scanned === 1999 && cap.truncated && cap.scope.noteLimit
+      && !cap.scope.entryLimit && cap.scanned === 1999 && cap.links.length === 1 && notIndexed.status === 'notIndexed'
+      && notIndexed.scope.noteLimit && notIndexed.scanned === 0, JSON.stringify([exact.scope, cap.scope, notIndexed.scope]));
+
+    const entryTarget = join(entryRoot, 'a-target.md');
+    writeFileSync(entryTarget, '# target\n');
+    await postJson(ROUTE + '/config', { notesDir: entryRoot });
+    const simulateEntries = (count) => withBacklinkFs({
+      readdir: (read) => async (path, ...args) => {
+        const entries = await read(path, ...args);
+        if (path !== entryRoot) return entries;
+        return entries.concat(Array.from({ length: count - entries.length }, (_, i) => ({
+          name: 'z' + String(i).padStart(5, '0') + '.png',
+          isFile: () => true, isDirectory: () => false, isSymbolicLink: () => false,
+        })));
+      },
+    }, () => backlinksFor(entryTarget, true));
+    const entryExact = await simulateEntries(20000);
+    const entryOver = await simulateEntries(20001);
+    check('backlinks scope: a walk with over 20000 entries is distinguishable from the note cap',
+      !entryExact.truncated && !entryExact.scope.entryLimit && entryOver.truncated && entryOver.scope.entryLimit
+      && !entryOver.scope.noteLimit && entryOver.scanned === 0 && entryOver.links.length === 0);
+  } finally {
+    await postJson(ROUTE + '/config', before);
+    for (const fixture of [root, largeRoot, entryRoot]) rmSync(fixture, { recursive: true, force: true });
+  }
+}
+
+{
+  const before = JSON.parse((await req(ROUTE + '/config')).text);
+  const root = mkdtempSync(join(tmpdir(), 'dr-backlink-writes-'));
+  const outside = mkdtempSync(join(tmpdir(), 'dr-backlink-move-'));
+  try {
+    await postJson(ROUTE + '/config', { notesDir: root, noteToolEnabled: true, noteWriteConfirm: 'never' });
+    const target = join(root, '刷新目标.md');
+    const peer = join(root, '另一个目标.md');
+    const source = join(root, '来源.md');
+    const baseText = 'just a source\n';
+    const added = '外部编辑 [[刷新目标]]\n';
+    writeFileSync(target, '# target\n');
+    writeFileSync(peer, '# peer\n');
+    writeFileSync(source, baseText);
+    await backlinksFor(target);
+    writeFileSync(source, added);
+    const save = (baseContent, content) => postJson(ROUTE + '/save', { path: source, baseContent, content });
+    const conflict = await save(baseText, 'stale edit\n');
+    const cached = await backlinksFor(target);
+    check('backlinks invalidation: a rejected save keeps disk and cache untouched',
+      conflict.status === 409 && readFileSync(source, 'utf8') === added && cached.links.length === 0);
+    const failed = await withBacklinkFs({
+      rename: (rename) => (from, to) => {
+        if (to === source && basename(from).includes('.dsh-save-')) throw Object.assign(new Error('fixture disk full'), { code: 'ENOSPC' });
+        return rename(from, to);
+      },
+    }, () => save(added, 'failed write\n'));
+    check('backlinks invalidation: a failed atomic write stays a failure and preserves the cached snapshot',
+      failed.status === 507 && readFileSync(source, 'utf8') === added && (await backlinksFor(target)).links.length === 0);
+    const manual = await backlinksFor(target, true);
+    check('backlinks refresh: fresh=1 sees an outside edit even while the old index should still live',
+      manual.links.length === 1 && manual.links[0].text === added.trim());
+    const removed = await save(added, baseText);
+    check('backlinks invalidation: removing a link by saving is visible in the next ordinary request',
+      removed.status === 200 && (await backlinksFor(target)).links.length === 0);
+    const addedBySave = await save(baseText, '[[刷新目标]] from Reader\n');
+    check('backlinks invalidation: adding a link by saving is visible in the next ordinary request',
+      addedBySave.status === 200 && (await backlinksFor(target)).links[0]?.path === source);
+    await save('[[刷新目标]] from Reader\n', baseText);
+    await backlinksFor(target);
+
+    const note = registeredTools.findLast((item) => item.name === 'note');
+    const append = await note.execute({ action: 'append', path: '来源.md', content: '[[刷新目标]]' });
+    const backup = /\(原文件备份:(.+)\)$/u.exec(append)?.[1];
+    check('backlinks invalidation: Agent append refreshes the index after creating its pre-write backup',
+      append.startsWith('已追加到:') && backup && readFileSync(backup, 'utf8') === baseText && (await backlinksFor(target)).links.length === 1, append);
+    const replace = await note.execute({ action: 'replace', path: '来源.md', find: '[[刷新目标]]', replace: 'link removed' });
+    check('backlinks invalidation: Agent replace refreshes the index and the written text is present',
+      replace.startsWith('已替换 1 处:') && readFileSync(source, 'utf8').includes('link removed') && (await backlinksFor(target)).links.length === 0, replace);
+
+    const idle = await backlinksFor(target);
+    const created = await postJson(ROUTE + '/create', { dir: root, name: '新来源', type: 'md' });
+    let newSource = JSON.parse(created.text).path;
+    check('backlinks invalidation: create is visible without a forced rebuild', created.status === 200 && (await backlinksFor(target)).scanned === idle.scanned + 1);
+    await postJson(ROUTE + '/save', { path: newSource, baseContent: '', content: '[[刷新目标]]\n' });
+    const renamed = await postJson(ROUTE + '/rename', { path: newSource, name: '改名来源' });
+    newSource = JSON.parse(renamed.text).path;
+    check('backlinks invalidation: rename changes the source path immediately',
+      renamed.status === 200 && (await backlinksFor(target)).links[0]?.path === newSource);
+    const movedOut = await postJson(ROUTE + '/move', { path: newSource, to: outside });
+    check('backlinks invalidation: a move across the library boundary evicts the old source immediately',
+      movedOut.status === 200 && (await backlinksFor(target)).links.length === 0);
+    const into = join(root, '目标子目录');
+    mkdirSync(into);
+    const movedIn = await postJson(ROUTE + '/move', { path: JSON.parse(movedOut.text).path, to: into });
+    check('backlinks invalidation: a move into the library adds the new source immediately',
+      movedIn.status === 200 && (await backlinksFor(target)).links[0]?.path === JSON.parse(movedIn.text).path);
+    const deleted = await postJson(ROUTE + '/delete', { path: into, confirm: true });
+    check('backlinks invalidation: deleting a folder evicts its sources immediately',
+      deleted.status === 200 && (await backlinksFor(target)).links.length === 0);
+    const fileDeleted = await postJson(ROUTE + '/delete', { path: source });
+    check('backlinks invalidation: deleting a file evicts it even when its only effect is on scanned',
+      fileDeleted.status === 200 && (await backlinksFor(target)).scanned === 1);
+
+    const waitFor = (deferred) => Promise.race([deferred.promise.then(() => true), sleep(1000, false, { ref: false })]);
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    const peerProbe = Promise.withResolvers();
+    let walks = 0;
+    await withBacklinkFs({
+      readdir: (read) => async (path, ...args) => {
+        if (path === root && ++walks === 1) { entered.resolve(); await release.promise; }
+        return read(path, ...args);
+      },
+      lstat: (stat) => async (path, ...args) => {
+        const info = await stat(path, ...args);
+        if (path === peer) setImmediate(peerProbe.resolve);
+        return info;
+      },
+    }, async () => {
+      const a = backlinksFor(target, true);
+      const started = await waitFor(entered);
+      const b = backlinksFor(peer, true);
+      const joined = await waitFor(peerProbe);
+      release.resolve();
+      const responses = await Promise.all([a, b]);
+      check('backlinks refresh: concurrent fresh queries coalesce their walk',
+        started && joined && walks === 1 && responses.every((item) => item.http === 200), String(walks));
+    });
+
+    writeFileSync(source, baseText);
+    const readStarted = Promise.withResolvers();
+    const finishOld = Promise.withResolvers();
+    let hold = true;
+    await withBacklinkFs({
+      readFile: (read) => async (path, ...args) => {
+        const result = await read(path, ...args);
+        if (path === source && args[0] === 'utf8' && hold) {
+          hold = false;
+          readStarted.resolve();
+          await finishOld.promise;
+        }
+        return result;
+      },
+    }, async () => {
+      const previous = backlinksFor(target, true);
+      const entered = await waitFor(readStarted);
+      try {
+        const wrote = await save(baseText, added);
+        const latest = await backlinksFor(target);
+        finishOld.resolve();
+        await previous;
+        const after = await backlinksFor(target);
+        check('backlinks invalidation: a build started before a write cannot republish an old snapshot after the fresh answer',
+          entered && wrote.status === 200 && latest.links.length === 1 && after.links.length === 1 && after.links[0].text === added.trim());
+      } finally { finishOld.resolve(); }
+    });
+  } finally {
+    await postJson(ROUTE + '/config', before);
+    for (const fixture of [root, outside]) rmSync(fixture, { recursive: true, force: true });
+  }
+}
+
 
 // ---------- office documents (libreoffice-kit conversion) ----------
 writeFileSync(join(dir, 'deck.pptx'), Buffer.from('PK\x03\x04 fake deck'));

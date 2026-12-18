@@ -5444,6 +5444,120 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 			check('ai-ww: ⌘Z restores the pre-AI text through the WYSIWYG undo stack', q('.dr-ww-edit')?.value === 'para with TOKEN here', q('.dr-ww-edit')?.value);
 		}
 	}
+	// DR-01: keep the reply pending until the editor or the open path has changed.
+	const startPendingAi = async () => {
+		let reply;
+		routeHandlers.set('/ai', () => new Promise((resolve) => { reply = resolve; }));
+		await click(q('[data-doc-reader-ai-run]'));
+		if (!reply) throw new Error('AI request did not start');
+		return (text) => act(async () => { reply(respond(200, JSON.stringify({ ok: true, text }))); });
+	};
+	const tryAi = async (action) => {
+		const btn = q('[data-doc-reader-ai-' + action + ']');
+		if (btn && !btn.disabled) await click(btn);
+	};
+	const editText = (el, text, inputType = 'insertText') => act(async () => {
+		setArea.call(el, text);
+		el.dispatchEvent(new dom.window.InputEvent('input', { bubbles: true, inputType }));
+	});
+	const pressUndo = (el) => act(async () => {
+		el.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'z', metaKey: true, bubbles: true, cancelable: true }));
+	});
+	const resultAvailable = (expected) => q('[data-doc-reader-ai-result]')?.textContent === expected && !!q('[data-doc-reader-ai-copy]');
+	const writeUnavailable = () => ['insert', 'replace'].every((action) => {
+		const btn = q('[data-doc-reader-ai-' + action + ']');
+		return !btn || btn.disabled;
+	});
+	for (const wysiwyg of [false, true]) {
+		const mode = wysiwyg ? 'WYSIWYG' : 'source';
+		const original = '首句原文结尾';
+		const shifted = '新增' + original;
+		const reply = '补充';
+		const path = '/tmp/ai-insert-' + mode + '.md';
+		const otherPath = '/tmp/ai-insert-other-' + mode + '.md';
+		const liveArea = () => q(wysiwyg ? '.dr-ww-edit' : '.dr-editor');
+		const activateLine = async () => {
+			if (wysiwyg) {
+				await click(q('.dr-ww-block:not(.dr-ww-empty)'));
+				await act(async () => { await sleep(40); });
+			}
+		};
+		const openSelected = () => openAi(liveArea(), 2, 4);
+		const editOpenPath = async (file) => {
+			await typeIntoPath(file);
+			await click(btnByTitle('panel.editDocument'));
+			await activateLine();
+		};
+		const checkStale = (scenario, expected, draft) => check(
+			'DR-01 ' + mode + ': ' + scenario,
+			!!q('[data-doc-reader-ai-stale]') && writeUnavailable() && resultAvailable(expected) && liveArea()?.value === draft,
+			JSON.stringify({ draft: liveArea()?.value, result: q('[data-doc-reader-ai-result]')?.textContent })
+		);
+		const enterFreshScene = async (scene) => {
+			await freshScene('ai-insert-' + mode + '-' + scene, path, original, wysiwyg);
+			await activateLine();
+		};
+		await enterFreshScene('normal');
+		await openSelected();
+		let finishAi = await startPendingAi();
+		await finishAi(reply);
+		await tryAi('insert');
+		check('DR-01 ' + mode + ': unchanged selection gets the insertion immediately after it', liveArea()?.value === '首句原文补充结尾' && !q('[data-doc-reader-ai]'), JSON.stringify(liveArea()?.value));
+		await pressUndo(liveArea());
+		await act(async () => { await sleep(40); });
+		check('DR-01 ' + mode + ': one undo restores the pre-insert text', liveArea()?.value === original, JSON.stringify(liveArea()?.value));
+
+		await openSelected();
+		finishAi = await startPendingAi();
+		await editText(liveArea(), shifted);
+		await finishAi(reply);
+		await tryAi('insert');
+		checkStale('prefix edit during generation keeps the shifted draft and makes the result copy-only', reply, shifted);
+
+		await enterFreshScene('undo');
+		await openSelected();
+		finishAi = await startPendingAi();
+		await editText(liveArea(), shifted);
+		// jsdom has no native textarea undo. Replay its historyUndo input for the
+		// source editor and use the editor's own Cmd+Z handler in WYSIWYG.
+		if (wysiwyg) await pressUndo(liveArea());
+		else await editText(liveArea(), original, 'historyUndo');
+		await act(async () => { await sleep(40); });
+		check('DR-01 ' + mode + ': undo during generation returns to identical text', liveArea()?.value === original, JSON.stringify(liveArea()?.value));
+		await finishAi(reply);
+		await tryAi('insert');
+		checkStale('undo to identical text still invalidates the original revision', reply, original);
+		await enterFreshScene('switch');
+		await openSelected();
+		finishAi = await startPendingAi();
+		files.set(otherPath, { status: 200, body: original });
+		await editOpenPath(otherPath);
+		await finishAi(reply);
+		await tryAi('insert');
+		checkStale('a different file with identical text cannot receive the insertion', reply, original);
+		await editOpenPath(path);
+		await tryAi('replace');
+		checkStale('coming back to the same path leaves the old editing session expired', reply, original);
+		const nav = dom.window.navigator;
+		const savedClipboard = nav.clipboard;
+		let copied = '';
+		try {
+			nav.clipboard = { writeText: async (text) => { copied = text; } };
+			await tryAi('copy');
+		} finally { nav.clipboard = savedClipboard; }
+		check('DR-01 ' + mode + ': the expired result can actually be copied', copied === reply && liveArea()?.value === original, JSON.stringify(copied));
+
+		await enterFreshScene('superseded');
+		await openSelected();
+		finishAi = await startPendingAi();
+		await openAi(liveArea(), 0, 2); // supersede the dialog with a fresh selection
+		await finishAi(reply);
+		check('DR-01 ' + mode + ': a late reply from the previous selection cannot populate a new dialog',
+			q('[data-doc-reader-ai-source]')?.textContent === '首句' && !q('[data-doc-reader-ai-result]')?.textContent && writeUnavailable());
+		if (q('[data-doc-reader-ai]')) await closeDialog();
+		files.delete(path);
+		files.delete(otherPath);
+	}
 	routeHandlers.delete('/ai');
 	routeHandlers.delete('/translate-models');
 	routeHandlers.delete('/save');
@@ -7773,6 +7887,288 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 	const title = () => rootEl.querySelector('.dr-rename-name')?.textContent;
 	const count = () => rootEl.querySelector('.dr-viewbar .dr-count')?.textContent;
 
+	// ---------- FIX-01. Renumbering around fenced code ----------
+	{
+		const path = '/tmp/qw.md';
+		saveHandler = (request) => {
+			const file = files.get(path);
+			if (request.path !== path || file?.body !== request.baseContent) {
+				return respond(409, JSON.stringify({ error: 'Fixture baseline changed' }));
+			}
+			files.set(path, { ...file, body: request.content });
+			return respond(200, JSON.stringify({ ok: true }));
+		};
+		try {
+			for (const fence of ['反引号', '波浪号']) {
+				const fixture = fs.readFileSync(new URL('../test-files/拖动排序/围栏-' + fence + '.md', import.meta.url), 'utf8');
+				for (const bothSides of [true, false]) {
+					const body = bothSides ? fixture : fixture.replace('4.\t丁', '2.\t丁');
+					const expected = fixture.replace('3.\t乙', '2.\t乙').replace('4.\t丁', '2.\t丁');
+					const tag = 'FIX-01 ' + fence + (bothSides ? ' both lists' : ' first list only');
+					await scene(body, true); // load markdown-it and its list token maps before testing the pure planner
+					const plan = pureSeam.wwRenumberPlan(body);
+					const renumbered = plan && body.slice(0, plan.start) + plan.text + body.slice(plan.end);
+					check(tag + ': the plan changes only list numbers', renumbered === expected, JSON.stringify(renumbered));
+
+					const item = [...rootEl.querySelectorAll('article.dr-ww li[data-ww-unit]')].find((li) => li.textContent.trim() === '乙');
+					if (item) {
+						await clickEl(item);
+						await act(async () => { await sleep(30); });
+					}
+					const editor = area();
+					if (editor) {
+						editor.setSelectionRange(editor.value.length, editor.value.length);
+						await fire(editor, KEY('Enter'));
+					}
+					const expectedAfterEnter = expected.replace('2.\t乙\n', '2.\t乙\n3. \n');
+					const sent = editor ? await saveNow() : null;
+					check(tag + ': list Enter saves intact code and the numbered item', sent === expectedAfterEnter && files.get(path)?.body === expectedAfterEnter, JSON.stringify(sent));
+
+					await act(async () => { root.render(React.createElement('div')); });
+					cleanSession();
+					localStorage.setItem('dsh-doc-reader:settings', JSON.stringify({ mdWysiwyg: false }));
+					await remount('fix01-reopen-' + fence + '-' + bothSides);
+					await typeIntoPath(path); // read the simulated disk again, with drafts cleared
+					await enterEdit();
+					check(tag + ': reopening the saved note exposes the same full source', src()?.value === expectedAfterEnter, JSON.stringify(src()?.value));
+					await leaveEdit();
+				}
+			}
+		} finally {
+			saveHandler = null;
+			await act(async () => { root.render(React.createElement('div')); });
+			cleanSession();
+			files.delete(path);
+		}
+	}
+
+	// ---------- DR-22–33. Inline move controls commit through the current editor ----------
+	{
+		const path = '/tmp/qw.md';
+		const sample = fs.readFileSync(new URL('../test-files/拖动排序/段落对照.md', import.meta.url), 'utf8');
+		const moveGrip = () => rootEl.querySelector('button[data-ww-grip]');
+		const moveOption = (key) => rootEl.querySelector('[data-ww-move="' + key + '"]');
+		const moveUnit = (index) => rootEl.querySelector('article.dr-ww [data-ww-unit="' + index + '"]');
+		const originalBox = dom.window.Element.prototype.getBoundingClientRect;
+		const originalHitTest = Object.getOwnPropertyDescriptor(document, 'elementFromPoint');
+		// Rendered row coordinates in jsdom, whose built-in boxes have no size. Keep
+		// each row different from its neighbours and separated by a measurable gap.
+		const geometry = (index) => new dom.window.DOMRect(80, 72 + index * 36, 360, 30);
+		dom.window.Element.prototype.getBoundingClientRect = function () {
+			if (this.matches('article.dr-ww [data-ww-unit]')) return geometry(Number(this.dataset.wwUnit));
+			if (this.matches('.dr-scroll, .dr-ww-mover, article.dr-ww')) return new dom.window.DOMRect(0, 0, 560, 420);
+			return originalBox.call(this);
+		};
+		Object.defineProperty(document, 'elementFromPoint', { configurable: true, value: (x, y) => {
+			for (const node of rootEl.querySelectorAll('article.dr-ww [data-ww-unit]')) {
+				const r = node.getBoundingClientRect();
+				if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) return node;
+			}
+			return null;
+		} });
+		const pointer = (node, type, x, y, buttons = 0) => act(async () => {
+			if (!node) return;
+			const event = new dom.window.MouseEvent(type, { bubbles: true, cancelable: true, clientX: x, clientY: y, buttons });
+			Object.defineProperty(event, 'pointerId', { value: 1 });
+			node.dispatchEvent(event);
+		});
+		const exposeGrip = async (index) => {
+			const rect = geometry(index);
+			await pointer(moveUnit(index), 'pointermove', rect.left + 12, rect.top + 8);
+			return moveGrip();
+		};
+		const choose = async (option) => {
+			const btn = moveOption(option);
+			if (btn && !btn.disabled) await clickBtn(btn);
+		};
+		const openGrip = async (index) => {
+			const btn = index === undefined ? moveGrip() : await exposeGrip(index);
+			if (btn) await clickBtn(btn);
+		};
+		const dropRule = () => rootEl.querySelector('[data-ww-drop]');
+		const draggedBeforeFirst = '戊段\n\n甲行\n乙行\n丙行\n\n丁段\n';
+		const originalRows = '甲行|乙行|丙行|丁段|戊段';
+		try {
+			await scene(sample, true);
+			const grip = await exposeGrip(1);
+			check('DR-23: hovering the second source line exposes the paragraph handle with line numbers off',
+				grip?.dataset.wwGrip === '1' && grip.dataset.mode === 'block' && !rootEl.querySelector('[data-ww-gutter]'));
+			await openGrip();
+			check('DR-27: the menu has block and line choices and moves keyboard focus inside',
+				moveOption('block')?.getAttribute('aria-pressed') === 'true' && !!moveOption('line') && !!document.activeElement?.dataset.wwMove);
+			await choose('down');
+			const movedBlock = '丁段\n\n甲行\n乙行\n丙行\n\n戊段\n';
+			const keepsFocus = !area() && document.activeElement === moveGrip();
+			const savedBlock = await saveNow();
+			check('DR-27: a menu action moves the entire paragraph without opening an idle editor',
+				keepsFocus && savedBlock === movedBlock, JSON.stringify([keepsFocus, savedBlock]));
+			await fire(moveGrip() ?? rootEl, KEY('z', { metaKey: true }));
+			check('DR-28: one undo restores all three source lines to their original paragraph', (await saveNow()) === sample);
+
+			await scene(sample, true);
+			await clickRow('乙行');
+			area()?.setSelectionRange(1, 1);
+			await openGrip(1);
+			await choose('line');
+			check('DR-26: switching to line mode narrows the grip range', moveGrip()?.dataset.mode === 'line');
+			await openGrip();
+			await choose('down');
+			const caretFollows = area()?.value === '乙行' && area().selectionStart === 1;
+			const savedLine = await saveNow();
+			check('DR-26: a line move stays within its paragraph and keeps the relative caret',
+				caretFollows && savedLine === '甲行\n丙行\n乙行\n\n丁段\n\n戊段\n',
+				JSON.stringify([caretFollows, savedLine]));
+
+			await scene(sample, true);
+			const press = async () => {
+				const btn = await exposeGrip(4);
+				const start = geometry(4);
+				await pointer(btn, 'pointerdown', start.left - 8, start.top + 9, 1);
+				return btn;
+			};
+			const topTarget = geometry(0);
+			let dragButton = await press();
+			await pointer(dragButton, 'pointermove', geometry(4).left - 6, geometry(4).top + 9, 1);
+			check('DR-23: motion below the drag threshold creates no insertion line', !dropRule());
+			await pointer(dragButton, 'pointermove', topTarget.left + 10, topTarget.top + 3, 1);
+			check('DR-23: a valid pointer gesture previews the insertion without marking the note dirty',
+				!!dropRule() && btnByTitle('panel.save')?.disabled === true && rows() === originalRows);
+			await fire(dragButton ?? rootEl, KEY('Escape'));
+			await pointer(dragButton, 'pointerup', topTarget.left + 10, topTarget.top + 3);
+			check('DR-24: Escape clears the preview and releasing afterward leaves the original untouched',
+				!dropRule() && btnByTitle('panel.save')?.disabled === true && rows() === originalRows);
+
+			for (const target of [{ x: -10, y: topTarget.top + 3, label: 'outside the reader' }, {
+				x: geometry(3).left + 10, y: geometry(3).bottom - 2, label: 'at the original boundary',
+			}]) {
+				dragButton = await press();
+				await pointer(dragButton, 'pointermove', target.x, target.y, 1);
+				const showedInvalidRule = !!dropRule();
+				await pointer(dragButton, 'pointerup', target.x, target.y);
+				check('DR-25: releasing ' + target.label + ' leaves the draft clean and the source intact',
+					!showedInvalidRule && !dropRule() && btnByTitle('panel.save')?.disabled === true && rows() === originalRows);
+			}
+
+			dragButton = await press();
+			await pointer(dragButton, 'pointermove', topTarget.left + 10, topTarget.top + 3, 1);
+			await pointer(dragButton, 'pointerup', topTarget.left + 10, topTarget.top + 3);
+			check('DR-25: releasing a bottom-to-top drag commits just the block move',
+				!dropRule() && !area() && (await saveNow()) === draggedBeforeFirst, JSON.stringify(saved?.content));
+			await fire(rootEl, KEY('z', { metaKey: true }));
+			await fire(rootEl, KEY('z', { metaKey: true, shiftKey: true }));
+			check('DR-28: redo reproduces the same block order', rows() === '戊段|甲行|乙行|丙行|丁段', rows());
+
+			await scene(sample, true);
+			await clickRow('乙行');
+			const now = Date.now;
+			const editTime = now();
+			const history = [];
+			try {
+				Date.now = () => editTime; // exercise the undo coalescing window even when CI is busy
+				if (area()) await typeIn(area(), '乙行先改');
+				await openGrip(1);
+				await choose('down');
+				if (area()) await typeIn(area(), '乙行后改');
+				history.push(rows());
+				for (let step = 0; step < 3; step += 1) {
+					await fire(area() ?? rootEl, KEY('z', { metaKey: true }));
+					history.push(rows());
+				}
+			} finally { Date.now = now; }
+			check('DR-28: typing before and after movement makes three independent undo steps',
+				history.slice(0, 3).join('\n') === ['丁段|甲行|[乙行后改]|丙行|戊段', '丁段|甲行|[乙行先改]|丙行|戊段', '甲行|[乙行先改]|丙行|丁段|戊段'].join('\n')
+				&& history[3]?.replace(/[\[\]]/g, '') === originalRows,
+				JSON.stringify(history));
+
+			await scene(sample, true);
+			await clickRow('乙行');
+			dragButton = await press();
+			await pointer(dragButton, 'pointermove', topTarget.left + 10, topTarget.top + 3, 1);
+			if (area()) await typeIn(area(), '乙行有新内容');
+			await pointer(dragButton, 'pointerup', topTarget.left + 10, topTarget.top + 3);
+			check('DR-29: a newer draft cancels a pending move and saves only the input',
+				!dropRule() && (await saveNow()) === sample.replace('乙行', '乙行有新内容'), JSON.stringify(saved?.content));
+
+			await scene(sample, true);
+			dragButton = await press();
+			await pointer(dragButton, 'pointermove', topTarget.left + 10, topTarget.top + 3, 1);
+			const other = '/tmp/body-move-other.md';
+			await openFile(other, '另一篇');
+			await enterEdit();
+			await pointer(dragButton, 'pointerup', topTarget.left + 10, topTarget.top + 3);
+			const otherUntouched = !dropRule() && rows() === '另一篇' && btnByTitle('panel.save')?.disabled === true;
+			await typeIntoPath(path);
+			await enterEdit();
+			check('DR-29: switching while a move is pending leaves both document drafts untouched',
+				otherUntouched && rows() === originalRows && btnByTitle('panel.save')?.disabled === true, rows());
+			files.delete(other);
+
+			const tasks = '3. [ ] 例会\n4. [ ] 周报\n   - [x] 校对数字\n   - [ ] 补图\n5. [ ] 复盘\n';
+			await scene(tasks, true);
+			await openGrip(1);
+			await choose('up');
+			check('DR-30: moving a sibling task carries the checked and unchecked children and keeps the list start',
+				(await saveNow()) === '3. [ ] 周报\n   - [x] 校对数字\n   - [ ] 补图\n4. [ ] 例会\n5. [ ] 复盘\n', JSON.stringify(saved?.content));
+
+			await scene(tasks, true);
+			const childGrip = await exposeGrip(2);
+			const childBox = geometry(2);
+			await pointer(childGrip, 'pointerdown', childBox.left - 8, childBox.top + 9, 1);
+			await pointer(childGrip, 'pointermove', topTarget.left + 10, topTarget.top + 3, 1);
+			const outsideParentInvalid = !dropRule();
+			await pointer(childGrip, 'pointerup', topTarget.left + 10, topTarget.top + 3);
+			check('DR-30: dragging a child to another level is refused with a clean draft',
+				outsideParentInvalid && btnByTitle('panel.save')?.disabled === true);
+			await openGrip(2);
+			await choose('down');
+			check('DR-30: moving a child within its own sibling list keeps the parent and checkbox states',
+				(await saveNow()) === '3. [ ] 例会\n4. [ ] 周报\n   - [ ] 补图\n   - [x] 校对数字\n5. [ ] 复盘\n', JSON.stringify(saved?.content));
+
+			await scene('引言\n\n- 一\n- 二\n\n结尾\n', true);
+			await openGrip(1);
+			await choose('list');
+			check('DR-32: the first item can select the whole list', moveGrip()?.dataset.mode === 'list');
+			await openGrip();
+			await choose('down');
+			check('DR-32: the whole-list action moves both items as one block',
+				(await saveNow()) === '引言\n\n结尾\n\n- 一\n- 二\n', JSON.stringify(saved?.content));
+
+			await scene(sample, true);
+			const priorAi = routeHandlers.get('/ai');
+			try {
+				let answer;
+				routeHandlers.set('/ai', () => new Promise((resolve) => { answer = resolve; }));
+				await clickRow('乙行');
+				area()?.setSelectionRange(0, 2);
+				await act(async () => { document.dispatchEvent(new dom.window.Event('selectionchange')); });
+				await act(async () => { await sleep(230); });
+				const ai = rootEl.querySelector('[data-selbar-action="ai"]');
+				if (ai) await clickBtn(ai);
+				const run = rootEl.querySelector('[data-doc-reader-ai-run]');
+				if (run) await clickBtn(run);
+				await openGrip(1);
+				await choose('down');
+				await act(async () => { answer?.(respond(200, JSON.stringify({ ok: true, text: '迟到的结果' }))); });
+				check('DR-29: an AI result for a draft superseded by a move remains copyable with both write actions gone',
+					rows() === '丁段|甲行|[乙行]|丙行|戊段'
+					&& rootEl.querySelector('[data-doc-reader-ai-result]')?.textContent === '迟到的结果'
+					&& !!rootEl.querySelector('button[data-doc-reader-ai-copy]:not(:disabled)')
+					&& !rootEl.querySelector('[data-doc-reader-ai-insert], [data-doc-reader-ai-replace]'),
+					JSON.stringify([rows(), rootEl.querySelector('[data-doc-reader-ai-result]')?.textContent]));
+			} finally {
+				if (priorAi) routeHandlers.set('/ai', priorAi);
+				else routeHandlers.delete('/ai');
+			}
+		} finally {
+			dom.window.Element.prototype.getBoundingClientRect = originalBox;
+			if (originalHitTest) Object.defineProperty(document, 'elementFromPoint', originalHitTest);
+			else delete document.elementFromPoint;
+			await act(async () => { root.render(React.createElement('div')); });
+			cleanSession();
+			files.delete(path);
+		}
+	}
+
 	// ---------- A. the WYSIWYG editor and readable line length are the defaults ----------
 	localStorage.removeItem('dsh-doc-reader:settings');
 	cleanSession();
@@ -8976,6 +9372,15 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 				await act(async () => { await sleep(80); });
 				check('V-wiki: an unknown note is reported and nothing opens', title() === 'qw-ghost.md' && rootEl.querySelector('.dr-status')?.textContent.includes('panel.wikiNotFound'), JSON.stringify([title(), rootEl.querySelector('.dr-status')?.textContent]));
 			}
+			// DR-14: the saved article is a new DOM node when the editor closes.
+			await scene('Summary', false);
+			await typeIn(src(), 'Summary\n\n[[Other#Part Two]]');
+			const stored = await saveNow();
+			await leaveEdit();
+			const beforeResolve = resolved.length;
+			await act(async () => { rootEl.querySelector('article.dr-md a.dr-wiki')?.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true })); });
+			await act(async () => { await sleep(100); });
+			check('DR-14: a manually added wikilink works immediately after save and exit', stored?.includes('[[Other#Part Two]]') && resolved.length === beforeResolve + 1 && title() === 'Other.md', title());
 			// the WYSIWYG rows
 			await scene('see [[Other]] here', true);
 			{
@@ -9277,11 +9682,12 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 		let blAnswer = { mode: 'ok', links: [], unlinked: [] }; // ok | hold | 503 | reject
 		const blPending = [];
 		routeHandlers.set('/backlinks', async (url, opts) => {
-			blCalls.push({ path: decodeURIComponent(url.split('path=')[1] ?? ''), signal: opts.signal });
+			const params = new URL(url, 'http://localhost/').searchParams;
+			blCalls.push({ path: params.get('path'), fresh: params.get('fresh') === '1', signal: opts.signal });
 			if (blAnswer.mode === 'hold') return new Promise((resolve) => { blPending.push(resolve); });
 			if (blAnswer.mode === '503') return respond(503, JSON.stringify({ error: '笔记索引失败:boom' }));
 			if (blAnswer.mode === 'reject') throw new TypeError('Failed to fetch');
-			return respond(200, JSON.stringify({ ok: true, links: blAnswer.links, unlinked: blAnswer.unlinked }));
+			return respond(200, JSON.stringify({ ok: true, ...blAnswer }));
 		});
 		const block = () => rootEl.querySelector('[data-doc-reader-backlinks]');
 		const rows = () => [...rootEl.querySelectorAll('[data-doc-reader-backlinks-list] [data-doc-reader-backlink]')];
@@ -9330,6 +9736,110 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 		blAnswer = { mode: 'reject' };
 		await stage('down.md', '# Down\n\nd\n');
 		check('backlinks: a failed request is the same one line', block()?.getAttribute('data-doc-reader-backlinks') === 'error' && rows().length === 0, block()?.textContent);
+		// DR-02..11: exercise the real sidebar, including legacy and malformed responses.
+		const clickBL = async (el) => { await act(async () => { el.click(); }); await act(async () => { await sleep(20); }); };
+		const refresh = () => block().querySelector('[data-bl-refresh]');
+		const toggleBL = () => block().querySelector('[data-doc-reader-backlinks-unlinked-toggle]');
+		const moreBL = (group) => block().querySelector('[data-bl-more="' + group + '"]');
+		const sample = (n, plain = false) => Array.from({ length: Math.min(200, n) }, (_, i) => ({
+			path: root0 + '/记录' + (i + 1) + '.md', name: '记录' + (i + 1), line: 5,
+			text: plain ? '本周 week 计划' : '参见 [[week]]', ...(plain ? {} : { raw: '[[week]]', column: 3, heading: '周 计划' }),
+		}));
+		const answerBL = (a, b) => ({ mode: 'ok', links: sample(a), unlinked: sample(b, true), linksMore: a > 200, unlinkedMore: b > 200, ignored: 'future' });
+		for (const n of [0, 49, 50, 51, 199, 200, 201]) {
+			blAnswer = answerBL(n, n);
+			await stage('bounds' + n + '.md', '# 计数');
+			check('DR-05 first batch and reset ' + n, rows().length === Math.min(n, 50) && !unlinkedRows().length && !!moreBL('links') === (n > 50));
+			if (!n) continue;
+			const calls = blCalls.length;
+			await clickBL(toggleBL());
+			const sizes = [rows().length];
+			while (moreBL('links') && sizes.length < 5) { await clickBL(moreBL('links')); sizes.push(rows().length); }
+			const expected = Math.min(n, 200);
+			check('DR-05 independent linked batches ' + n, sizes.every((size, i) => size === Math.min(expected, (i + 1) * 50)) && new Set(rows().map((r) => r.dataset.docReaderBacklink)).size === expected && unlinkedRows().length === Math.min(50, n), sizes.join());
+			for (let i = 0; i < 3 && moreBL('unlinked'); i++) await clickBL(moreBL('unlinked'));
+			check('DR-05 all rows accessible once without refetch ' + n, new Set(unlinkedRows().map((r) => r.dataset.docReaderBacklink)).size === expected && blCalls.length === calls && !moreBL('links') && !moreBL('unlinked') && block().textContent.includes('panel.blOverflow') === (n > 200));
+		}
+		blAnswer = { mode: 'ok', links: sample(200), unlinked: [] };
+		await clickBL(refresh());
+		check('DR-05 legacy cap is not an exact total', block().textContent.includes('panel.blLegacy') && block().textContent.includes('≥200'));
+		blAnswer = answerBL(200, 201);
+		await clickBL(refresh());
+		check('DR-07 only mentions overflow', (block().textContent.match(/panel.blOverflow/g) || []).length === 1 && toggleBL().textContent.includes('≥200'));
+		blAnswer = { ...answerBL(2, 1), scope: { plainTooLong: 1 } };
+		await clickBL(refresh());
+		check('DR-06 ordinary mention scope alone is limited', block().textContent.includes('panel.bl_plainTooLong') && !block().textContent.includes('≥2') && toggleBL().textContent.includes('≥1'));
+		blAnswer = { ...answerBL(0, 0), truncated: true };
+		await clickBL(refresh());
+		check('DR-06 legacy truncated empty', block().textContent.includes('panel.blEmptyPartial') && !block().textContent.includes('panel.backlinksEmpty'));
+		for (const reason of ['noteLimit','entryLimit','depthLimit','unreadableDirs','unreadableFiles','tooLarge','shortName']) {
+			blAnswer = { ...answerBL(0, 0), scope: { [reason]: 1 } };
+			await clickBL(refresh());
+			check('DR-06 explains ' + reason, block().textContent.includes('panel.bl_' + reason) && block().textContent.includes('panel.blEmptyPartial'));
+		}
+		for (const status of ['notIndexed', 'notNote', 'outside', 'indexError']) {
+			blAnswer = { ...answerBL(0, 0), status };
+			await clickBL(refresh());
+			check('DR-06 not a zero ' + status, block().textContent.includes(status === 'indexError' ? 'panel.backlinksUnavailable' : 'panel.bl_' + status) && !block().textContent.includes('panel.backlinksEmpty'));
+		}
+		blAnswer = answerBL(51, 51);
+		await clickBL(refresh());
+		blAnswer = { mode: '503' };
+		await clickBL(refresh());
+		check('DR-09 failed refresh labels last snapshot', rows().length === 50 && block().textContent.includes('panel.blPrevious') && refresh().textContent.includes('panel.retry'));
+		blAnswer = { mode: 'hold' };
+		await clickBL(refresh());
+		const once = blCalls.length;
+		await clickBL(refresh());
+		check('DR-09 retry forces a fresh request and blocks double submit', refresh().disabled && blCalls.at(-1).fresh && blCalls.length === once && blPending.length === 1);
+		blAnswer = answerBL(1, 0);
+		await stage('switch.md', '# Other');
+		await stage('bounds201.md', '# A again');
+		await act(async () => { blPending.shift()(respond(200, JSON.stringify(answerBL(8, 0)))); await sleep(20); });
+		check('DR-09 A-B-A ignores delayed answer even if fetch ignores abort', rows().length === 1 && blCalls[once - 1].signal.aborted);
+		const prior = blCalls.length;
+		blAnswer = answerBL(51, 51);
+		await act(async () => {
+			window.dispatchEvent(new dom.window.Event('focus'));
+			document.dispatchEvent(new dom.window.Event('visibilitychange'));
+			await sleep(360);
+		});
+		check('DR-09 foreground signals coalesce', blCalls.length === prior + 1 && blCalls.at(-1).fresh && rows().length === 50);
+		const keys = Object.keys(registeredLocales.en).filter((k) => k.startsWith('panel.bl'));
+		check('DR-06 all backlink keys translated', keys.length >= 22 && ['zh','zh-tw','en'].every((lang) => keys.every((k) => registeredLocales[lang][k])));
+		const realBefore = globalThis.__DR_REAL_RENDER__;
+		globalThis.__DR_REAL_RENDER__ = true;
+		const sourcePath = blAnswer.links[50].path;
+		const md = '## 周 计划\n\n同名标题\n\n参见 [[week]]\n';
+		files.set(sourcePath, { status: 200, body: '## 周 计划\n\n错的段落\n\n' + md });
+		const back = () => rootEl.querySelector('[data-bl-return]');
+		const hit = () => rootEl.querySelector('article [data-dr-mention]');
+		const lost = () => rootEl.querySelector('[data-bl-lost]');
+		await clickBL(moreBL('links'));
+		await clickBL(toggleBL());
+		await clickBL(moreBL('unlinked'));
+		rootEl.querySelector('.dr-stage .dr-scroll').scrollTop = 417;
+		await clickBL(rows()[50]);
+		check('DR-10 unique moved line under duplicate headings with spaces', !!back() && hit()?.textContent.includes('参见') && !lost(), rootEl.querySelector('article')?.innerHTML.slice(0, 400));
+		await clickBL(back());
+		check('DR-11 return to row 51, viewport and both batches', rows().length === 51 && unlinkedRows().length === 51 && document.activeElement === rows()[50] && !back() && rootEl.querySelector('.dr-stage .dr-scroll').scrollTop === 417);
+		files.set(sourcePath, { status: 200, body: '第一行\n'.repeat(3500) + '\n本周 week 计划' });
+		await clickBL(unlinkedRows()[50]);
+		check('DR-10 no heading, delayed long plain mention', hit()?.textContent.includes('week') && !lost());
+		blAnswer = answerBL(1, 0);
+		await clickBL(back());
+		check('DR-11 removed item focuses list head and explains change', block().textContent.includes('panel.blChanged') && document.activeElement === block() && !back());
+		const src = blAnswer.links[0].path;
+		files.set(src, { status: 200, body: '## 周 计划\n\n参见 [[week]]\n\n已修改\n\n参见 [[week]]' });
+		await clickBL(rows()[0]);
+		check('DR-10 ambiguous changed source never jumps to a namesake', !hit() && !!lost());
+		await clickBL(lost().querySelector('button'));
+		check('DR-10 search remains available', document.activeElement === searchInput());
+		await clickBL(back());
+		files.delete(src);
+		await clickBL(rows()[0]);
+		check('DR-10 missing source leaves original list in place', !back() && rows().length === 1 && rootEl.querySelector('.dr-path').value.endsWith('/bounds201.md'));
+		globalThis.__DR_REAL_RENDER__ = realBefore;
 		const beforeOutside = blCalls.length;
 		files.set('/tmp/bl-other.md', { status: 200, body: '# Other\n\noutside\n' });
 		await openFile('/tmp/bl-other.md', '# Other\n\noutside\n');
@@ -11922,8 +12432,8 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 			const ms = Date.now() - t0;
 			// jsdom's own child-list operations are O(n) each (a browser's are O(1)): the same clear and re-run takes 32 ms in Chromium. The bar is relative to the
 			// first run on the same machine (6x, floor 8 s): a normalize-per-mark regression is tens of times slower than the first run anywhere (25 s for 4518
-			// marks before the fix), while a slow shared CI runner only shifts both timings together — a flat 8 s bar failed on GitHub Actions at 8020 ms (v2.0.0)
-			check('BE-search-clear: a text chunk holding thousands of marks is cleared and re-run — one mutation per parent (it was 25 s for 4518: a normalize per mark; jsdom is slow by nature, Chromium does it in 32 ms)', marks >= 1000 && ms < Math.max(8000, 6 * firstRunMs), `${marks} marks, ${ms}ms`);
+			// marks before the fix), while a slow shared CI runner only shifts both timings together — a flat 8 s bar failed on GitHub Actions at 8020 ms (v2.0.0) — the 8 s floor itself was then missed on the same runner at 8508 ms (v2.2.0, twice), so the floor is 15 s: still far below the 25 s a normalize-per-mark regression costs, and the 6x line does the real guarding
+			check('BE-search-clear: a text chunk holding thousands of marks is cleared and re-run — one mutation per parent (it was 25 s for 4518: a normalize per mark; jsdom is slow by nature, Chromium does it in 32 ms)', marks >= 1000 && ms < Math.max(15000, 6 * firstRunMs), `${marks} marks, ${ms}ms`);
 			await setInput(search, '');
 			await act(async () => { await sleep(20); });
 			await fire(search, KEY('Enter'));

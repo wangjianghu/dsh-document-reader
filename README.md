@@ -6,6 +6,32 @@ DSH 文档阅读器：在独立面板里读 PDF、Office、EPUB 和 Markdown，�
 
 [中文说明](#中文说明) · [2.0.2 修复](#fixes-in-202--202-修复) · [2.0.0 主要更新](#whats-new-in-200--200-主要更新)
 
+## 拖动笔记内容 · Reorder a note
+
+在 Markdown 所见即所得编辑器里，把指针移到正文上，用左侧六点手柄拖动。浅色区域标出将一起移动的内容，横线标出松手后的插入位置。拖动正文仍然用于选字。
+
+- 默认移动整段。点击手柄选择「按行拖动」，可在同一段里调整源文本行的顺序。窗口自动折行不会拆开一句话。单行段落仍按整段移动。
+- 任务和列表项会带上续行与子项，可在同一父项下排序。要搬动整个列表，点击首项手柄选择「移动整个列表」。引用、表格、代码块和独立图片也可整块移动。标题、文首属性和脚注定义受保护。
+- 拖动时按 Esc 取消。点击手柄可选「上移」「下移」。一次撤销恢复原顺序。修改进入当前草稿，按原设置手动或自动保存。此版本还修复了跨代码块重排列表编号时误改代码正文的问题。
+
+In the Markdown WYSIWYG editor, drag the six-dot handle on the left. The highlight shows what moves and the line marks where it will land. Click the handle to switch between paragraphs and source lines within one paragraph, or choose Move up or Move down. Wrapping a long line does not split it.
+
+List items move among siblings with their continuation lines and children. Use the first item’s menu to move the entire list. Quotes, tables, fenced code and standalone images move as complete blocks. Headings, front matter and footnote definitions stay protected. Escape cancels a drag. Undo once to restore the previous order. Your usual save settings apply.
+
+## 从总结回到原文 · Trace a summary to its source
+
+在 DSH 里配置好模型，打开 Markdown 笔记，选中原句并引用到对话。如果提示已复制，粘贴到输入框。回答完成后点「存为笔记」，再点一次打开，手动补上 `[[来源#要点]]`。保存回答不会自动记录原文位置或 PDF 页码。
+
+在编辑态选中文字，AI 改写可以**替换选段、插在选段后或复制**。一次撤销即可恢复。生成期间改动草稿或切换文件，旧结果只供复制。磁盘文件与草稿冲突时才会出现合并选项。
+
+打开「来源」，在反向链接里点「总结」即可定位提及段落，再点「返回反向链接」继续阅读。反链按链接计，未链接的提及按行计。每组每次显示 50 条，最多列出 200 条。外部改动后可手动刷新。检索不完整时会说明原因。
+
+With a DSH model configured, select a passage in a Markdown note and quote it into chat. Paste it if the reader copied it. Click **Save as note** under the finished reply, then click again to open it. Add a link such as `[[Source#Key points]]` by hand. Saving a reply does not capture a source location or PDF page number.
+
+In edit mode, **replace the selection, insert after it, or copy** the rewrite. Undo once to revert the edit. If the draft or file changes, the old result remains available to copy. Merge is an option for conflicting changes on disk.
+
+Open a backlink to locate the passage, then return to the same list entry. Links count individually and plain mentions count once per line. Each group shows 50 at a time, up to 200. Refresh after external changes. The panel explains incomplete searches.
+
 ## Screenshots
 
 | Reading: notes tree, outline and rendered Markdown | WYSIWYG editing: select text, get a formatting toolbar |
@@ -42,7 +68,7 @@ DSH 文档阅读器：在独立面板里读 PDF、Office、EPUB 和 Markdown，�
 - `note` agent tool: the assistant creates, appends to or replaces notes in your notes library — on by default, confirmed once per session, with a backup of every edited note kept for 30 days.
 - The outline of the active document is injected into the chat context, so the assistant knows what you are reading.
 - `/doc` and `/note` slash commands open recent documents from the composer. Tool results render as cards with "open in reader"; an assistant answer can be saved as a note.
-- Inline AI edit: select a passage, ask for a rewrite, then review a diff and keep yours, merge or take the AI version.
+- Select editable text for an AI rewrite. Replace the selection, insert after it, or copy the result.
 - Related sessions: notes mention which conversations talked about them.
 
 **Settings**
@@ -57,7 +83,7 @@ Security posture: extension whitelist, symlink rejection, atomic writes, loopbac
 - **读**：PDF、Word、EPUB、HTML、Markdown、纯文本（多编码自动识别）、图片，以及 Office 演示稿和表格（经 DSH 自带的 LibreOffice 引擎转换）。大纲导航、文内搜索、阅读位置记忆、最近文件；可以在右侧栏的标签页里边聊边读。选中一段文字可以引用到对话、复制、文内搜索或翻译——必应、Google、已配置的 DSH 模型三选一。
 - **编辑 Markdown，严格无损**：所见即所得，非活跃块是渲染效果，光标所在块是真文本框（中文输入法安全）。编辑只按块做字节级替换，文档其余部分一个字节都不变。标题、粗体、表格、列表、任务、标注块、脚注、公式都有命令；选中文字有工具条，「＋」有插入菜单；从网页、Word 或 AI 对话里粘贴的富文本会自动转成 Markdown。跨块撤销、自动保存、草稿恢复，文件被外部修改时给出冲突条（保留我的 / 合并 / 重载）。
 - **笔记库**：文件树里新建、重命名、移动、删除笔记和文件夹，今日笔记，可套用的模板；双链、反向链接、嵌入与悬停预览。
-- **与 AI 协作**：`doc_reader` 工具让助手读取、梳理大纲、搜索本地文档；`note` 工具让助手在笔记库里新建、追加、替换笔记（默认开启，每个会话首次写入前确认，改过的笔记备份 30 天）；当前文档的大纲自动进入对话上下文；`/doc` 与 `/note` 命令；选段 AI 改写带差异对比（保留我的 / 合并 / 采用 AI 版）；回答可以存为笔记；相关会话。
+- **与 AI 协作**：`doc_reader` 工具让助手读取、梳理大纲、搜索本地文档；`note` 工具让助手在笔记库里新建、追加、替换笔记（默认开启，每个会话首次写入前确认，改过的笔记备份 30 天）；当前文档的大纲自动进入对话上下文；`/doc` 与 `/note` 命令；编辑态选段 AI 改写（替换选段、插在选段后或复制）；回答可以存为笔记；相关会话。
 - **设置**：面板里的 ⚙ 卡片和 DSH 标准设置页，设置项可搜索、分组可跳转。
 
 ## What's new in 2.0.0 / 2.0.0 主要更新
@@ -114,7 +140,8 @@ Open the reader from the left sidebar (book icon) and paste an absolute local fi
 ├── client.katex.js        # Lazy chunk: KaTeX with its stylesheet
 ├── cordis.patch.yml       # Loader rows (reader + translator service)
 ├── locale/                # Plugin-manager display metadata (en / zh)
-├── tools/                 # Regression suites (host / client / smoke) + vendor build
+├── tools/                 # Regression suites (host / client / smoke) + seeded move fuzz + vendor build
+├── test-files/            # Markdown fixtures the drag-reorder cases read (拖动排序 = drag to reorder)
 └── index.json             # DSH plugin-market index (format 1), self-hosted
 ```
 

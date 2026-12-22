@@ -86,7 +86,7 @@ run([
   `--outfile=${path.join(buildDir, 'client.pdfjs.js.bundle.js')}`,
 ]);
 
-// --- chunk 3: KaTeX (formulas, v1.0.110) + its stylesheet, from node_modules/katex ---
+// --- chunk 3: KaTeX (formulas, v1.0.110) + its stylesheet, from doc-reader-bundle/node_modules/katex ---
 // The fonts stay in node_modules/katex/dist/fonts and are served by the Host at /katex-fonts/<name>;
 // the stylesheet's relative font URLs are rewritten by the client when it injects the CSS.
 const katexDist = path.join(outDir, 'node_modules', 'katex', 'dist');
@@ -104,7 +104,7 @@ if (fs.existsSync(path.join(katexDist, 'katex.mjs'))) {
   ]);
   wrapChunk('client.katex.js', '__DR_KATEX__', 'KaTeX 0.19 (MIT) with its stylesheet');
 } else {
-  console.log('katex not installed — client.katex.js not built (run npm install)');
+  console.log('katex not installed in doc-reader-bundle — client.katex.js not built (npm install in doc-reader-bundle)');
 }
 
 wrapChunk('client.vendor.js', '__DR_VENDOR__');

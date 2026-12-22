@@ -20,6 +20,10 @@ const pick = (arr) => arr[Math.floor(rng() * arr.length)];
 const require = createRequire(pathToFileURL(process.cwd() + '/'));
 const { JSDOM } = require('jsdom');
 const dom = new JSDOM('<!doctype html><html><body><div id="host"></div></body></html>', { pretendToBeVisual: true, url: 'http://localhost/' });
+const browserErrors = [];
+dom.window.addEventListener('error', event => {
+	browserErrors.push(String(event.error?.message ?? event.message));
+});
 global.window = dom.window;
 global.document = dom.window.document;
 global.localStorage = dom.window.localStorage;
@@ -36,7 +40,7 @@ const { createRoot } = require('react-dom/client');
 const { act } = require('react-dom/test-utils');
 const encoder = new TextEncoder();
 const files = new Map();
-const respond = (status, body) => ({ status, ok: status < 400, arrayBuffer: async () => encoder.encode(String(body)).buffer, text: async () => String(body ?? ''), json: async () => moveMode ? JSON.parse(body) : ({}) });
+const respond = (status, body) => ({ status, ok: status < 400, arrayBuffer: async () => encoder.encode(String(body)).buffer, text: async () => String(body ?? ''), json: async () => JSON.parse(body) });
 let saveBody = null;
 const moveSaves = [];
 const moveUnexpectedWrites = [];
@@ -44,14 +48,12 @@ global.fetch = async (url, opts = {}) => {
 	url = String(url);
 	if (url.includes('/save')) {
 		const posted = JSON.parse(opts.body);
-		saveBody = posted.content;
-		if (moveMode) {
-			moveSaves.push(posted);
-			const entry = files.get(posted.path);
-			if (!entry) return respond(404, '{"error":"not found"}');
-			if (entry.body !== posted.baseContent) return respond(409, '{"error":"conflict"}');
-			entry.body = posted.content;
-		}
+		if (moveMode) moveSaves.push(posted);
+		const entry = files.get(posted.path);
+		if (!entry) return respond(404, '{"error":"not found"}');
+		if (entry.body !== posted.baseContent) return respond(409, '{"error":"conflict"}');
+		entry.body = posted.content;
+		saveBody = entry.body;
 		return respond(200, '{"ok":true}');
 	}
 	if (url.includes('/file/')) {
@@ -69,7 +71,7 @@ global.window.__ModuleLoader__ = { load: (m) => { capturedFactory = m.factory; }
 const source = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8');
 new Function('window', 'document', 'localStorage', 'requestAnimationFrame', 'navigator', source)(global.window, global.document, global.localStorage, global.requestAnimationFrame, dom.window.navigator);
 let RealMarkdownIt = null;
-RealMarkdownIt = require('markdown-it'); // the real parser, from the vendor environment — a missing one must fail, not fall back to the fake renderer
+try { RealMarkdownIt = require(decodeURIComponent(new URL('../vsix-extract/extension/dist/node_modules/markdown-it/dist/index.cjs.js', import.meta.url).pathname)); } catch { RealMarkdownIt = require('markdown-it'); }
 const fakeVendor = {
 	MarkdownIt: class MarkdownIt {
 		constructor(opts) {
@@ -571,6 +573,7 @@ if (moveMode) {
 			await startMoveTrial(original);
 			await runMoveSequence(fixture, random);
 		}
+		assert.deepEqual(browserErrors, [], 'uncaught errors during move trials');
 		console.log('MOVE FUZZ PASS (' + ITERS + ' iterations, seed ' + SEED + ') ' + JSON.stringify(moveStats));
 	} catch (error) {
 		console.error('MOVE FAILED (' + stage + ', seed ' + SEED + ')');
@@ -643,7 +646,10 @@ const KEYS = [
 	{ name: 'italic', key: 'i', opts: { metaKey: true }, delta: 'keep', select: true },
 ];
 
+assert(Number.isSafeInteger(ITERS) && ITERS > 0, 'expected a positive iteration count');
+assert(Number.isSafeInteger(SEED) && SEED >= 0 && SEED <= 0xffffffff, 'invalid random seed');
 let found = 0;
+let exercised = 0;
 const report = (iter, DOC, trace, why, extra) => {
 	found += 1;
 	console.log(`\n=== HIT #${found} (iter ${iter}) ===\nDOC:\n${DOC.split('\n').map((l, i) => `${String(i + 1).padStart(2)}|${l.replace(/ /g, '·')}`).join('\n')}\nTRACE: ${trace.join(' -> ')}\nWHY: ${why}\n${extra ?? ''}`);
@@ -665,6 +671,7 @@ for (let iter = 0; iter < ITERS && found < 6; iter++) {
 		saveBody = null;
 		await act(async () => { btnByTitle('panel.save').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
 		await act(async () => { await sleep(15); });
+		if (saveBody !== null) assert(btnByTitle('panel.save')?.disabled, 'success was not acknowledged');
 		return saveBody;
 	};
 	const undo = async (redo) => { await act(async () => { window.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: redo ? 'z' : 'z', shiftKey: !!redo, metaKey: true, bubbles: true, cancelable: true })); }); await act(async () => { await sleep(15); }); };
@@ -676,11 +683,15 @@ for (let iter = 0; iter < ITERS && found < 6; iter++) {
 		const blanks = [...rootEl.querySelectorAll('.dr-ww-blank')];
 		const clickBlank = blanks.length > 0 && rng() < 0.15;
 		const target = clickBlank ? pick(blanks) : pick([...rootEl.querySelectorAll('li[data-ww-unit], [data-ww-unit].dr-ww-block, [data-ww-unit].dr-ww-row')]);
-		if (!target) break;
+		if (!target) {
+			assert(rootEl.querySelector('article.dr-ww'), 'the editor is missing');
+			break;
+		}
 		await act(async () => { target.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
 		await act(async () => { await sleep(15); });
 		const ta = rootEl.querySelector('.dr-ww-edit');
 		if (!ta) { report(iter, DOC, trace, 'no editor after clicking a unit', `target=${target.className}`); break; }
+		exercised++;
 		const k = pick(KEYS);
 		const mid = Math.floor(ta.value.length / 2);
 		const pos = pick([0, mid, ta.value.length]);
@@ -732,5 +743,8 @@ for (let iter = 0; iter < ITERS && found < 6; iter++) {
 		prev = saved;
 	}
 }
+assert.deepEqual(browserErrors, [], 'uncaught errors during gestures');
+assert(exercised > 0, 'no editor actions ran');
+console.log('Gestures exercised:', exercised, 'seed:', SEED);
 console.log(found === 0 ? `\nFUZZ CLEAN (${ITERS} iterations)` : `\nFUZZ FOUND ${found}`);
-process.exit(0);
+process.exit(found ? 1 : 0);

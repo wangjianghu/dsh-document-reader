@@ -3,17 +3,34 @@
 // Spins up the plugin's webServer routes on an ephemeral loopback port and
 // exercises security guards, whitelist behaviour, rename/save semantics.
 import http from 'node:http';
-import { mkdtempSync, writeFileSync, symlinkSync, rmSync, mkdirSync, readFileSync, readdirSync, existsSync, statSync, unlinkSync, chmodSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, symlinkSync, rmSync, mkdirSync, readFileSync, readdirSync, existsSync, statSync, unlinkSync, chmodSync, truncateSync } from 'node:fs';
 import fsPromises from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir, homedir } from 'node:os';
-import { basename, dirname, join, normalize, relative } from 'node:path';
+import { basename, delimiter, dirname, join, normalize, relative } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import net from 'node:net';
 import { spawnSync } from 'node:child_process';
-import { pbkdf2 } from 'node:crypto';
+import { createHash, pbkdf2 } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { crc32, deflateRawSync } from 'node:zlib';
+
+// Every fixture, including the fallback home, belongs to this run. Never
+// sweep a glob in the system temp directory or invoke the real file manager.
+const suiteDir = mkdtempSync(join(tmpdir(), 'dr-host-suite-'));
+process.once('exit', () => {
+	try { rmSync(suiteDir, { recursive: true, force: true, maxRetries: 2 }); }
+	catch (error) { console.error('Host fixture cleanup failed:', error.message); process.exitCode = 1; }
+});
+for (const key of ['TMPDIR', 'TMP', 'TEMP']) process.env[key] = suiteDir;
+process.env.HOME = process.env.USERPROFILE = join(suiteDir, 'home');
+mkdirSync(process.env.HOME);
+if (process.platform !== 'win32') {
+	const bin = join(suiteDir, 'bin');
+	mkdirSync(bin);
+	for (const name of ['open', 'xdg-open']) writeFileSync(join(bin, name), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+	process.env.PATH = bin + delimiter + process.env.PATH;
+}
 
 // must precede the plugin import: the config/recent store resolves it lazily
 // at apply() time, but keep the assignment first so the ordering can never rot
@@ -25,12 +42,25 @@ process.env.DOC_READER_CATALOG_DEADLINE_MS = '300';
 // between local midnight and 08:00 on UTC+8, which used to crash the dated-note checks)
 const localDay = (now = new Date()) => `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
 const results = [];
+const skips = [];
+function skip(label) { skips.push(label); console.log('SKIP: ' + label); }
+process.on('uncaughtExceptionMonitor', error => {
+	console.error('HOST TESTS: aborted after ' + results.length + ' checks', error?.cause?.code || error?.message);
+});
 const check = (name, cond, detail = '') => {
 	results.push({ name, ok: !!cond });
 	console.log(`${cond ? 'PASS' : 'FAIL'}: ${name}${cond ? '' : ` — ${detail}`}`);
 };
 
 const mod = await import(new URL('../index.js', import.meta.url));
+// Restoring a whole config validates the default endpoint again. A
+// disconnected CI worker should never send DNS queries or leave a previous
+// fixture's root active. Dedicated transport tests install their own seams.
+mod.endpointSeams.resolve = async host => {
+	if (host !== 'translate.googleapis.com') throw new Error('Unexpected external lookup in Host test');
+	return [{ address: '93.184.216.34', family: 4 }];
+};
+mod.endpointSeams.transport = async () => { throw new Error('Unexpected external request in Host test'); };
 const registered = [];
 const llmRequests = [];
 const fakeLlm = {
@@ -72,6 +102,9 @@ const ctx = {
 mod.apply(ctx);
 if (registered.length !== 1) { console.error('FAIL: expected one route registration'); process.exit(1); }
 const server = http.createServer((req, res) => registered[0].handler(req, res));
+// Long synchronous fixture builds must not race a 5 s idle-socket close
+// on the next request. The local server is torn down below.
+server.keepAliveTimeout = 0;
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const base = `http://127.0.0.1:${server.address().port}`;
 const ROUTE = '/doc-reader/dsh-document-reader';
@@ -130,7 +163,8 @@ check('file: html in dir-with-space readable', r.status === 200 && r.text.includ
 check('file: html served with CSP (no script on direct navigation)', (r.headers.get('content-security-policy') || '').includes("script-src 'none'"));
 r = await req(`${ROUTE}/file/${encodeURIComponent(md)}`);
 check('file: CSP on all responses', (r.headers.get('content-security-policy') || '').length > 0);
-check('file: avif whitelisted', (await req(`${ROUTE}/file/${encodeURIComponent(join(dir, 'photo.avif'))}`)).status !== 403 || true);
+r = await req(ROUTE + '/file/' + encodeURIComponent(join(dir, 'photo.avif')), { method: 'HEAD' });
+check('file: avif whitelist serves the expected image type', r.status === 200 && r.headers.get('content-type') === 'image/avif', String(r.status));
 r = await req(`${ROUTE}/file/${encodeURIComponent(join(dir, 'huge.html'))}`);
 check('file: >100MB html rejected 413', r.status === 413);
 r = await req(`${ROUTE}/file/${encodeURIComponent(join(dir, 'photo.avif'))}`);
@@ -417,14 +451,14 @@ check('folder delete: outside the notes root rejected', r.status === 403);
 		check(`${stuckName} (darwin: a move to the Trash)`, r.status === 500 && JSON.parse(r.text).error === 'cannot delete stuck.png: ENOENT' && existsSync(join(assets, 'stuck.png')), r.text);
 		process.env.DOC_READER_TRASH = trashDir;
 	} else if (process.getuid?.() === 0 || process.platform === 'win32') {
-		check(`${stuckName} (skipped: root ignores the folder mode / not POSIX)`, true);
+		skip(`${stuckName} (skipped: root ignores the folder mode / not POSIX)`);
 	} else {
 		chmodSync(assets, 0o555);
 		try {
 			r = await postJson(`${ROUTE}/delete`, { path: join(assets, 'stuck.png') });
 			if (r.status === 200) { // a filesystem that ignored the mode: the file did leave — put it back, nothing to assert
 				writeFileSync(join(assets, 'stuck.png'), 'x');
-				check(`${stuckName} (skipped: the folder mode was ignored)`, true);
+				skip(`${stuckName} (skipped: the folder mode was ignored)`);
 			} else {
 				check(`${stuckName} (posix: a read-only folder)`, r.status === 500 && /^cannot delete stuck\.png: (EACCES|EPERM)$/u.test(JSON.parse(r.text).error) && existsSync(join(assets, 'stuck.png')), r.text);
 			}
@@ -1009,7 +1043,7 @@ check('cleanup edge: broken refs clean nothing, no crash', r.status === 200 && J
 			const low = destOf(c, 'low'); const up = destOf(c, 'up');
 			const upFile = readdirSync(join(rs, 'next/assets')).find((n) => /^A-\d+\.png$/u.test(n));
 			check('scan: two images of one name in another case both follow their note, and each link names its own — the lower one plainly, the upper one by its collision suffix (they both used to name the sufficed one)', r.status === 200 && low === 'assets/a.png' && up === `assets/${upFile}` && readFileSync(join(rs, 'next/assets/a.png'), 'utf8') === 'lower' && !!upFile && readFileSync(join(rs, 'next/assets', upFile), 'utf8') === 'UPPER' && readFileSync(join(rs, 'next/assets/A.png'), 'utf8') === 'TAKEN', JSON.stringify([r.text, c, low, up, upFile]));
-		} else check('scan: two images of one name in another case are two images on a case-sensitive volume only (skipped: this volume ignores case)', true); }
+		} else skip('scan: two images of one name in another case are two images on a case-sensitive volume only (skipped: this volume ignores case)'); }
 	// the note being moved is excluded by its exact path; the folded key is consulted on darwin / win32 only — on a case-sensitive
 	// volume `next/a.md` must not be taken for the moved `next/A.md`
 	{ const probe = mkdtempSync(join(tmpdir(), 'dr-case-probe-')); let caseSensitive = true;
@@ -1022,7 +1056,7 @@ check('cleanup edge: broken refs clean nothing, no crash', r.status === 200 && J
 			put(rs, 'next/a.md', 'see ![x](../unit/assets/char&#116;.png)\n'); // another note, of the same folded name
 			r = await moveIn(rs, 'unit/A.md', 'next');
 			check('scan: on a case-sensitive volume the note being moved is excluded by its exact path — next/a.md still protects the image that next/A.md links (the folded key took it for the moved note, and the image moved along)', r.status === 200 && has(rs, 'unit/assets/chart.png') && readNote(rs, 'next/A.md') === '![chart](../unit/assets/chart.png)\n', `${r.status} ${r.text} ${readNote(rs, 'next/A.md')}`);
-		} else check('scan: … the exact-path exclusion is told from the folded key on a case-sensitive volume only (skipped: this volume ignores case)', true); }
+		} else skip('scan: … the exact-path exclusion is told from the folded key on a case-sensitive volume only (skipped: this volume ignores case)'); }
 	rmSync(rs, { recursive: true, force: true });
 
 	// ===== 5. the older "forms" block: wiki embeds, case, a note that is not UTF-8, a FIFO — all still hold =====
@@ -1062,7 +1096,7 @@ check('cleanup edge: broken refs clean nothing, no crash', r.status === 200 && J
 	if (spawnSync('mkfifo', [join(forms, 'pipe.md')]).status === 0) {
 		r = await Promise.race([deleteIn(rd, 'forms/unit/W2.md'), sleep(4000).then(() => null)]);
 		check('forms: a FIFO named like a note in the scanned folder does not hang the cleanup', !!r && r.status === 200 && r.cleaned === 1 && !has(rd, 'forms/unit/assets/v.png'), JSON.stringify(r));
-	} else check('forms: a FIFO named like a note in the scanned folder does not hang the cleanup (skipped: no mkfifo)', true);
+	} else skip('forms: a FIFO named like a note in the scanned folder does not hang the cleanup (skipped: no mkfifo)');
 	rmSync(rd, { recursive: true, force: true });
 
 	// ===== 6. the rewriting's reading (fifth review): exact string replacement, no context read at all =====
@@ -1228,7 +1262,7 @@ check('save: three-way conflict 409', r.status === 409);
 r = await postJson(`${ROUTE}/save`, { path: b, baseContent: 'hello', content: 'new content' });
 check('save: ok', r.status === 200);
 check('save: content landed', readFileSync(b, 'utf8') === 'new content');
-check('save: no temp residue', !join(dir).includes('.dsh-save') || true); // placeholder, real check below
+check('save: no temporary file beside the target', !readdirSync(dirname(b)).some(n => n.startsWith('.' + basename(b) + '.dsh-save-')));
 r = await postJson(`${ROUTE}/save`, { path: b, baseContent: 'new content', content: 'x'.repeat(25 * 1024 * 1024) });
 check('save: oversized content 413', r.status === 413);
 r = await postJson(`${ROUTE}/save`, { path: b, baseContent: 'new content', content: 'ok\0bad' });
@@ -1255,9 +1289,8 @@ check('save: non-textual ext rejected', r.status === 403);
 r = await req(`${ROUTE}/reveal?path=${encodeURIComponent(join(dir, 'definitely-missing.app'))}`);
 check('reveal: missing 404', r.status === 404);
 r = await req(`${ROUTE}/reveal?path=${encodeURIComponent(b)}`);
-// linux has no `open`; the fallback spawns xdg-open when present — accept the
-// clean 500 when the command is missing there (CI runners may lack xdg-utils)
-check('reveal: file ok', r.status === 200 || (process.platform === 'linux' && r.status === 500), `${r.status}`);
+// The suite explicitly provides a stand-in on both macOS and Linux.
+check('reveal: the file-manager stub was started', r.status === 200, `${r.status}`);
 await sleep(200);
 
 // ---------- method guards ----------
@@ -1454,20 +1487,28 @@ check('tool: bad action (4 actions)', out.includes('search_docs'));
 check('notes search: requires query', out.includes('非空 query'));
 // ---------- resolve (v1.0.94): wikilink targets — beside the note, by library path, by name ----------
 { const q = (params) => req(`${ROUTE}/resolve?${new URLSearchParams(params)}`);
-  mkdirSync(join(nroot, 'proj', 'sub'), { recursive: true });
-  writeFileSync(join(nroot, 'proj', 'sub', 'Deep Note.md'), '# Deep\n');
-  writeFileSync(join(nroot, 'proj', 'Plan.md'), '# Plan\n');
-  writeFileSync(join(nroot, 'assets', 'pic.png'), 'x');
-writeFileSync(join(nroot, 'sub', 'beside.md'), 'x');
-  writeFileSync(join(nroot, 'beside.md'), 'x');
-  let rr = await q({ target: 'beside', from: join(nroot, 'sub') });
-  check('resolve: beside the referring note comes before the library root', rr.status === 200 && JSON.parse(rr.text).path === join(nroot, 'sub', 'beside.md'), rr.text);
+  // Keep the old success and definite-miss checks on a fully scanned library.
+  const resolverRoot = mkdtempSync(join(tmpdir(), 'dr-wiki-resolve-'));
+  const priorConfig = JSON.parse((await req(ROUTE + '/config')).text);
+  await postJson(ROUTE + '/config', { notesDir: resolverRoot });
+  mkdirSync(join(resolverRoot, 'sub'));
+  mkdirSync(join(resolverRoot, 'assets'));
+  writeFileSync(join(resolverRoot, 'img.md'), '# not an attachment');
+  symlinkSync(md, join(resolverRoot, 'link.md'));
+  mkdirSync(join(resolverRoot, 'proj', 'sub'), { recursive: true });
+  writeFileSync(join(resolverRoot, 'proj', 'sub', 'Deep Note.md'), '# Deep\n');
+  writeFileSync(join(resolverRoot, 'proj', 'Plan.md'), '# Plan\n');
+  writeFileSync(join(resolverRoot, 'assets', 'pic.png'), 'x');
+  writeFileSync(join(resolverRoot, 'sub', 'beside.md'), 'x');
+  writeFileSync(join(resolverRoot, 'beside.md'), 'x');
+  let rr = await q({ target: 'beside', from: join(resolverRoot, 'sub') });
+  check('resolve: beside the referring note comes before the library root', rr.status === 200 && JSON.parse(rr.text).path === join(resolverRoot, 'sub', 'beside.md'), rr.text);
   rr = await q({ target: 'Plan' });
-  check('resolve: by name in the library', rr.status === 200 && JSON.parse(rr.text).path === join(nroot, 'proj', 'Plan.md'), rr.text);
+  check('resolve: by name in the library', rr.status === 200 && JSON.parse(rr.text).path === join(resolverRoot, 'proj', 'Plan.md'), rr.text);
   rr = await q({ target: 'proj/sub/Deep Note' });
-  check('resolve: by relative path with spaces', rr.status === 200 && JSON.parse(rr.text).path === join(nroot, 'proj', 'sub', 'Deep Note.md'), rr.text);
+  check('resolve: by relative path with spaces', rr.status === 200 && JSON.parse(rr.text).path === join(resolverRoot, 'proj', 'sub', 'Deep Note.md'), rr.text);
   rr = await q({ target: 'deep note', from: join(dir, 'nowhere') });
-  check('resolve: case-insensitive by name; an unknown referring folder is skipped', rr.status === 200 && JSON.parse(rr.text).path === join(nroot, 'proj', 'sub', 'Deep Note.md'), rr.text);
+  check('resolve: case-insensitive by name; an unknown referring folder is skipped', rr.status === 200 && JSON.parse(rr.text).path === join(resolverRoot, 'proj', 'sub', 'Deep Note.md'), rr.text);
   rr = await q({ target: 'No Such Note' });
   check('resolve: unknown name → 404', rr.status === 404, String(rr.status));
   rr = await q({ target: '../../etc/hosts' });
@@ -1479,10 +1520,12 @@ writeFileSync(join(nroot, 'sub', 'beside.md'), 'x');
   rr = await q({ target: 'img', kind: 'image' });
   check('resolve: an image is only an image — a note of that name does not answer', rr.status === 404);
   rr = await q({ target: 'pic', kind: 'image' });
-  check('resolve: an image resolves through assets/', rr.status === 200 && JSON.parse(rr.text).path === join(nroot, 'assets', 'pic.png'), rr.text);
+  check('resolve: an image resolves through assets/', rr.status === 200 && JSON.parse(rr.text).path === join(resolverRoot, 'assets', 'pic.png'), rr.text);
   rr = await postJson(`${ROUTE}/resolve`, {});
   check('resolve: POST rejected 405', rr.status === 405);
-unlinkSync(join(nroot, 'proj', 'sub', 'Deep Note.md')); unlinkSync(join(nroot, 'proj', 'Plan.md')); unlinkSync(join(nroot, 'assets', 'pic.png')); unlinkSync(join(nroot, 'sub', 'beside.md')); unlinkSync(join(nroot, 'beside.md')); }
+  await postJson(ROUTE + '/config', priorConfig);
+  rmSync(resolverRoot, { recursive: true, force: true });
+}
 // ---------- wikilink index (v1.0.101): backlinks, notes-index, embed, links that follow a rename ----------
 { const cfgBeforeWiki = JSON.parse((await req(`${ROUTE}/config`)).text);
   const wroot = mkdtempSync(join(tmpdir(), 'dr-wiki-'));
@@ -1627,11 +1670,1241 @@ async function withBacklinkFs(stubs, run) {
   finally { Object.assign(fsPromises, original); syncBuiltinESMExports(); }
 }
 
+// Fifth review: a late destination, a disappeared source, and an
+// unrepresentable path must never turn moving into a replacement.
+{
+  const previous = JSON.parse((await req(ROUTE + '/config')).text);
+  const root = await fsPromises.realpath(mkdtempSync(join(tmpdir(), 'dr-safe-moves-')));
+  const src = join(root, 'src');
+  const dst = join(root, 'dst');
+  const move = path => postJson(ROUTE + '/move', { path, to: dst });
+  const setRoot = notesDir => postJson(ROUTE + '/config', { notesDir });
+  try {
+    await setRoot(root);
+    mkdirSync(src);
+    mkdirSync(dst);
+    const from = join(src, 'late.txt');
+    const to = join(dst, 'late.txt');
+    writeFileSync(from, 'original');
+    const r = await withBacklinkFs({
+      link: link => async (source, target) => {
+        if (source === from && target === to) writeFileSync(to, 'created meanwhile', { flag: 'wx' });
+        return link(source, target);
+      },
+    }, () => move(from));
+    check('P1-2 move: a file arriving at the last step is kept along with the source',
+      r.status === 409 && readFileSync(from, 'utf8') === 'original' && readFileSync(to, 'utf8') === 'created meanwhile', r.text);
+
+    const fromFolder = join(src, 'late-folder');
+    const toFolder = join(dst, 'late-folder');
+    mkdirSync(fromFolder);
+    writeFileSync(join(fromFolder, 'original.md'), 'folder original');
+    const folder = await withBacklinkFs({
+      mkdir: mkdir => async (path, options) => {
+        if (path === toFolder) await mkdir(toFolder);
+        return mkdir(path, options);
+      },
+    }, () => move(fromFolder));
+    check('P1-2 move: an empty folder arriving just before the move is kept',
+      folder.status === 409 && readFileSync(join(fromFolder, 'original.md'), 'utf8') === 'folder original'
+      && readdirSync(toFolder).length === 0, folder.text);
+
+    const limited = join(src, 'unsupported-link.txt');
+    writeFileSync(limited, 'original still here');
+    const absentLink = await withBacklinkFs({
+      link: link => async (source, target) => {
+        if (source === limited) throw Object.assign(new Error('fixture volume lacks hard links'), { code: 'ENOTSUP' });
+        return link(source, target);
+      },
+    }, () => move(limited));
+    check('P1-2 move: a filesystem without hard links refuses a file move and leaves its bytes in place',
+      absentLink.status === 409 && absentLink.text.includes('hard links unavailable')
+      && readFileSync(limited, 'utf8') === 'original still here' && !existsSync(join(dst, basename(limited))), absentLink.text);
+
+    const common = join(src, 'race.txt');
+    const renamed = join(src, 'renamed.txt');
+    const relocated = join(dst, 'race.txt');
+    writeFileSync(common, 'complete and present once');
+    const pair = await Promise.all([move(common), postJson(ROUTE + '/rename', { path: common, name: 'renamed' })]);
+    const remaining = [common, renamed, relocated].filter(path => existsSync(path));
+    check('HS-5 move and rename of one source: one completes and the other sees a missing or changed source',
+      pair.filter(reply => reply.status === 200).length === 1 && pair.some(reply => [404, 409].includes(reply.status))
+      && remaining.length === 1 && readFileSync(remaining[0], 'utf8') === 'complete and present once', JSON.stringify(pair.map(reply => reply.status)));
+
+    const tooLong = join(src, 'a'.repeat(256) + '.txt');
+    const longReplies = await Promise.all([move(tooLong), postJson(ROUTE + '/rename', { path: tooLong, name: 'renamed' })]);
+    check('HS-5 move and rename report overlong paths as invalid input',
+      longReplies.every(reply => reply.status === 400), JSON.stringify(longReplies.map(reply => reply.status)));
+
+    const lower = join(src, 'lower');
+    const upper = join(src, 'Lower');
+    mkdirSync(lower);
+    const inode = statSync(lower).ino;
+    const caseRename = await postJson(ROUTE + '/rename', { path: lower, name: 'Lower' });
+    check('rename: case-only directory rename keeps its inode and publishes the requested spelling',
+      caseRename.status === 200 && statSync(upper).ino === inode && readdirSync(src).includes('Lower')
+      && !readdirSync(src).includes('lower'), caseRename.text);
+  } finally {
+    await setRoot(previous.notesDir);
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+// P1-1 and HS-2. Check snapshots through the read and restore routes and
+// pause a real write after its original bytes have already been read.
+{
+  const previous = JSON.parse((await req(ROUTE + '/config')).text);
+  const root = await fsPromises.realpath(mkdtempSync(join(tmpdir(), 'dr-move-rewrite-')));
+  const setRoot = notesDir => postJson(ROUTE + '/config', { notesDir });
+  const put = (rel, bytes) => {
+    const file = join(root, rel);
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, bytes);
+    return file;
+  };
+  const list = async (query) => JSON.parse((await req(ROUTE + '/history?' + new URLSearchParams(query))).text).entries;
+  const restore = (id, path) => postJson(ROUTE + '/history/restore', { id, mode: 'copy', path });
+  const move = (path, to) => postJson(ROUTE + '/move', { path, to });
+  const rename = (path, name) => postJson(ROUTE + '/rename', { path, name });
+  const diskFull = () => ({
+    open: open => async (path, ...args) => {
+      if (String(path).includes('history-v1') && String(path).includes('.bin.dsh-save-')) {
+        throw Object.assign(new Error('fixture disk full'), { code: 'ENOSPC' });
+      }
+      return open(path, ...args);
+    },
+  });
+  const reported = (r, path) => JSON.parse(r.text).wiki?.failed?.some(failure => failure.path === path);
+  try {
+    await setRoot(root);
+    mkdirSync(join(root, 'dest'));
+    put('source/assets/p.png', 'moving image');
+    put('common/assets/out.png', 'stationary image');
+    const both = '\uFEFF# Linked\r\n![x](source/assets/p.png)\r\n[[First]]';
+    const interior = '\uFEFF![x](../common/assets/out.png)\r\n';
+    const plainRaw = '\uFEFF![x](source/assets/p.png)\r\nplain text';
+    const outside = put('linked.md', both);
+    const plain = put('linked.txt', plainRaw);
+    put('source/interior.md', interior);
+    const first = put('First.md', 'target');
+
+    const relocated = await move(join(root, 'source'), join(root, 'dest'));
+    const movedInterior = join(root, 'dest', 'source', 'interior.md');
+    check('P1-1 folder move: links both into and out of the moved subtree are rewritten',
+      relocated.status === 200 && readFileSync(outside, 'utf8') === both.replace('source/assets/', 'dest/source/assets/')
+      && readFileSync(movedInterior, 'utf8') === interior.replace('../common/', '../../common/'), relocated.text);
+
+    const earlier = [outside, movedInterior];
+    const raw = [both, interior];
+    for (let i = 0; i < earlier.length; i++) {
+      const [snapshot] = await list({ path: earlier[i] });
+      const copyPath = join(root, `recovered-${i}.md`);
+      const reply = snapshot && await restore(snapshot.id, copyPath);
+      check(`HS-2 folder move: pre-rewrite Markdown ${i + 1} restores byte for byte`,
+        snapshot?.reason === 'rewrite' && reply?.status === 200 && readFileSync(copyPath).equals(Buffer.from(raw[i])), reply?.text);
+    }
+
+    const entriesBeforeRename = await list({ path: outside });
+    const oldWiki = readFileSync(outside);
+    const wikiRename = await rename(first, 'Renamed');
+    const [wikiSnapshot] = await list({ path: outside });
+    const wikiCopy = join(root, 'recovered-wiki.md');
+    const wikiRestore = wikiSnapshot && await restore(wikiSnapshot.id, wikiCopy);
+    check('HS-2 wiki rename: stores the exact previous bytes as a new history version',
+      wikiRename.status === 200 && readFileSync(outside, 'utf8').includes('[[Renamed]]')
+      && wikiSnapshot?.id !== entriesBeforeRename[0]?.id && wikiSnapshot?.reason === 'rewrite'
+      && wikiRestore?.status === 200 && readFileSync(wikiCopy).equals(oldWiki), wikiRename.text);
+    const legacy = (await list({ legacy: '1' })).find(entry => /^[a-f0-9]{16}-linked\.txt$/u.test(entry.rel));
+    const plainCopy = join(root, 'recovered-plain.txt');
+    const legacyRestore = legacy && await restore(legacy.id, plainCopy);
+    check('HS-2 plain text: rewritten text has a byte-exact, recoverable backup',
+      readFileSync(plain, 'utf8') === plainRaw.replace('source/assets/', 'dest/source/assets/')
+      && legacyRestore?.status === 200 && readFileSync(plainCopy).equals(Buffer.from(plainRaw)), legacyRestore?.text);
+
+    mkdirSync(join(root, 'external-edit'));
+    const externalBody = '![x](external-edit/x.png)\r\n';
+    const edited = put('edited.md', externalBody);
+    const userBytes = externalBody + 'external save while a rewrite is pending\r\n';
+    const external = await withBacklinkFs({
+      open: open => async (path, ...args) => {
+        if (dirname(String(path)) === root && basename(String(path)).startsWith('.edited.md.dsh-save-')) writeFileSync(edited, userBytes);
+        return open(path, ...args);
+      },
+    }, () => move(join(root, 'external-edit'), join(root, 'dest')));
+    check('P1-1 move: a later external edit survives and the skipped rewrite is reported',
+      external.status === 200 && reported(external, edited) && readFileSync(edited, 'utf8') === userBytes, external.text);
+
+    mkdirSync(join(root, 'waiting-save'));
+    const openBase = '![x](waiting-save/x.png)\n';
+    const waiting = put('waiting.md', openBase);
+    const userEdit = openBase + 'saved from a second tab\n';
+    let waitForRewrite, allowRewrite;
+    const paused = new Promise(resolve => { waitForRewrite = resolve; });
+    const resumed = new Promise(resolve => { allowRewrite = resolve; });
+    const raced = await withBacklinkFs({
+      open: open => async (path, ...args) => {
+        if (dirname(String(path)) === root && basename(String(path)).startsWith('.waiting.md.dsh-save-')) {
+          waitForRewrite(true);
+          await resumed;
+        }
+        return open(path, ...args);
+      },
+    }, async () => {
+      const moving = move(join(root, 'waiting-save'), join(root, 'dest'));
+      if (!await Promise.race([paused, moving.then(() => false)])) return { moved: await moving };
+      const saving = postJson(ROUTE + '/save', { path: waiting, baseContent: openBase, content: userEdit });
+      try { await Promise.race([saving, sleep(100)]); } finally { allowRewrite(); }
+      return { saved: await saving, moved: await moving };
+    });
+    check('P1-1 folder move serializes an overlapping reader save and reports the stale base',
+      raced.saved?.status === 409 && raced.moved.status === 200 && readFileSync(waiting, 'utf8') === openBase.replace('](waiting-save', '](dest/waiting-save'),
+      JSON.stringify({ saved: raced.saved?.status, moved: raced.moved.status }));
+
+    const noArchive = put('NoArchive.md', 'target');
+    const untouched = put('unwritten.md', '[[NoArchive]]\n');
+    const denied = await withBacklinkFs(diskFull(), () => rename(noArchive, 'Changed'));
+    check('HS-2 wiki rename: a failed snapshot leaves the referencing file untouched and is reported',
+      denied.status === 200 && reported(denied, untouched) && readFileSync(untouched, 'utf8') === '[[NoArchive]]\n', denied.text);
+
+    const solo = put('solo/Solo.md', '![x](assets/solo-collision.png)\n');
+    const soloImage = put('solo/assets/solo-collision.png', 'original image');
+    const occupied = put('dest/assets/solo-collision.png', 'unrelated image');
+    const soloDst = join(root, 'dest', 'Solo.md');
+    const deniedAsset = await withBacklinkFs(diskFull(), () => move(solo, join(root, 'dest')));
+    check('HS-2 image collision: failed note snapshot keeps both existing images and all original note bytes',
+      deniedAsset.status === 200 && reported(deniedAsset, soloDst) && readFileSync(soloDst, 'utf8') === '![x](assets/solo-collision.png)\n'
+      && readFileSync(soloImage, 'utf8') === 'original image' && readFileSync(occupied, 'utf8') === 'unrelated image'
+      && readdirSync(dirname(occupied)).length === 1, deniedAsset.text);
+  } finally {
+    await setRoot(previous.notesDir);
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+// DR-43. Snapshot and recovery checks run through the real loopback routes.
+{
+  const prior = JSON.parse((await req(ROUTE + '/config')).text);
+  const root = await fsPromises.realpath(mkdtempSync(join(tmpdir(), 'dr-history-')));
+  const secondRoot = await fsPromises.realpath(mkdtempSync(join(tmpdir(), 'dr-history-second-')));
+  const firstDir = join(root, '一组');
+  const secondDir = join(root, '二组');
+  const first = join(firstDir, '同名.md');
+  const peer = join(secondDir, '同名.md');
+  const firstBase = '# 初版\r\n\r\n![封面](assets/封面.png)\r\n![[附件.pdf]]\r\n';
+  const firstRaw = '\uFEFF' + firstBase;
+  const peerBase = '# 第二组初版\n';
+  const config = notesDir => postJson(ROUTE + '/config', { notesDir, noteToolEnabled: true, noteWriteConfirm: 'never' });
+  const save = (path, baseContent, content, source) => postJson(ROUTE + '/save', { path, baseContent, content, source });
+  const entries = async path => {
+    const r = await req(ROUTE + '/history' + (path !== undefined ? `?path=${encodeURIComponent(path)}` : ''));
+    const data = JSON.parse(r.text);
+    if (r.status !== 200) throw Error(r.status + ': ' + r.text);
+    return data.entries;
+  };
+  const snapshot = id => req(ROUTE + '/history/read?' + new URLSearchParams({ id }));
+  const restore = (id, mode, extra = {}) => postJson(ROUTE + '/history/restore', { id, mode, ...extra });
+  const read = path => readFileSync(path, 'utf8');
+  const enospc = () => Object.assign(new Error('fixture disk full'), { code: 'ENOSPC' });
+  const stageFailure = () => ({
+    open: open => async (path, ...args) => {
+      if (String(path).includes(`${sepForHistory}history-v1${sepForHistory}`) && /\.bin\.dsh-save-/u.test(String(path))) throw enospc();
+      return open(path, ...args);
+    },
+  });
+  const sepForHistory = process.platform === 'win32' ? '\\' : '/';
+  try {
+    await config(root);
+    mkdirSync(firstDir); mkdirSync(secondDir);
+    mkdirSync(join(firstDir, 'assets'));
+    writeFileSync(first, firstRaw); writeFileSync(peer, peerBase);
+    writeFileSync(join(firstDir, 'assets', '封面.png'), 'synthetic picture');
+    let r = await save(first, firstBase, '# 人工修改\r\n');
+    check('history: manual Markdown save reports a committed pre-write snapshot', r.status === 200 && JSON.parse(r.text).history?.saved === true && read(first) === '\uFEFF# 人工修改\r\n', r.text);
+    r = await save(peer, peerBase, '# 第二组自动保存\n', 'autosave');
+    const [one] = await entries(first);
+    const [two] = await entries(peer);
+    check('history: exact library-relative path separates identical names, and autosave is identified', r.status === 200 && one?.noteId !== two?.noteId && one?.reason === 'save' && two?.reason === 'autosave' && one.rel === '一组/同名.md' && two.rel === '二组/同名.md', JSON.stringify([one, two]));
+    const original = JSON.parse((await snapshot(one.id)).text);
+    check('history: preview preserves CRLF and identifies missing relative attachments', original.text === firstBase && original.current?.text === '# 人工修改\r\n' && original.missing.includes('一组/assets/附件.pdf') && !original.missing.includes('一组/assets/封面.png'), JSON.stringify(original.missing));
+    const unchanged = await save(first, '# 人工修改\r\n', '# 人工修改\r\n', 'autosave');
+    writeFileSync(first, firstRaw); // identical pre-write version encountered again
+    await save(first, firstBase, '# 修订\r\n', 'autosave');
+    check('history: no-op and repeated snapshots of the same content are deduplicated', JSON.parse(unchanged.text).unchanged === true && (await entries(first)).length === 1, JSON.stringify(await entries(first)));
+
+    const tool = registeredTools.findLast(def => def.name === 'note');
+    const applied = await tool.execute({ action: 'append', path: '一组/同名.md', content: '助手编辑' });
+    const versions = await entries(first);
+    check('history: Agent append captures its previous bytes and keeps its legacy backup', /^已追加到:/u.test(applied) && /原文件备份:/u.test(applied) && versions.at(0)?.reason === 'agent' && JSON.parse((await snapshot(versions[0].id)).text).text === '# 修订\r\n', applied);
+
+    await config(secondRoot);
+    mkdirSync(join(secondRoot, '一组'));
+    const other = join(secondRoot, '一组', '同名.md');
+    writeFileSync(other, '另一个库'); await save(other, '另一个库', '另一个库的新版本');
+    check('history: changing the root cannot look up or restore another library’s history ID', (await entries(other)).length === 1 && (await snapshot(one.id)).status === 404 && (await restore(one.id, 'copy')).status === 404 && read(other) === '另一个库的新版本');
+    await config(root);
+
+    const stale = await restore(one.id, 'restore', { expectedVersion: original.current.version });
+    check('history: a version token from before a save is rejected', stale.status === 409 && read(first).includes('助手编辑'), stale.text);
+    const fresh = JSON.parse((await snapshot(one.id)).text);
+    await postJson(ROUTE + '/active', { path: first, dirty: true });
+    const blocked = await restore(one.id, 'restore', { expectedVersion: fresh.current.version });
+    check('history: in-place restore cannot overwrite an editor’s dirty draft', blocked.status === 409 && read(first).includes('助手编辑') && JSON.parse((await snapshot(one.id)).text).current.blocked, blocked.text);
+    await postJson(ROUTE + '/active', { path: first, dirty: false });
+
+    const copy = await restore(one.id, 'copy');
+    check('history: restoring a copy keeps the live file and produces the original bytes, including BOM and CRLF', copy.status === 200 && read(JSON.parse(copy.text).path) === firstRaw && read(first).includes('助手编辑'), copy.text);
+    const denied = await restore(one.id, 'copy', { path: peer });
+    check('history: explicit copy never overwrites a same-name destination', denied.status === 409 && read(peer) === '# 第二组自动保存\n', denied.text);
+    const repeated = join(firstDir, '并发副本.md');
+    const pair = await Promise.all([restore(one.id, 'copy', { path: repeated }), restore(one.id, 'copy', { path: repeated })]);
+    check('history: simultaneous copies to one path commit at most once', pair.map(reply => reply.status).sort().join(',') === '200,409' && read(repeated) === firstRaw, JSON.stringify(pair.map(reply => reply.status)));
+    const htmlCopy = join(firstDir, '禁止副本.html');
+    const deniedType = await restore(one.id, 'copy', { path: htmlCopy });
+    check('history: a copy refuses a non-note extension and creates no file', deniedType.status === 403 && !existsSync(htmlCopy), deniedType.text);
+    const escape = await restore(one.id, 'copy', { path: other });
+    symlinkSync(secondRoot, join(root, '别库链接'));
+    const escapedViaLink = await restore(one.id, 'copy', { path: join(root, '别库链接', '劫持.md') });
+    check('history: copy cannot leave the library or traverse a directory symlink', escape.status === 403 && escapedViaLink.status === 403 && !existsSync(join(secondRoot, '劫持.md')), JSON.stringify([escape.status, escapedViaLink.status]));
+
+    r = await postJson(ROUTE + '/rename', { path: first, name: '改名' });
+    const renamed = join(firstDir, '改名.md');
+    const afterRename = JSON.parse((await snapshot(one.id)).text);
+    const oldToken = await restore(one.id, 'restore', { expectedVersion: fresh.current.version });
+    check('history: rename follows the note and invalidates an earlier restore preview', r.status === 200 && afterRename.entry.id === one.id && afterRename.entry.rel === '一组/改名.md' && afterRename.entry.originalRel === '一组/同名.md' && afterRename.path === renamed && oldToken.status === 409, r.text);
+    const stalePath = await restore(one.id, 'restore', { expectedVersion: afterRename.current.version, path: first });
+    check('history: a fresh restore token is rejected when the supplied note path predates its rename',
+      stalePath.status === 409 && /笔记已移动/u.test(stalePath.text) && read(renamed).includes('助手编辑'), stalePath.text);
+    r = await restore(one.id, 'restore', { expectedVersion: afterRename.current.version });
+    const preserved = (await entries(renamed)).at(0);
+    check('history: in-place restore captures the replaced version first and keeps the archived bytes', r.status === 200 && read(renamed) === firstRaw && preserved?.reason === 'restore' && JSON.parse((await snapshot(preserved.id)).text).text.includes('助手编辑'), r.text);
+
+    let manifestRenames = 0;
+    r = await withBacklinkFs({
+      rename: rename => async (from, to) => {
+        if (String(to).endsWith('manifest.json') && String(to).includes('history-v1') && ++manifestRenames === 2) throw enospc();
+        return rename(from, to);
+      },
+    }, () => postJson(ROUTE + '/move', { path: firstDir, to: secondDir }));
+    const moved = join(secondDir, '一组', '改名.md');
+    const movedSnapshot = JSON.parse((await snapshot(one.id)).text);
+    check('history: a committed folder move survives interruption of the manifest update', r.status === 200 && JSON.parse(r.text).history?.saved === false && movedSnapshot.path === moved && movedSnapshot.entry.noteId === one.noteId && existsSync(moved) && !existsSync(renamed), r.text);
+
+    // An identical committed snapshot can protect a repeated delete. Change
+    // the disk version to force a fresh snapshot for the failure check.
+    writeFileSync(moved, read(moved) + '待删除的新内容\r\n');
+    const refused = await withBacklinkFs(stageFailure(), () => postJson(ROUTE + '/delete', { path: moved }));
+    check('history: a required snapshot failing with ENOSPC refuses note deletion', refused.status === 507 && read(moved).includes('待删除的新内容'), refused.text);
+    const currentText = read(moved).slice(1);
+    const unprotected = await withBacklinkFs(stageFailure(), () => save(moved, currentText, '# 保存仍成功\r\n'));
+    check('history: a save reports storage failure separately from its successful note write', unprotected.status === 200 && JSON.parse(unprotected.text).history?.saved === false && read(moved) === '\uFEFF# 保存仍成功\r\n', unprotected.text);
+
+    const containing = dirname(moved);
+    const longName = join(containing, '另一篇.markdown');
+    writeFileSync(longName, '# 目录里的另一篇\r\n');
+    r = await withBacklinkFs(stageFailure(), () => postJson(ROUTE + '/delete', { path: containing, confirm: true }));
+    check('history: a required snapshot failing with ENOSPC refuses the whole folder deletion', r.status === 507 && existsSync(moved) && existsSync(longName), r.text);
+    r = await postJson(ROUTE + '/delete', { path: containing, confirm: true });
+    const archived = await entries();
+    const deleted = archived.find(row => row.rel === '二组/一组/另一篇.markdown');
+    check('history: folder deletion keeps every Markdown body and lists it as deleted', r.status === 200 && JSON.parse(r.text).history?.count >= 2 && deleted?.deleted && !existsSync(containing) && archived.find(row => row.id === one.id)?.deleted, r.text);
+    const removed = JSON.parse((await snapshot(deleted?.id)).text);
+    check('history: the deleted note can be previewed before restoring its missing directories', removed.current?.exists === false && removed.text === '# 目录里的另一篇\r\n' && typeof removed.current?.version === 'string', JSON.stringify(removed));
+    r = await restore(deleted?.id, 'restore', { expectedVersion: removed.current?.version });
+    check('history: a deleted note is restored to its original path and exact bytes', r.status === 200 && read(longName) === '# 目录里的另一篇\r\n' && !(await entries(longName)).find(row => row.id === deleted.id)?.deleted, r.text);
+    r = await postJson(ROUTE + '/delete', { path: longName });
+    check('history: deleting .markdown preserves the preexisting trash response and adds a snapshot', r.status === 200 && 'trashed' in JSON.parse(r.text) && JSON.parse(r.text).history?.saved === true, r.text);
+    writeFileSync(longName, '新建的同名 Markdown');
+    const replacement = JSON.parse((await snapshot(deleted.id)).text);
+    const misrestore = await restore(deleted.id, 'restore', { expectedVersion: replacement.current.version });
+    check('history: a new same-name file cannot be overwritten by the previous file’s deleted history', replacement.current.blocked === true && misrestore.status === 409 && read(longName) === '新建的同名 Markdown', misrestore.text);
+
+    const currentPeer = JSON.parse((await snapshot(two.id)).text);
+    const failureDuringRestore = await withBacklinkFs({
+      rename: rename => async (from, to) => { if (to === peer) throw enospc(); return rename(from, to); },
+    }, () => restore(two.id, 'restore', { expectedVersion: currentPeer.current.version }));
+    check('history: failed final rename leaves current bytes and the safety snapshot intact', failureDuringRestore.status === 507 && read(peer) === '# 第二组自动保存\n' && (await entries(peer)).at(0)?.reason === 'restore', failureDuringRestore.text);
+    const afterFailure = JSON.parse((await snapshot(two.id)).text);
+    const editDuringRestore = await withBacklinkFs({
+      chmod: chmod => async (path, ...args) => {
+        if (dirname(path) === secondDir && basename(path).startsWith('.同名.md.dsh-save-')) writeFileSync(peer, '独立编辑器的新内容');
+        return chmod(path, ...args);
+      },
+    }, () => restore(two.id, 'restore', { expectedVersion: afterFailure.current.version }));
+    check('history: external edits during the restore write are checked before publishing', editDuringRestore.status === 409 && read(peer) === '独立编辑器的新内容' && !readdirSync(secondDir).some(name => name.includes('.dsh-save-')), editDuringRestore.text);
+
+    const changedDirectory = join(root, '删除复核');
+    const changedNote = join(changedDirectory, '并发.md');
+    mkdirSync(changedDirectory);
+    writeFileSync(changedNote, '归档前');
+    let amended = false;
+    const editedBeforeDelete = await withBacklinkFs({
+      rename: rename => async (from, to) => {
+        const result = await rename(from, to);
+        if (!amended && String(to).includes('history-v1') && basename(to) === 'manifest.json') {
+          amended = true;
+          writeFileSync(changedNote, '归档之后的另一份正文');
+        }
+        return result;
+      },
+    }, () => postJson(ROUTE + '/delete', { path: changedDirectory, confirm: true }));
+    check('history: an external edit after a folder snapshot prevents the deletion', amended && editedBeforeDelete.status === 409 && read(changedNote) === '归档之后的另一份正文', editedBeforeDelete.text);
+
+    const unicode = join(root, 'UTF16 样本.md');
+    const utf16 = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('其他编码\r\n', 'utf16le')]);
+    writeFileSync(unicode, utf16);
+    const rejectedEdit = await save(unicode, '其他编码\r\n', '不应变更');
+    r = await postJson(ROUTE + '/delete', { path: unicode });
+    const utf16Entry = (await entries(unicode)).at(0);
+    const unicodePreview = JSON.parse((await snapshot(utf16Entry?.id)).text);
+    const unicodeCopy = await restore(utf16Entry?.id, 'copy');
+    check('history: deleting another readable encoding keeps binary bytes and does not alter the save policy',
+      rejectedEdit.status === 415 && r.status === 200 && utf16Entry?.deleted && unicodePreview.text === '其他编码\r\n'
+      && unicodeCopy.status === 200 && readFileSync(JSON.parse(unicodeCopy.text).path).equals(utf16), unicodeCopy.text);
+
+    const normalHistory = await entries();
+    const legacyList = JSON.parse((await req(ROUTE + '/history?legacy=1')).text).entries;
+    const legacy = legacyList.find(entry => entry.rel === '同名.md');
+    check('history: legacy backups are only listed explicitly and have no inferred owner', !!legacy?.legacy && !legacy.noteId && !normalHistory.some(entry => entry.id === legacy.id), JSON.stringify(legacy));
+    const legacyDenied = await restore(legacy?.id, 'copy');
+    const legacyTarget = join(root, '旧备份回收.md');
+    const legacyCopy = await restore(legacy?.id, 'copy', { path: legacyTarget });
+    check('history: an unassigned legacy backup requires a chosen, new copy path', legacyDenied.status === 400 && legacyCopy.status === 200 && existsSync(legacyTarget) && read(peer) === '独立编辑器的新内容', legacyCopy.text);
+    check('history: loopback route keeps its normal cross-site fence', (await req(ROUTE + '/history', { headers: { 'sec-fetch-site': 'cross-site' } })).status === 403);
+
+    const shortHistory = join(root, '容量上限.md');
+    writeFileSync(shortHistory, '0');
+    for (let i = 0; i < 54; i++) await save(shortHistory, String(i), String(i + 1), 'autosave');
+    const limited = await entries(shortHistory);
+    check('history: a note keeps 50 snapshots without evicting other notes’ exact timelines', limited.length === 50 && JSON.parse((await snapshot(limited.at(-1).id)).text).text === '4' && (await snapshot(two.id)).status === 200, String(limited.length));
+  } finally {
+    await postJson(ROUTE + '/config', prior);
+    rmSync(root, { recursive: true, force: true });
+    rmSync(secondRoot, { recursive: true, force: true });
+  }
+}
+
+// DR-43 retention order, capacity confirmation, and save rechecks.
+{
+  const prior = JSON.parse((await req(ROUTE + '/config')).text);
+  const root = await fsPromises.realpath(mkdtempSync(join(tmpdir(), 'dr-history-retention-')));
+  const other = await fsPromises.realpath(mkdtempSync(join(tmpdir(), 'dr-history-retention-other-')));
+  const day = 86_400_000;
+  const byteLimit = 128 * 1024 * 1024;
+  const configure = notesDir => postJson(ROUTE + '/config', { notesDir });
+  const save = (path, baseContent, content) => postJson(ROUTE + '/save', { path, baseContent, content });
+  const preview = (keep = '') => req(ROUTE + '/history/capacity' + (keep ? '?keep=' + keep : ''));
+  const clean = (token, keep) => postJson(ROUTE + '/history/capacity', { token, keep });
+  const list = async path => JSON.parse((await req(ROUTE + '/history?' + new URLSearchParams({ path }))).text).entries ?? [];
+  const readVersion = id => req(ROUTE + '/history/read?' + new URLSearchParams({ id }));
+  const restore = (id, path, expectedVersion) => postJson(ROUTE + '/history/restore', { id, path, mode: 'restore', expectedVersion });
+  const remove = (path, confirm) => postJson(ROUTE + '/delete', { path, confirm });
+  const archiveDir = vault => {
+    const stat = statSync(vault);
+    const key = createHash('sha256').update(JSON.stringify([vault, `${stat.dev}:${stat.ino}`])).digest('hex');
+    return join(process.env.DOC_READER_HOME, 'history-v1', key);
+  };
+  const manifest = vault => join(archiveDir(vault), 'manifest.json');
+  const readManifest = vault => JSON.parse(readFileSync(manifest(vault), 'utf8'));
+  const writeManifest = (vault, state) => writeFileSync(manifest(vault), JSON.stringify(state));
+  const blob = (vault, id) => join(archiveDir(vault), `${id}.bin`);
+  const live = file => readFileSync(file, 'utf8');
+  const md = join(root, '保留.md');
+  const recent = join(root, '最近.md');
+  const deleted = join(root, '已删除.md');
+  const corrupt = join(root, '硬盘故障.md');
+  try {
+    await configure(root);
+    writeFileSync(md, '原版'); await save(md, '原版', '当前');
+    writeFileSync(recent, '最近版'); await save(recent, '最近版', '当前最近');
+    const age = readManifest(root);
+    const old = age.entries.find(entry => entry.rel === '保留.md');
+    const justUnder = age.entries.find(entry => entry.rel === '最近.md');
+    const now = Date.now();
+    old.at = now - 30.5 * day;
+    justUnder.at = now - 29.5 * day;
+    writeManifest(root, age);
+    const before = JSON.parse((await readVersion(old.id)).text);
+    let r = await restore(old.id, md, before.current.version);
+    check('history retention: restore keeps its expired source and archives the current version before overwrite',
+      r.status === 200 && live(md) === '原版' && (await readVersion(old.id)).status === 200
+      && (await list(md)).some(entry => entry.reason === 'restore'), r.text);
+    const orphan = blob(root, 'e'.repeat(24));
+    const unrelated = join(archiveDir(root), 'keep.bin');
+    const fakeBlob = blob(root, 'f'.repeat(24));
+    writeFileSync(orphan, 'abandoned staging');
+    writeFileSync(unrelated, 'unrelated');
+    symlinkSync(unrelated, fakeBlob);
+    r = await save(recent, '当前最近', '更新最近');
+    check('history retention: a 30.5-day version expires from the manifest and disk while a 29.5-day version survives',
+      r.status === 200 && !(await list(md)).some(entry => entry.id === old.id) && !existsSync(blob(root, old.id))
+      && (await readVersion(justUnder.id)).status === 200 && existsSync(blob(root, justUnder.id)), r.text);
+    check('history retention: commits sweep abandoned archive blobs and preserve unrelated files and symlinks',
+      !existsSync(orphan) && existsSync(fakeBlob) && live(unrelated) === 'unrelated');
+
+    writeFileSync(deleted, '删前版本');
+    await save(deleted, '删前版本', '删除时的原文');
+    r = await remove(deleted);
+    const deletedVersions = await list(deleted);
+    check('history cleanup: test fixtures include an independently deleted timeline',
+      r.status === 200 && !existsSync(deleted) && deletedVersions.length === 2 && deletedVersions.every(entry => entry.deleted), r.text);
+    const previewAfterDelete = JSON.parse((await preview('latest')).text);
+    const planned = previewAfterDelete.cleanup;
+    const unchanged = live(manifest(root));
+    const wrongMode = await clean(planned.token);
+    await configure(other);
+    const wrongVault = await clean(planned.token, 'latest');
+    await configure(root);
+    check('history cleanup: a preview token is bound to exact mode and library',
+      wrongMode.status === 409 && wrongVault.status === 409 && live(manifest(root)) === unchanged, JSON.stringify([wrongMode, wrongVault]));
+    writeFileSync(corrupt, '需回退');
+    await save(corrupt, '需回退', '其他新版本');
+    const beforeStale = live(manifest(root));
+    const stale = await clean(planned.token, 'latest');
+    check('history cleanup: a manifest change invalidates a confirmation without removing any version',
+      stale.status === 409 && live(manifest(root)) === beforeStale && existsSync(blob(root, deletedVersions[1].id)), stale.text);
+    const faultPreview = JSON.parse((await preview('latest')).text).cleanup;
+    const failedCleanup = await withBacklinkFs({
+      rename: rename => async (from, to) => {
+        if (to === manifest(root)) throw Object.assign(new Error('fixture disk full'), { code: 'ENOSPC' });
+        return rename(from, to);
+      },
+    }, () => clean(faultPreview.token, 'latest'));
+    check('history cleanup: a failed manifest publish leaves both the list and archived bodies intact',
+      failedCleanup.status === 507 && live(manifest(root)) === beforeStale && existsSync(blob(root, deletedVersions[1].id)), failedCleanup.text);
+    const expiredPlan = JSON.parse((await preview('latest')).text);
+    const wallClock = Date.now;
+    let expired;
+    try {
+      Date.now = () => wallClock() + 6 * 60_000;
+      expired = await clean(expiredPlan.cleanup.token, 'latest');
+    } finally { Date.now = wallClock; }
+    check('history cleanup: an expired confirmation cannot clean an unchanged manifest',
+      expired.status === 409 && live(manifest(root)) === beforeStale, expired.text);
+    const plan = JSON.parse((await preview('latest')).text);
+    const cleanup = await clean(plan.cleanup.token, 'latest');
+    const cleanupResult = JSON.parse(cleanup.text);
+    check('history cleanup: explicit latest mode reports exact capacity freed and retains the latest deleted note',
+      cleanup.status === 200 && cleanupResult.removed.entries === plan.cleanup.entries && cleanupResult.removed.bytes === plan.cleanup.bytes
+      && cleanupResult.usage.entries === plan.usage.entries - plan.cleanup.entries && cleanupResult.usage.bytes === plan.usage.bytes - plan.cleanup.bytes
+      && (await readVersion(deletedVersions[0].id)).status === 200 && !existsSync(blob(root, deletedVersions[1].id)), cleanup.text);
+    const expiring = readManifest(root);
+    expiring.entries.find(entry => entry.id === deletedVersions[0].id).at = now - 31 * day;
+    writeManifest(root, expiring);
+    const agePlan = JSON.parse((await preview()).text);
+    const ageCleanup = await clean(agePlan.cleanup.token);
+    check('history cleanup: default preview and confirmation remove only versions in the ordinary retention plan',
+      agePlan.cleanup.entries === 1 && ageCleanup.status === 200 && JSON.parse(ageCleanup.text).removed.bytes === agePlan.cleanup.bytes
+      && !existsSync(blob(root, deletedVersions[0].id)) && (await list(corrupt)).length === 1, ageCleanup.text);
+
+    const restoreFile = join(other, '恢复.md');
+    const removeFile = join(other, '删除.md');
+    await configure(other);
+    writeFileSync(restoreFile, '唯一旧版');
+    await save(restoreFile, '唯一旧版', '档案满时的当前版');
+    const full = readManifest(other);
+    const [source] = full.entries;
+    source.at = now - 10 * day; // The source is the oldest version, but protected by the restore.
+    const emptyDigest = createHash('sha256').update('').digest('hex');
+    const idFor = value => value.toString(16).padStart(24, '0');
+    const fake = (i, bytes, digest) => ({
+      ...source, id: idFor(i + 1), noteId: idFor(Math.floor(i / 50) + 3000),
+      rel: `占用-${Math.floor(i / 50)}.md`, originalRel: `占用-${Math.floor(i / 50)}.md`,
+      at: now - day + i, bytes, digest,
+    });
+    const countFill = Array.from({ length: 1999 }, (_, i) => fake(i, 0, emptyDigest));
+    // Reverse physical insertion order to verify eviction uses timestamps.
+    for (const row of countFill) writeFileSync(blob(other, row.id), '');
+    full.entries = [source, ...countFill.toReversed()];
+    writeManifest(other, full);
+    const sourcePreview = JSON.parse((await readVersion(source.id)).text);
+    const fullRestore = await restore(source.id, restoreFile, sourcePreview.current.version);
+    check('history capacity: count-only saturation preserves the oldest restore source and evicts the oldest unprotected blob',
+      fullRestore.status === 200 && live(restoreFile) === '唯一旧版' && readManifest(other).entries.length === 2000
+      && existsSync(blob(other, source.id)) && !existsSync(blob(other, countFill[0].id)) && existsSync(blob(other, countFill[1].id))
+      && (await list(restoreFile)).some(entry => entry.reason === 'restore'), fullRestore.text);
+    writeFileSync(removeFile, '满库仍需备份');
+    r = await remove(removeFile);
+    const [deletedWhileFull] = await list(removeFile);
+    check('history capacity: a full vault still backs up and deletes another Markdown note',
+      r.status === 200 && !existsSync(removeFile) && readManifest(other).entries.length === 2000 && deletedWhileFull?.deleted
+      && JSON.parse((await readVersion(deletedWhileFull.id)).text).text === '满库仍需备份' && !existsSync(blob(other, source.id)), r.text);
+
+    const blockBytes = byteLimit / 8;
+    const blockDigest = createHash('sha256').update(Buffer.alloc(blockBytes)).digest('hex');
+    const sizeFill = Array.from({ length: 8 }, (_, i) => fake(4000 + i, blockBytes, blockDigest));
+    for (const row of sizeFill) {
+      const file = blob(other, row.id);
+      writeFileSync(file, '');
+      truncateSync(file, blockBytes);
+    }
+    full.entries = sizeFill;
+    writeManifest(other, full);
+    const updated = await save(restoreFile, '唯一旧版', '超过字节容量后的新版');
+    const bytesUsed = readManifest(other).entries.reduce((sum, entry) => sum + entry.bytes, 0);
+    check('history capacity: byte-only saturation evicts the oldest blob even with fewer than ten entries',
+      updated.status === 200 && JSON.parse(updated.text).history?.saved && bytesUsed <= byteLimit && !existsSync(blob(other, sizeFill[0].id))
+      && existsSync(blob(other, sizeFill[1].id)), updated.text);
+    const oversized = join(other, '超出删除容量');
+    mkdirSync(oversized);
+    for (let i = 0; i < 9; i++) {
+      const file = join(oversized, i + '.md');
+      writeFileSync(file, '');
+      truncateSync(file, blockBytes);
+    }
+    const fullBytes = live(manifest(other));
+    const oversizedDelete = await remove(oversized, true);
+    check('history capacity: protected snapshots alone over the byte quota refuse the entire deletion',
+      oversizedDelete.status === 507 && readdirSync(oversized).length === 9 && live(manifest(other)) === fullBytes, oversizedDelete.text);
+  } finally {
+    await postJson(ROUTE + '/config', prior);
+    rmSync(archiveDir(root), { recursive: true, force: true });
+    rmSync(archiveDir(other), { recursive: true, force: true });
+    rmSync(root, { recursive: true, force: true });
+    rmSync(other, { recursive: true, force: true });
+  }
+}
+
+// Same physical file via a library alias, and a directory alias that changes
+// after a user edit has been prepared.
+{
+  const prior = JSON.parse((await req(ROUTE + '/config')).text);
+  const root = await fsPromises.realpath(mkdtempSync(join(tmpdir(), 'dr-history-alias-')));
+  const external = await fsPromises.realpath(mkdtempSync(join(tmpdir(), 'dr-history-alias-external-')));
+  const original = join(root, '真实目录');
+  const alias = join(root, '目录别名');
+  const file = join(original, 'note.md');
+  const aliasFile = join(alias, 'note.md');
+  const foreignFile = join(external, 'note.md');
+  const save = (path, baseContent, content) => postJson(ROUTE + '/save', { path, baseContent, content });
+  const versions = async path => JSON.parse((await req(ROUTE + '/history?' + new URLSearchParams({ path }))).text).entries ?? [];
+  const contents = file => readFileSync(file, 'utf8');
+  try {
+    await postJson(ROUTE + '/config', { notesDir: root });
+    mkdirSync(original);
+    symlinkSync(original, alias);
+    writeFileSync(file, '原始内容');
+    writeFileSync(foreignFile, '库外正文');
+    const first = await save(aliasFile, '原始内容', '别名保存');
+    const [viaAlias] = await versions(aliasFile);
+    const [viaCanonical] = await versions(file);
+    check('history alias: saving through a library-local directory alias uses the same canonical timeline',
+      first.status === 200 && JSON.parse(first.text).history?.saved && viaAlias?.rel === '真实目录/note.md'
+      && viaAlias.id === viaCanonical?.id && contents(file) === '别名保存', first.text);
+    let replaced = false;
+    const result = await withBacklinkFs({
+      chmod: chmod => async (path, ...args) => {
+        if (dirname(path) === original && basename(path).startsWith('.note.md.dsh-save-')) {
+          replaced = true;
+          unlinkSync(alias);
+          symlinkSync(external, alias);
+        }
+        return chmod(path, ...args);
+      },
+    }, () => save(aliasFile, '别名保存', '准备落盘'));
+    const escaped = await save(aliasFile, '库外正文', '不能覆盖');
+    const escapedDelete = await postJson(ROUTE + '/delete', { path: aliasFile });
+    check('history alias: replaced and escaping aliases refuse save and deletion without touching either file',
+      replaced && result.status === 409 && escaped.status === 403 && escapedDelete.status === 403
+      && contents(file) === '别名保存' && contents(foreignFile) === '库外正文', JSON.stringify([result.status, escaped.status, escapedDelete.status]));
+    unlinkSync(alias);
+    symlinkSync(original, alias);
+    const removed = await postJson(ROUTE + '/delete', { path: aliasFile });
+    check('history alias: alias deletion backs up and marks the canonical note',
+      removed.status === 200 && JSON.parse(removed.text).history?.saved && !existsSync(file)
+      && (await versions(file)).every(entry => entry.deleted), removed.text);
+
+    for (const ext of ['md', 'txt']) {
+      const target = join(original, `并发.${ext}`);
+      writeFileSync(target, '编辑基线');
+      let edited = false;
+      const changed = await withBacklinkFs({
+        chmod: chmod => async (path, ...args) => {
+          if (dirname(path) === original && basename(path).startsWith(`.并发.${ext}.dsh-save-`)) {
+            edited = true;
+            const replacement = join(original, 'external-replacement.tmp');
+            writeFileSync(replacement, '另一个编辑器');
+            await fsPromises.rename(replacement, target);
+          }
+          return chmod(path, ...args);
+        },
+      }, () => save(target, '编辑基线', '保存时发现冲突'));
+      check(`save recheck: .${ext} revalidates the file immediately before publishing the write`,
+        edited && changed.status === 409 && contents(target) === '另一个编辑器'
+        && !readdirSync(original).some(name => name.includes('.dsh-save-')), changed.text);
+    }
+
+    // Same-size, same-inode writes can share ctime and mtime within the
+    // filesystem's timestamp resolution. Keep actual bytes and freeze only
+    // the observed metadata to make this scheduling boundary deterministic.
+    for (const ext of ['md', 'txt']) {
+      const target = join(original, '同时间.' + ext);
+      writeFileSync(target, 'aaaa');
+      const snapshot = await fsPromises.lstat(target);
+      let touched = false;
+      const conflict = await withBacklinkFs({
+        chmod: chmod => async (temp, ...args) => {
+          if (dirname(temp) === original && basename(temp).startsWith('.同时间.' + ext + '.dsh-save-')) {
+            touched = true;
+            writeFileSync(target, 'bbbb');
+          }
+          return chmod(temp, ...args);
+        },
+        lstat: lstat => async (file, ...args) => file === target ? snapshot : lstat(file, ...args),
+        open: open => async (file, ...args) => {
+          const handle = await open(file, ...args);
+          if (file === target) handle.stat = async () => snapshot;
+          return handle;
+        },
+      }, () => save(target, 'aaaa', 'cccc'));
+      check('save recheck: same-size writes sharing all metadata cannot overwrite changed bytes .' + ext,
+        touched && conflict.status === 409 && contents(target) === 'bbbb', conflict.text);
+    }
+
+    const serial = join(original, '文件锁.txt');
+    const serialAlias = join(alias, '文件锁.txt');
+    writeFileSync(serial, '同一基线');
+    let phase = 0, preflightRead = false, resolvePause, resume, markAliasLookup;
+    const paused = new Promise(resolve => { resolvePause = resolve; });
+    const lookup = new Promise(resolve => { markAliasLookup = resolve; });
+    const pair = await withBacklinkFs({
+      open: open => async (path, flags, ...args) => {
+        if (typeof path === 'string' && path.startsWith(join(original, '.文件锁.txt.dsh-save-')) && !phase) {
+          phase = 1;
+          await new Promise(resolve => { resume = resolve; resolvePause(); });
+        }
+        // Preparation resolves both names before queuing; opening the file's
+        // content must wait until the first route releases the local lock.
+        if (path === serial && phase === 1) preflightRead = true;
+        return open(path, flags, ...args);
+      },
+      realpath: realpath => async (path, ...args) => {
+        if (path === alias && phase === 1) markAliasLookup();
+        return realpath(path, ...args);
+      },
+    }, async () => {
+      const one = save(serial, '同一基线', '第一个保存');
+      try {
+        await Promise.race([paused, one.then(reply => { throw Error('write did not pause: ' + reply.text); })]);
+        const two = save(serialAlias, '同一基线', '第二个保存');
+        await Promise.race([lookup, two.then(reply => { throw Error('alias was not opened: ' + reply.text); })]);
+        await sleep(100);
+        phase = 2;
+        resume();
+        return Promise.all([one, two]);
+      } finally { resume?.(); }
+    });
+    check('file lock: same canonical file reached by a directory alias cannot enter a second editor preflight',
+      !preflightRead && pair[0].status === 200 && pair[1].status === 409 && contents(serial) === '第一个保存',
+      JSON.stringify({ preflightRead, statuses: pair.map(reply => reply.status) }));
+
+    const raceNote = join(original, '快照前修改.md');
+    writeFileSync(raceNote, '显示正文');
+    let reads = 0, intervened = false;
+    const stale = await withBacklinkFs({
+      lstat: lstat => async (path, ...args) => {
+        // Resolution checks the leaf twice. The editor checkout reads it three
+        // more times. The next lstat opens the snapshot under the archive lock.
+        if (path === raceNote && ++reads === 6) {
+          intervened = true;
+          writeFileSync(raceNote, '快照前已由别人写入');
+        }
+        return lstat(path, ...args);
+      },
+    }, () => save(raceNote, '显示正文', '不能覆盖前一个写入'));
+    check('save recheck: preflight bytes must equal the later snapshot, or no save occurs',
+      intervened && stale.status === 409 && contents(raceNote) === '快照前已由别人写入' && !(await versions(raceNote)).length, stale.text);
+  } finally {
+    await postJson(ROUTE + '/config', prior);
+    rmSync(root, { recursive: true, force: true });
+    rmSync(external, { recursive: true, force: true });
+  }
+}
+
+// Note search order, cursor capacity and in-flight revalidation.
+{
+  const prior = JSON.parse((await req(ROUTE + '/config')).text);
+  const box = await fsPromises.realpath(mkdtempSync(join(tmpdir(), 'dr-search-contract-')));
+  const root = join(box, 'library');
+  const nextRoot = join(box, 'replacement');
+  const note = join(root, 'a', 'note.md');
+  const needle = '分页证据';
+  const search = async (params = {}, opts) => {
+    const result = await req(ROUTE + '/note-search?' + new URLSearchParams({ q: needle, dir: 'a', ...params }), opts);
+    return { status: result.status, body: JSON.parse(result.text) };
+  };
+  const expired = response => response.status === 409 && response.body.status === 'expired'
+    && response.body.rows === undefined && response.body.nextCursor === undefined;
+  const savedTail = response => response.status === 200 && response.body.nextCursor === null
+    && response.body.rows?.map(row => row.line).join() === '51,52';
+  try {
+    mkdirSync(dirname(note), { recursive: true });
+    writeFileSync(note, (needle + '\n').repeat(52));
+    writeFileSync(join(root, 'a-x.md'), '# 同前缀文件\n');
+    writeFileSync(join(root, 'z.md'), '# 末尾文件\n');
+    await postJson(ROUTE + '/config', { notesDir: root });
+
+    const list = await req(ROUTE + '/note-list');
+    const rels = JSON.parse(list.text).notes?.map(row => row.rel);
+    check('note-list: full relative paths order a-x.md before a/note.md',
+      list.status === 200 && rels?.join() === 'a-x.md,a/note.md,z.md', rels);
+
+    const cursors = [];
+    for (let i = 0; i < 17; i++) cursors.push((await search()).body.nextCursor);
+    const oldest = await search({ cursor: cursors[0] });
+    const retained = [];
+    for (const cursor of cursors.slice(1)) retained.push(await search({ cursor }));
+    check('note-search: a seventeenth cursor evicts the oldest and leaves all sixteen newer pages readable',
+      cursors.every(Boolean) && new Set(cursors).size === 17 && expired(oldest) && retained.every(savedTail),
+      JSON.stringify({ oldest: oldest.status, retained: retained.map(row => row.status) }));
+
+    const ready = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    let reads = 0;
+    await withBacklinkFs({
+      open: open => async (file, ...args) => {
+        if (file === note && ++reads <= 4) {
+          if (reads === 4) ready.resolve(true);
+          await release.promise;
+        }
+        return open(file, ...args);
+      },
+    }, async () => {
+      const active = Promise.allSettled(Array.from({ length: 4 }, () => search({}, { signal: AbortSignal.timeout(10000) })));
+      let admitted, busy, readsWhileBusy, finished;
+      try {
+        admitted = await Promise.race([ready.promise, sleep(5000, false, { ref: false })]);
+        if (admitted) busy = await search({}, { signal: AbortSignal.timeout(5000) });
+        readsWhileBusy = reads;
+      } finally {
+        release.resolve();
+        finished = await active;
+      }
+      check('note-search: four scans may run and the fifth gets a busy response before reading a note',
+        admitted && busy?.status === 503 && /搜索繁忙/u.test(busy.body.error ?? '') && readsWhileBusy === 4
+        && finished.every(response => response.value?.status === 200 && response.value.body.rows?.length === 50),
+        JSON.stringify({ busy: busy?.status, readsWhileBusy, finished: finished.map(response => response.value?.status ?? response.status) }));
+    });
+    check('note-search: completing the active scans frees capacity for another request', (await search()).status === 200);
+
+    const now = Date.now;
+    const issuedAt = now();
+    let clock = issuedAt;
+    let reading = false;
+    try {
+      Date.now = () => clock;
+      const { body: first } = await search();
+      clock = issuedAt + 5 * 60_000 - 1;
+      const page = await withBacklinkFs({
+        open: open => async (file, ...args) => {
+          if (file === note) { reading = true; clock = issuedAt + 5 * 60_000; }
+          return open(file, ...args);
+        },
+      }, () => search({ cursor: first.nextCursor }));
+      check('note-search: a cursor that reaches its expiry while the next page is reading returns 409 with no page',
+        !!first.nextCursor && reading && expired(page), JSON.stringify({ reading, status: page.status }));
+    } finally { Date.now = now; }
+
+    mkdirSync(join(nextRoot, 'a'), { recursive: true });
+    writeFileSync(join(nextRoot, 'a', 'new.md'), needle + '来自替换库\n');
+    const { body: first } = await search();
+    let swapped = false;
+    const stale = await withBacklinkFs({
+      open: open => async (file, ...args) => {
+        const handle = await open(file, ...args);
+        if (file === note) {
+          const close = handle.close.bind(handle);
+          handle.close = async () => {
+            await close();
+            // The old body and its identity were read through this handle. Replace the library at the same path.
+            await fsPromises.rename(root, join(box, 'retired'));
+            await fsPromises.rename(nextRoot, root);
+            swapped = true;
+          };
+        }
+        return handle;
+      },
+    }, () => search({ cursor: first.nextCursor }));
+    const fresh = await search();
+    check('note-search: replacing the library at the same path during a scan expires the page and a fresh query sees the new library',
+      !!first.nextCursor && swapped && expired(stale) && fresh.status === 200 && fresh.body.rows?.length === 1
+      && fresh.body.rows[0].rel === 'a/new.md' && fresh.body.rows[0].text === needle + '来自替换库',
+      JSON.stringify({ swapped, stale: stale.status, fresh: fresh.body.rows?.map(row => row.rel) }));
+  } finally {
+    await postJson(ROUTE + '/config', prior);
+    rmSync(box, { recursive: true, force: true });
+  }
+}
+
+// DR-44.1 / DR-45.1–3: user-facing search has a bounded, cancellable scan and
+// a cursor tied to the original query, library and on-disk file versions.
+{
+  const before = JSON.parse((await req(ROUTE + '/config')).text);
+  const root = await fsPromises.realpath(mkdtempSync(join(tmpdir(), 'dr-note-query-')));
+  const other = mkdtempSync(join(tmpdir(), 'dr-note-query-away-'));
+  const fixture = join(root, '项目 甲');
+  const nameRequest = () => req(ROUTE + '/note-list');
+  const searchUrl = (q, query = {}) => ROUTE + '/note-search?' + new URLSearchParams({ q, ...query });
+  const find = async (q, query, opts) => {
+    const r = await req(searchUrl(q, query), opts);
+    return { status: r.status, data: JSON.parse(r.text) };
+  };
+  const lineHash = text => {
+    let hash = 2166136261;
+    for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);
+    return hash >>> 0;
+  };
+  try {
+    await postJson(ROUTE + '/config', { notesDir: root });
+    mkdirSync(fixture);
+    mkdirSync(join(root, '.obsidian'));
+    mkdirSync(join(root, 'assets'));
+    writeFileSync(join(root, '从未打开.Markdown'), '独立匹配\n');
+    writeFileSync(join(root, '普通文本.txt'), '独立匹配\n');
+    writeFileSync(join(root, '.隐藏.md'), '独立匹配\n');
+    writeFileSync(join(root, '.obsidian', '藏档.md'), '独立匹配\n');
+    writeFileSync(join(root, 'assets', '附件.md'), '独立匹配\n');
+    writeFileSync(join(other, '另一库.md'), '独立匹配\n');
+    symlinkSync(join(other, '另一库.md'), join(root, '链接.md'));
+    symlinkSync(other, join(root, '链接目录'), 'dir');
+    for (let i = 0; i < 10; i++) {
+      const text = Array.from({ length: 9 }, (_, j) => '  片段 ' + j + ' CLUE [2] 中文 CLUE [2] 中文').join('\r\n');
+      writeFileSync(join(fixture, String(i) + '.md'), '\uFEFF' + text + '\r\n');
+    }
+    const deep = join(root, 'a', 'b', 'c', 'd', 'e', 'f');
+    mkdirSync(deep, { recursive: true });
+    writeFileSync(join(deep, '第七层.md'), '独立匹配');
+    writeFileSync(join(root, '超大.md'), 'x'.repeat(2 * 1024 * 1024 + 1));
+
+    let opened = 0;
+    const list = await withBacklinkFs({
+      open: open => async (p, ...args) => { if (String(p).startsWith(root + '/')) opened += 1; return open(p, ...args); },
+      readFile: read => async (p, ...args) => { if (String(p).startsWith(root + '/')) opened += 1; return read(p, ...args); },
+    }, nameRequest);
+    const catalog = JSON.parse(list.text);
+    check('note-list: names include unopened and large Markdown without opening note bodies',
+      list.status === 200 && opened === 0 && catalog.root === root && catalog.notes.length === 12 && catalog.scanned === 12
+      && catalog.notes.some(n => n.path === join(root, '从未打开.Markdown') && n.rel === '从未打开.Markdown' && n.name === '从未打开')
+      && catalog.notes.some(n => n.rel === '超大.md') && catalog.truncated === true && catalog.scope.depthLimit === 1,
+      JSON.stringify({ opened, names: catalog.notes?.map(n => n.rel), scope: catalog.scope }));
+
+    const query = 'clue [2] 中文';
+    const first = await find(query, { dir: '项目 甲/' });
+    const firstRows = first.data.rows ?? [];
+    const firstLine = '  片段 0 CLUE [2] 中文 CLUE [2] 中文';
+    const nextLine = '  片段 1 CLUE [2] 中文 CLUE [2] 中文';
+    const expectedDocHash = lineHash(Array.from({ length: 9 }, (_, j) => '  片段 ' + j + ' CLUE [2] 中文 CLUE [2] 中文\n').join(''));
+    check('note-search: a literal case-insensitive phrase matches one row, with intact BOM/CRLF offsets and context',
+      first.status === 200 && firstRows.length === 50 && first.data.matched === 50 && !!first.data.nextCursor
+      && firstRows[0].rel === '项目 甲/0.md' && firstRows[0].line === 1 && firstRows[0].column === firstLine.indexOf('CLUE')
+      && firstRows[0].text === firstLine.trim() && firstRows[0].lineHash === lineHash(firstLine) && firstRows[0].docHash === expectedDocHash
+      && firstRows[0].beforeHash === null && firstRows[0].afterHash === lineHash(nextLine)
+      && firstRows[0].snippet.includes('CLUE [2] 中文'), JSON.stringify(firstRows[0]));
+    const options = { dir: '项目 甲', cursor: first.data.nextCursor };
+    const last = await find(query, options);
+    const replay = await find(query, options);
+    const combined = firstRows.concat(last.data.rows ?? []);
+    const expected = Array.from({ length: 90 }, (_, i) => '项目 甲/' + Math.floor(i / 9) + '.md:' + (i % 9 + 1));
+    check('note-search: pages cover the ninth note and seventh hit without duplicating a mid-file boundary',
+      last.status === 200 && last.data.nextCursor === null && last.data.matched === 90 && last.data.scanned === 10
+      && !last.data.truncated && JSON.stringify(combined.map(n => n.rel + ':' + n.line)) === JSON.stringify(expected),
+      JSON.stringify({ scanned: last.data.scanned, matched: last.data.matched, tail: combined.slice(-3) }));
+    check('note-search: a repeated page request returns identical rows and counts',
+      replay.status === 200 && JSON.stringify(replay.data) === JSON.stringify(last.data));
+    check('note-search: a cursor cannot change query or searched folder',
+      (await find('missing', options)).data.status === 'expired'
+      && (await find(query, { cursor: first.data.nextCursor })).status === 409);
+    check('note-search: a made-up cursor reports expiry',
+      (await find(query, { cursor: 'deadbeef' })).status === 409);
+
+    const now = Date.now;
+    try {
+      Date.now = () => now() + 6 * 60_000;
+      check('note-search: past its lifetime a cursor reports expiry',
+        (await find(query, options)).data.status === 'expired');
+    } finally { Date.now = now; }
+    const external = (await find(query, { dir: '项目 甲' })).data.nextCursor;
+    writeFileSync(join(fixture, '0.md'), '内容已在本插件外修改。');
+    check('note-search: an external edit expires a cursor before it can mix two revisions',
+      (await find(query, { dir: '项目 甲', cursor: external })).status === 409);
+    const onWrite = (await find(query, { dir: '项目 甲' })).data.nextCursor;
+    const modified = await postJson(ROUTE + '/save', { path: join(fixture, '0.md'), baseContent: '内容已在本插件外修改。', content: '搜索之后从阅读器保存。' });
+    check('note-search: regular plugin save expires existing cursors',
+      modified.status === 200 && (await find(query, { dir: '项目 甲', cursor: onWrite })).status === 409);
+    const onRename = (await find(query, { dir: '项目 甲' })).data.nextCursor;
+    const renamed = await postJson(ROUTE + '/rename', { path: join(fixture, '9.md'), name: '最后改名' });
+    check('note-search: rename expires an open cursor',
+      renamed.status === 200 && (await find(query, { dir: '项目 甲', cursor: onRename })).status === 409);
+    const onSwitch = (await find(query, { dir: '项目 甲' })).data.nextCursor;
+    await postJson(ROUTE + '/config', { notesDir: other });
+    check('note-search: a cursor cannot enumerate the library after the configured root changes',
+      (await find(query, { dir: '项目 甲', cursor: onSwitch })).status === 409);
+    await postJson(ROUTE + '/config', { notesDir: root });
+    check('note-search: switching back to the previous library still requires a new query',
+      (await find(query, { dir: '项目 甲', cursor: onSwitch })).status === 409);
+
+    const whole = await find('独立匹配');
+    check('note-search: ignored formats, hidden files and symlinks never add results',
+      whole.data.rows?.length === 1 && whole.data.rows[0].rel === '从未打开.Markdown'
+      && whole.data.truncated && whole.data.scope.depthLimit === 1 && whole.data.scope.tooLarge === 1,
+      JSON.stringify(whole.data));
+    const beyond = await find('独立匹配', { dir: 'a/b/c/d/e/f' });
+    check('note-search: choosing a deep folder does not bypass the original library depth',
+      beyond.status === 200 && beyond.data.rows?.length === 0 && beyond.data.truncated && beyond.data.scope.depthLimit === 1);
+    for (const invalidDir of ['../另一库', '/绝对目录', 'C:/绝对目录', '项目 甲/../assets', '.obsidian', 'assets', '链接目录']) {
+      const refused = await find('独立匹配', { dir: invalidDir });
+      check('note-search: outside or excluded folder is refused (' + invalidDir + ')', refused.status === 400);
+    }
+    check('note-search: missing or unauthorized inputs do not look like empty search results',
+      (await find('missing', { dir: '不存在目录' })).status === 404
+      && (await find('')).status === 400 && (await find('第一行\n第二行')).status === 400
+      && (await req(searchUrl(query), { headers: { 'sec-fetch-site': 'cross-site' } })).status === 403
+      && (await postJson(searchUrl(query), {})).status === 405);
+
+    const deniedFile = join(root, 'denied.md');
+    writeFileSync(deniedFile, '只出现在无法读取的笔记');
+    const partial = await withBacklinkFs({
+      open: open => async (p, ...args) => {
+        if (p === deniedFile) throw Object.assign(new Error('test read failure'), { code: 'EACCES' });
+        return open(p, ...args);
+      },
+    }, () => find('只出现在无法读取的笔记'));
+    check('note-search: file read failure is counted separately from a true zero-result scan',
+      partial.status === 200 && partial.data.rows.length === 0 && partial.data.truncated && partial.data.scope.unreadableFiles === 1);
+    const noHits = await find('这一句绝对不会出现', { dir: '项目 甲' });
+    check('note-search: zero results from a completely scanned scope have no warning or further cursor',
+      noHits.status === 200 && noHits.data.scanned === 10 && noHits.data.matched === 0 && !noHits.data.truncated && !noHits.data.nextCursor);
+
+    const formats = join(root, '编码');
+    mkdirSync(formats);
+    writeFileSync(join(formats, 'gbk.md'), Buffer.from([0xc4, 0xe3, 0xba, 0xc3]));
+    writeFileSync(join(formats, 'utf16.md'), Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from('你好\r\n', 'utf16le')]));
+    const encoded = await find('你好', { dir: '编码' });
+    check('note-search: Markdown in UTF-16 or GBK follows the reader decoder',
+      encoded.data.rows?.length === 2 && encoded.data.rows.every(m => m.column === 0 && m.lineHash === lineHash('你好')));
+
+    const budget = join(root, '读取预算');
+    mkdirSync(budget);
+    for (let i = 0; i < 8; i++) writeFileSync(join(budget, String(i) + '.md'), 'x'.repeat(2 * 1024 * 1024));
+    writeFileSync(join(budget, '9.md'), '只在下一批查到');
+    const limited = await find('只在下一批查到', { dir: '读取预算' });
+    const afterBudget = await find('只在下一批查到', { dir: '读取预算', cursor: limited.data.nextCursor });
+    check('note-search: reaching the per-request read budget can yield an empty page with a valid cursor',
+      limited.status === 200 && limited.data.scanned === 8 && limited.data.matched === 0 && !!limited.data.nextCursor
+      && !limited.data.truncated && afterBudget.status === 200 && afterBudget.data.matched === 1 && afterBudget.data.scanned === 9);
+
+    const begun = Promise.withResolvers();
+    const unpause = Promise.withResolvers();
+    const ac = new AbortController();
+    let scheduled = 0;
+    await withBacklinkFs({
+      open: open => async (p, ...args) => {
+        if (String(p).startsWith(fixture + '/')) {
+          scheduled += 1;
+          if (scheduled === 1) { begun.resolve(true); await unpause.promise; }
+        }
+        return open(p, ...args);
+      },
+    }, async () => {
+      const pending = find(query, { dir: '项目 甲' }, { signal: ac.signal }).catch(error => error);
+      const reached = await Promise.race([begun.promise, sleep(2000).then(() => false)]);
+      ac.abort();
+      const outcome = await pending;
+      await sleep(25); // let the HTTP peer deliver its close before unpausing IO
+      unpause.resolve();
+      await sleep(80);
+      check('note-search: closing a request cancels the next file read',
+        reached && outcome?.name === 'AbortError' && scheduled === 1, String(scheduled));
+    });
+
+    const caps = join(root, '覆盖上限');
+    mkdirSync(caps);
+    for (let i = 0; i < 2000; i++) writeFileSync(join(caps, 'n' + String(i).padStart(4, '0') + '.md'), '');
+    writeFileSync(join(caps, 'zz.md'), '只有第 2001 篇命中');
+    const overCap = await find('只有第 2001 篇命中', { dir: '覆盖上限' });
+    check('note-search: 2001st-file miss explicitly reports the scope limit',
+      overCap.status === 200 && overCap.data.matched === 0 && overCap.data.scanned === 2000 && overCap.data.truncated
+      && overCap.data.scope.noteLimit && !overCap.data.nextCursor);
+    await postJson(ROUTE + '/config', { notesDir: join(root, '从未打开.Markdown') });
+    check('note-list and note-search: broken root is an explicit 503',
+      (await nameRequest()).status === 503 && (await find('foo')).status === 503);
+  } finally {
+    await postJson(ROUTE + '/config', before);
+    rmSync(root, { recursive: true, force: true });
+    rmSync(other, { recursive: true, force: true });
+  }
+}
+
 const backlinksFor = async (path, fresh = false) => {
   const q = new URLSearchParams({ path, ...(fresh ? { fresh: '1' } : {}) });
   const response = await req(`${ROUTE}/backlinks?${q}`);
   return { http: response.status, ...JSON.parse(response.text) };
 };
+
+// DR-42: replay click, hover preview, heading embed and backlink attribution
+// against the same synthetic vaults. Use the registered Host routes throughout.
+{
+  const prior = JSON.parse((await req(ROUTE + '/config')).text);
+  const roots = [];
+  const makeVault = async (files) => {
+    const root = mkdtempSync(join(tmpdir(), 'dr-wiki-agreement-'));
+    roots.push(root);
+    const write = (rel, text) => {
+      const path = join(root, ...rel.split('/'));
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, text);
+      return path;
+    };
+    for (const [rel, text] of Object.entries(files)) write(rel, text);
+    await postJson(ROUTE + '/config', { notesDir: root });
+    return { root, write };
+  };
+  const get = async (route, opts) => {
+    const r = await req(ROUTE + '/' + route + '?' + new URLSearchParams(opts));
+    return { http: r.status, ...JSON.parse(r.text) };
+  };
+  const entries = (target, from) => Promise.all([
+    get('resolve', { target, from: dirname(from) }),
+    get('embed', { target, from }),
+    get('embed', { target, from, heading: '要点' }),
+  ]);
+  const text = (rel) => `# 笔记\n\n## 要点\n\n${rel}\n`;
+  const ref = (name) => `[[${name}]]\r\n![[${name}#要点|摘录]]\r\n`;
+  const agreement = async (label, name, notes, chosen) => {
+    const sourceRel = '日志/记录.md';
+    const original = ref(name);
+    const { root } = await makeVault({
+      [sourceRel]: original, ...Object.fromEntries(notes.map((rel) => [rel, text(rel)])),
+    });
+    const source = join(root, sourceRel);
+    const replies = await entries(name, source);
+    const expect = join(root, chosen);
+    check(label + ': click, whole-note preview and heading embed agree',
+      replies.every((r) => r.http === 200 && r.path === expect)
+      && replies[0].ok === true && replies[0].ambiguous === false && replies[0].candidates === 1
+      && replies[1].kind === 'note' && replies[1].markdown === text(chosen)
+      && replies[2].kind === 'note' && replies[2].heading === '要点' && replies[2].markdown === chosen,
+      JSON.stringify(replies));
+    const links = await Promise.all(notes.map((rel) => backlinksFor(join(root, rel))));
+    check(label + ': the two backlink rows belong only to the same resolved path, without modifying the source',
+      links.every((reply, i) => reply.http === 200 && (notes[i] === chosen
+        ? reply.links.length === 2 && reply.links.every((row) => row.path === source)
+        : reply.links.length === 0)) && readFileSync(source, 'utf8') === original);
+    return { root, source };
+  };
+  try {
+    await agreement('DR-42 normal', '正常', ['正常.md'], '正常.md');
+    await agreement('DR-42 suffix', '旁支/定位目标', ['外层/旁支/定位目标.md'], '外层/旁支/定位目标.md');
+    await agreement('DR-42 full path before suffix', '旁支/定位目标',
+      ['外层/旁支/定位目标.md', '旁支/定位目标.markdown'], '旁支/定位目标.markdown');
+    await agreement('DR-42 adjacent before root and suffix', '旁支/定位目标',
+      ['日志/旁支/定位目标.md', '外层/旁支/定位目标.md', '旁支/定位目标.md'], '日志/旁支/定位目标.md');
+    const mixed = await agreement('DR-42 exact spelling before case-folded name', 'Plan',
+      ['A/plan.md', '项目资料/Plan.md'], '项目资料/Plan.md');
+    const differentCase = join(mixed.root, 'A', 'plan.md');
+    const preserved = readFileSync(differentCase, 'utf8');
+    const rename = await postJson(ROUTE + '/rename', { path: join(mixed.root, '项目资料', 'Plan.md'), name: '新计划' });
+    const renamed = JSON.parse(rename.text);
+    const renamedReplies = await entries('新计划', mixed.source);
+    check('DR-42 rename: only links proved to point at the renamed note follow it immediately, with label and CRLF intact',
+      rename.status === 200 && renamed.wiki.links === 2 && readFileSync(mixed.source, 'utf8') === ref('新计划')
+      && readFileSync(differentCase, 'utf8') === preserved
+      && renamedReplies.every((r) => r.http === 200 && r.path === renamed.path)
+      && (await backlinksFor(renamed.path)).links.length === 2);
+    const { root } = await makeVault({
+      '日志/记录.md': ref('Plan') + '[[项目资料/Plan#要点 | 保留 ]]\r\n',
+      'A/Plan.md': text('A/Plan.md'),
+      '项目资料/Plan.md': text('项目资料/Plan.md'),
+    });
+    const source = join(root, '日志', '记录.md');
+    const alternatives = await entries('Plan', source);
+    const paths = ['A/Plan.md', '项目资料/Plan.md'];
+    const expected = paths.map((rel) => ({ path: join(root, rel), rel, name: 'Plan' }));
+    check('DR-42 ambiguity: all three routes return the same ranked relative paths and no automatic destination',
+      alternatives.every((r) => r.http === 409 && r.ok === false && r.status === 'ambiguous' && r.ambiguous === true
+        && r.candidates === 2 && !Object.hasOwn(r, 'path') && JSON.stringify(r.choices) === JSON.stringify(expected)), JSON.stringify(alternatives));
+    check('DR-42 ambiguity: only an explicit unambiguous link counts as a backlink',
+      (await backlinksFor(expected[0].path)).links.length === 0
+      && (await backlinksFor(expected[1].path)).links.map((x) => x.raw).join() === '[[项目资料/Plan#要点 | 保留 ]]');
+    mkdirSync(join(root, '归档'));
+    const move = await postJson(ROUTE + '/move', { path: join(root, '项目资料'), to: join(root, '归档') });
+    const moved = JSON.parse(move.text);
+    const afterMove = readFileSync(source, 'utf8');
+    check('DR-42 move: whole-library path follows the moved note, same-name ambiguous links and the other note are untouched',
+      move.status === 200 && moved.wiki?.links === 1 && moved.wiki?.skipped?.ambiguous === 2
+      && afterMove === ref('Plan') + '[[归档/项目资料/Plan#要点 | 保留 ]]\r\n'
+      && readFileSync(expected[0].path, 'utf8') === text('A/Plan.md'), JSON.stringify([moved, afterMove]));
+    const afterMoveReplies = await entries('归档/项目资料/Plan', source);
+    const movedPath = join(root, '归档', '项目资料', 'Plan.md');
+    check('DR-42 move: fresh lookup, preview, embed and backlinks follow the newly written explicit path',
+      afterMoveReplies.every((r) => r.http === 200 && r.path === movedPath)
+      && (await backlinksFor(movedPath)).links.length === 1
+      && (await entries('Plan', source)).every((r) => r.http === 409 && r.status === 'ambiguous'));
+    await agreement('DR-42 explicit extension distinguishes same stem', '同名.markdown',
+      ['同名.md', '同名.markdown'], '同名.markdown');
+    const extTest = await makeVault({
+      '来源.md': ref('同名'), '同名.md': text('md'), '同名.markdown': text('markdown'), '甲/唯一.md': text('唯一'),
+    });
+    check('DR-42 extension omitted: two exact same-stem files are distinct choices',
+      (await entries('同名', join(extTest.root, '来源.md'))).every((r) => r.http === 409 && r.candidates === 2));
+
+    const wrongExt = await entries('甲/唯一.markdown', join(extTest.root, '来源.md'));
+    check('DR-42 explicit extension rejects the only candidate when it uses another extension',
+      wrongExt.every(r => r.http === 404 && r.ok !== true && !Object.hasOwn(r, 'path')), JSON.stringify(wrongExt));
+
+    const caseVault = await makeVault({
+      'Plan/x.md': text('local'), 'Other/x.md': text('other'), 'Plan/source.md': ref('x'), 'x.md': text('root'),
+    });
+    const suppliedCase = join(caseVault.root, 'plan');
+    const matchesDirectory = await fsPromises.realpath(suppliedCase).catch(() => null) === join(caseVault.root, 'Plan');
+    const caseResult = await get('resolve', { target: 'x', from: suppliedCase });
+    check('DR-42 a case variant uses the beside-note priority only if it spells the actual source directory',
+      caseResult.http === 200 && caseResult.path === join(caseVault.root, matchesDirectory ? 'Plan/x.md' : 'x.md'), JSON.stringify(caseResult));
+    const differentDirectory = await withBacklinkFs({
+      realpath: (real) => (path, ...args) => path === suppliedCase ? Promise.resolve(suppliedCase) : real(path, ...args),
+    }, () => get('resolve', { target: 'x', from: suppliedCase }));
+    check('DR-42 a distinct casing of a sibling directory cannot override an exact root match',
+      differentDirectory.http === 200 && differentDirectory.path === join(caseVault.root, 'x.md'), JSON.stringify(differentDirectory));
+
+    const symlinkVault = await makeVault({ 'real/note.md': text('inside') });
+    const outsideVault = mkdtempSync(join(tmpdir(), 'dr-wiki-resolve-outside-'));
+    roots.push(outsideVault);
+    writeFileSync(join(outsideVault, 'note.md'), 'OUTSIDE');
+    const resolvedBeforeSwap = await get('resolve', { target: 'real/note' });
+    await fsPromises.rename(join(symlinkVault.root, 'real'), join(symlinkVault.root, '.old'));
+    symlinkSync(outsideVault, join(symlinkVault.root, 'real'));
+    const resolvedAfterSwap = await get('resolve', { target: 'real/note' });
+    check('DR-42 resolve rejects an indexed path whose parent was replaced by an out-of-library symlink',
+      resolvedBeforeSwap.http === 200 && resolvedBeforeSwap.path === join(symlinkVault.root, 'real/note.md')
+      && resolvedAfterSwap.http === 404 && !Object.hasOwn(resolvedAfterSwap, 'path'),
+      JSON.stringify([resolvedBeforeSwap, resolvedAfterSwap]));
+
+    const partial = await makeVault({
+      '日志/记录.md': ref('Plan'),
+      '项目资料/Plan.md': text('项目资料/Plan.md'),
+      'a/b/c/d/e/f/Plan.md': text('too deep'), // another exact match exists beyond depth 6
+      '邻居.md': text('root direct link'),
+    });
+    const partialSource = join(partial.root, '日志/记录.md');
+    const results = await entries('Plan', partialSource);
+    check('DR-42 incomplete: a sole discovered fallback is not chosen when another directory was not scanned',
+      results.every((r) => r.http === 409 && r.status === 'incomplete' && r.scope.depthLimit === 1 && !Object.hasOwn(r, 'path'))
+      && (await backlinksFor(join(partial.root, '项目资料', 'Plan.md'))).links.length === 0, JSON.stringify(results));
+    const stillUnknown = await entries('没有这一篇', partialSource);
+    check('DR-42 incomplete: an absent match under a scan bound is not reported as a definite 404',
+      stillUnknown.every((r) => r.http === 409 && r.status === 'incomplete' && r.scope.depthLimit === 1));
+    check('DR-42 incomplete: a proven direct path in a fully listed directory is still usable',
+      (await entries('邻居', partialSource)).every((r) => r.http === 200 && r.path === join(partial.root, '邻居.md')));
+    check('DR-42 incomplete: an absent source-relative folder cannot shadow a proven library-relative path',
+      (await entries('项目资料/Plan', partialSource)).every((r) => r.http === 200 && r.path === join(partial.root, '项目资料', 'Plan.md')));
+    const renameInPartial = await postJson(ROUTE + '/rename', { path: join(partial.root, '项目资料', 'Plan.md'), name: '改名' });
+    check('DR-42 incomplete: a rename never rewrites an unproved fallback',
+      renameInPartial.status === 200 && JSON.parse(renameInPartial.text).wiki?.skipped?.incomplete === 2
+      && readFileSync(partialSource, 'utf8') === ref('Plan'));
+  } finally {
+    await postJson(ROUTE + '/config', prior);
+    for (const root of roots) rmSync(root, { recursive: true, force: true });
+  }
+}
 
 {
   const before = JSON.parse((await req(`${ROUTE}/config`)).text);
@@ -1805,6 +3078,11 @@ const backlinksFor = async (path, fresh = false) => {
       !exact.truncated && !exact.scope.noteLimit && exact.scanned === 1999 && cap.truncated && cap.scope.noteLimit
       && !cap.scope.entryLimit && cap.scanned === 1999 && cap.links.length === 1 && notIndexed.status === 'notIndexed'
       && notIndexed.scope.noteLimit && notIndexed.scanned === 0, JSON.stringify([exact.scope, cap.scope, notIndexed.scope]));
+    const cappedMiss = await req(ROUTE + '/resolve?target=missing-at-cap');
+    const directBeyondCap = await req(ROUTE + '/resolve?target=zzz-target.md');
+    check('DR-42 count cap: a fallback miss stays incomplete and a fully listed direct path remains usable',
+      cappedMiss.status === 409 && JSON.parse(cappedMiss.text).scope.noteLimit === true
+      && directBeyondCap.status === 200 && JSON.parse(directBeyondCap.text).path === excluded);
 
     const entryTarget = join(entryRoot, 'a-target.md');
     writeFileSync(entryTarget, '# target\n');
@@ -1824,6 +3102,23 @@ const backlinksFor = async (path, fresh = false) => {
     check('backlinks scope: a walk with over 20000 entries is distinguishable from the note cap',
       !entryExact.truncated && !entryExact.scope.entryLimit && entryOver.truncated && entryOver.scope.entryLimit
       && !entryOver.scope.noteLimit && entryOver.scanned === 0 && entryOver.links.length === 0);
+
+    // Leave one slot in the recursive entry budget. The first note in b/
+    // reaches the index, but the listing cannot establish a unique target.
+    mkdirSync(join(entryRoot, 'a'));
+    const partialFolder = join(entryRoot, 'b');
+    mkdirSync(partialFolder);
+    for (let i = 0; i < 5; i++) writeFileSync(join(partialFolder, `entry-${i}.md`), '# partial');
+    const direct = await withBacklinkFs({
+      readdir: (read) => async (path, ...args) => path !== join(entryRoot, 'a') ? read(path, ...args)
+        : Array.from({ length: 19996 }, (_, i) => ({
+          name: `fill-${i}.png`, isFile: () => true, isDirectory: () => false, isSymbolicLink: () => false,
+        })),
+    }, () => req(ROUTE + '/resolve?target=b%2Fentry-0&fresh=1'));
+    const directBody = JSON.parse(direct.text);
+    check('DR-42 an indexed direct hit in a partially listed directory remains unverified',
+      direct.status === 409 && directBody.status === 'incomplete' && directBody.scope?.entryLimit === true
+      && !Object.hasOwn(directBody, 'path'), direct.text);
   } finally {
     await postJson(ROUTE + '/config', before);
     for (const fixture of [root, largeRoot, entryRoot]) rmSync(fixture, { recursive: true, force: true });
@@ -2386,6 +3681,129 @@ ctx.get = savedGetAi;
   await postJson(`${ROUTE}/config`, { ...cfgBeforeNotes, notesDir: cfgBeforeNotes.notesDir || '' });
 }
 
+// DR-18: manual source confirmation is bound to the answer and file version
+// and a retried save of the same confirmation produces one note.
+{
+  const root = await fsPromises.realpath(mkdtempSync(join(tmpdir(), 'dr-answer-source-')));
+  const another = await fsPromises.realpath(mkdtempSync(join(tmpdir(), 'dr-answer-other-')));
+  const cfgBefore = JSON.parse((await req(ROUTE + '/config')).text);
+  const prevGet = ctx.get;
+  const fileName = '原文 #100% (稿).md';
+  const rel = '甲/' + fileName;
+  const otherRel = '乙/' + fileName;
+  const file = join(root, rel);
+  const excerpt = '原句 [引用] 👍🏽';
+  const source = '\uFEFF# 第一节\r\n引导句\r\n\r\n## 明确标题\r\n前缀 ' + excerpt + ' 尾句\r\n';
+  const visible = source.slice(1).replace(/\r\n/gu, '\n');
+  const requestPreview = body => postJson(ROUTE + '/notes/source-preview', body);
+  const save = body => postJson(ROUTE + '/notes/save', body);
+  const list = async () => JSON.parse((await req(ROUTE + '/note-list')).text);
+  const sessionId = 'source-A';
+  const messageId = 'same-committed-id';
+  const answer = { kind: 'answer', sessionId, messageId };
+  const inbox = join(root, '附出处');
+  let answerText = '甲的已发送回答\n\n~~~markdown\n# 未闭合围栏';
+  ctx.get = (name) => name === 'sessionQuery' ? {
+    readSession: async id => ({
+      events: [{ type: 'assistant/message', seq: 1, data: { message: { id: messageId, role: 'assistant',
+        content: [{ type: 'text', text: id === sessionId ? answerText : '乙的已发送回答' }] } } }],
+    }),
+    readTitleSnapshots: async () => [],
+  } : prevGet(name);
+  try {
+    await postJson(ROUTE + '/config', { notesDir: root, notesInbox: '附出处' });
+    mkdirSync(join(root, '甲'));
+    mkdirSync(join(root, '乙'));
+    writeFileSync(file, source);
+    writeFileSync(join(root, otherRel), '同名文件\n====\n\n~~~\n## 非标题\n~~~\n其他原句');
+    writeFileSync(join(another, fileName), '库外合成内容');
+    symlinkSync(join(another, fileName), join(root, '别名.md'));
+    const catalog = await list();
+    check('DR-18 library list uses distinct relative paths for two same-name notes',
+      catalog.notes.some(x => x.rel === rel) && catalog.notes.some(x => x.rel === otherRel) && !catalog.notes.some(x => x.rel === '别名.md'));
+    const basePreview = { ...answer, library: catalog.library };
+    const result = await requestPreview({ ...basePreview, rel });
+    const preview = JSON.parse(result.text);
+    check('DR-18 preview reads the selected note and exact heading without returning an absolute path',
+      result.status === 200 && preview.rel === rel && preview.text === visible && preview.title === fileName.slice(0, -3)
+        && preview.headings.some(x => x.title === '明确标题') && !result.text.includes(root), result.text);
+    const b = await requestPreview({ ...basePreview, sessionId: 'source-B', rel: otherRel });
+    check('DR-18 another session and same-name note receive distinct previews',
+      b.status === 200 && JSON.parse(b.text).id !== preview.id && JSON.parse(b.text).text.includes('其他原句'), b.text);
+    check('DR-18 source headings agree with DR-49 on Setext and fenced examples',
+      JSON.stringify(JSON.parse(b.text).headings) === JSON.stringify([{ offset: 0, title: '同名文件' }]), b.text);
+    for (const invalid of ['../' + fileName, file, '别名.md']) {
+      const denied = await requestPreview({ ...basePreview, rel: invalid });
+      check('DR-18 unavailable source is rejected: ' + invalid, [400, 404].includes(denied.status), denied.text);
+    }
+    const citation = { id: preview.id, rel, offset: visible.indexOf(excerpt), excerpt };
+    const saved = { ...answer, citation };
+    check('DR-18 a preview cannot be copied to another session with the same message ID', (await save({ ...saved, sessionId: 'source-B' })).status === 409);
+    check('DR-18 a preview cannot be repointed to the same-name note', (await save({ ...saved, citation: { ...citation, rel: otherRel } })).status === 409);
+    check('DR-18 an incorrect original offset cannot save', (await save({ ...saved, citation: { ...citation, offset: citation.offset + 1 } })).status === 409);
+    check('DR-18 failed confirmation writes no notes', !existsSync(inbox) || readdirSync(inbox).every(name => !name.endsWith('.md')));
+    await postJson(ROUTE + '/config', { notesDir: another });
+    check('DR-18 a changed library rejects the former confirmation', (await save(saved)).status === 409);
+    check('DR-18 a changed library rejects the former picker snapshot', (await requestPreview({ ...basePreview, rel })).status === 409);
+    await postJson(ROUTE + '/config', { notesDir: root });
+
+    const currentLibrary = (await list()).library;
+    const refresh = async () => JSON.parse((await requestPreview({ ...answer, rel, library: currentLibrary })).text);
+    const changedAnswer = { ...saved, citation: { ...citation, id: (await refresh()).id } };
+    const oldAnswer = answerText;
+    answerText += '\n回答已更新';
+    check('DR-18 a changed committed answer rejects the former confirmation', (await save(changedAnswer)).status === 409);
+    answerText = oldAnswer;
+    const changedSource = { ...saved, citation: { ...citation, id: (await refresh()).id } };
+    writeFileSync(file, source.replace(excerpt, '原句已修改'));
+    check('DR-18 a changed original sentence rejects the former confirmation', (await save(changedSource)).status === 409);
+    writeFileSync(file, source);
+
+    const changedDuringSave = { ...saved, citation: { ...citation, id: (await refresh()).id } };
+    let checks = 0;
+    const racing = await withBacklinkFs({
+      lstat: original => async (target, ...args) => {
+        if (String(target) === file && ++checks === 2) writeFileSync(file, source.replace(excerpt, '最终复核之前变更'));
+        return original(target, ...args);
+      },
+    }, () => save(changedDuringSave));
+    check('DR-18 a source altered between preview verification and disk commit is refused', racing.status === 409, racing.text);
+    writeFileSync(file, source);
+    const fresh = { ...saved, citation: { ...citation, id: (await refresh()).id } };
+    const failed = await withBacklinkFs({
+      writeFile: original => async (target, ...args) => {
+        if (dirname(String(target)) === inbox && /\.tmp-/u.test(String(target))) {
+          throw Object.assign(new Error('synthetic out of space'), { code: 'ENOSPC' });
+        }
+        return original(target, ...args);
+      },
+    }, () => save(fresh));
+    check('DR-18 a write failure is reported and leaves no new Markdown file',
+      failed.status === 507 && !JSON.parse(failed.text).ok && readdirSync(inbox).every(name => !name.endsWith('.md')), failed.text);
+    const messages = await Promise.all([save(fresh), save(fresh)]);
+    const savedFile = JSON.parse(messages[0].text).path;
+    check('DR-18 concurrent retries create one note and return the same path',
+      messages.every(item => item.status === 200 && JSON.parse(item.text).path === savedFile)
+        && readdirSync(inbox).filter(name => name.endsWith('.md')).length === 1, JSON.stringify(messages));
+    const note = savedFile ? readFileSync(savedFile, 'utf8') : '';
+    const link = /\]\(([^#\n]+)#dsh-source=([^)]+)\)/u.exec(note);
+    const hit = link && JSON.parse(decodeURIComponent(link[2]));
+    check('DR-18 the persisted citation uses a relative URL that resolves to the same file and selected line',
+      !!link && link[1].startsWith('../') && join(inbox, decodeURIComponent(link[1])) === file
+        && hit.excerpt === excerpt && hit.line === 5 && hit.column === 3 && !note.includes(root), note);
+    check('DR-18 the source is unchanged and the original answer follows the source link',
+      readFileSync(file, 'utf8') === source && note.includes('明确标题') && note.endsWith(answerText + '\n'));
+    const justAnswer = await save({ ...answer, title: '仅正文' });
+    check('DR-18 optional plain answer omits the confirmed source',
+      justAnswer.status === 200 && !readFileSync(JSON.parse(justAnswer.text).path, 'utf8').includes('#dsh-source='), justAnswer.text);
+  } finally {
+    ctx.get = prevGet;
+    await postJson(ROUTE + '/config', { ...cfgBefore, notesDir: cfgBefore.notesDir || '' });
+    rmSync(root, { recursive: true, force: true });
+    rmSync(another, { recursive: true, force: true });
+  }
+}
+
 // ---------- the `note` agent tool (v1.0.77) ----------
 {
   const troot = mkdtempSync(join(tmpdir(), 'dr-note-tool-'));
@@ -2407,7 +3825,7 @@ ctx.get = savedGetAi;
   const created = join(troot, '想法', '周会纪要.md');
   const createdText = existsSync(created) ? readFileSync(created, 'utf8') : '';
   check('note tool: create writes <root>/<sub>/<title>.md with the agent origin', /^已新建笔记:/u.test(out) && out.endsWith(created) && /^---\nsource: agent\nsaved: [^\n]+\nsession: "sess-a"\n---\n\n# 周会\n\n- 结论一\n$/u.test(createdText), `${out} | ${JSON.stringify(createdText)}`);
-  check('note tool: the first write of a session asks the user first', approvals.length === 1 && approvals[0].toolName === 'note' && approvals[0].callId === 'call-1' && approvals[0].displayReason?.zh.includes('新建笔记「想法/周会纪要.md」'), JSON.stringify(approvals[0]).slice(0, 240));
+  check('note tool: the first write of a session asks the user first', approvals.length === 1 && approvals[0].toolName === 'note' && approvals[0].callId === 'call-1' && approvals[0].displayReason?.zh.includes('新建笔记「想法/周会纪要.md」'), JSON.stringify(approvals[0] ?? null).slice(0, 240));
   out = await run({ action: 'create', name: 'second', content: 'x' });
   check('note tool: "first" asks once per session', approvals.length === 1 && existsSync(join(troot, 'second.md')), out);
   out = await run({ action: 'create', name: 'second', content: 'again' }, 'sess-b');
@@ -3315,7 +4733,7 @@ await es3.close();
 {
 	const haveOpenssl = spawnSync('openssl', ['version'], { encoding: 'utf8' }).status === 0;
 	if (!haveOpenssl) {
-		check('transport: (skipped — openssl is not available on this machine)', true);
+		skip('transport: (skipped — openssl is not available on this machine)');
 	} else {
 		const tlsDir = mkdtempSync(join(tmpdir(), 'dr-tls-'));
 		const gen = (name) => {
@@ -3413,8 +4831,14 @@ process.exit(0);
 		}
 		const proxyRun = runChild({ NODE_USE_ENV_PROXY: '1', https_proxy: `http://127.0.0.1:${freePort}`, no_proxy: '', NO_PROXY: '' });
 		const p = parse(proxyRun);
-		check('transport (environment proxy): the shape switches — the request goes to the proxy, which sees CONNECT <url host>:<port>; the server never hears of it',
-			proxyRun.status === 0 && !!p && p.viaProxy === true && p.proxyTargets.length >= 1 && p.proxyTargets[0] === `pinned.invalid:${p.port}` && p.proxyTargets.every((t) => t.startsWith('pinned.invalid:')) && p.hitsAfterOk === 0 && p.ok?.status === undefined && /502 Bad Gateway/.test(p.ok?.error ?? ''), `status=${proxyRun.status} signal=${proxyRun.signal} err=${proxyRun.err.slice(-200)} out=${proxyRun.out.slice(0, 300)}`);
+		if (process.allowedNodeEnvironmentFlags.has('--use-env-proxy')) {
+			check('transport (environment proxy): the shape switches — the request goes to the proxy, which sees CONNECT <url host>:<port>; the server never hears of it',
+				proxyRun.status === 0 && !!p && p.viaProxy === true && p.proxyTargets.length >= 1 && p.proxyTargets[0] === `pinned.invalid:${p.port}` && p.proxyTargets.every((t) => t.startsWith('pinned.invalid:')) && p.hitsAfterOk === 0 && p.ok?.status === undefined && /502 Bad Gateway/.test(p.ok?.error ?? ''), `status=${proxyRun.status} signal=${proxyRun.signal} err=${proxyRun.err.slice(-200)} out=${proxyRun.out.slice(0, 300)}`);
+		} else {
+			check('transport (runtime without proxy flag): an ignored environment setting still pins the validated address',
+				proxyRun.status === 0 && !!p && !p.viaProxy && p.proxyTargets.length === 0 && p.ok?.status === 200 &&
+				p.hitsAfterOk === 1 && p.wrongName?.status === undefined, JSON.stringify(p));
+		}
 		rmSync(tlsDir, { recursive: true, force: true });
 	}
 }
@@ -3869,9 +5293,449 @@ process.exit(0);
 	server129.close();
 }
 
+// DR-49/50/51: headings, linked blocks and read-only outgoing diagnostics.
+{
+	const old = JSON.parse((await req(ROUTE + '/config')).text);
+	const created = mkdtempSync(join(tmpdir(), 'dr-linked-anchors-'));
+	const vault = await fsPromises.realpath(created);
+	const note = join(vault, '资料.md');
+	const source = join(vault, '出链.md');
+	const target = join(vault, '第二篇.md');
+	const markdown = [
+		'---', 'title: anchors', '---', '',
+		'# 甲组', '', '## 复盘', '', '第一段保留尾部行尾标记  ^first', '',
+		'# 乙组', '', '## 复盘', '', '> 这是一个完整引用。', '> 第二行。', '', '^quote', '',
+		'- 父项 ^item', '  - 子项', '- 第二项', '', '^list', '',
+		'无 ATX 的标题', '===', '',
+		'普通词x^2和示例 `^inside`', '',
+		'```md', '## 假标题', '模拟 ^fake', '```', '',
+		'<!--', '# 注释标题', '模拟 ^commented', '-->', '',
+		'两个位置 ^dup', '', '也是单独段落 ^dup', '',
+		'# 同父', '## 重名', '## 重名',
+	].join('\r\n');
+	const initial = (method, params) => req(ROUTE + '/' + method + '?' + new URLSearchParams(params));
+	try {
+		await postJson(ROUTE + '/config', { notesDir: vault });
+		writeFileSync(note, markdown);
+		writeFileSync(target, '# 可用\n\n唯一段落 ^present\n');
+		mkdirSync(join(vault, '项目一'));
+		mkdirSync(join(vault, '项目二'));
+		writeFileSync(join(vault, '项目一', '冲突.md'), '# 甲\n');
+		writeFileSync(join(vault, '项目二', '冲突.md'), '# 乙\n');
+		writeFileSync(source, [
+			'# 引用样本', '',
+			'[[资料#乙组#复盘]] [[资料#^missing]] [[冲突]]',
+			'[可用](第二篇.md#可用) [[第二篇#^present]] [外部](https://example.org/file.md)',
+			'[[#引文]] [[不存在的笔记]]',
+			'`[[不应该出来]]`', '> ```', '> [[也不要出现]]', '> ```',
+			'### 引文',
+		].join('\n'));
+		const contextual = join(vault, '范围.md');
+		writeFileSync(contextual, [
+			'# 当前部分', '', '行内 `<!--` 示例', '[地址](<!--)', '', '- 事项', '', '  ## 列表内', '',
+			'```md', '<!--', '# 围栏内', '```', '', '<!--', '## 注释内', '-->', '',
+			'#', '', '留在空标题下', '', '### 段\u2028分\u2029行', '', '文本 [链接](第二篇.md) ^preserved',
+		].join('\r\n'));
+		const headings = await initial('wiki-anchors', { target: '资料', from: vault });
+		const body = JSON.parse(headings.text);
+		const review = body.headings?.filter(h => h.text === '复盘') ?? [];
+		check('DR-49 Host: heading completion is hierarchical, 1-based, and skips code and comments',
+			headings.status === 200 && body.rel === '资料.md' && review.length === 2
+			&& review[0].fragment === '甲组#复盘' && review[1].fragment === '乙组#复盘' && review[1].line === 13
+			&& body.headings.some(h => h.text === '无 ATX 的标题' && h.level === 1)
+			&& !body.headings.some(h => /假标题|注释标题/u.test(h.text)), headings.text);
+		check('DR-49 Host: parent and child names cannot distinguish identical headings in the same section',
+			body.headings?.filter(h => h.text === '重名').every(h => h.fragment === null), headings.text);
+		const anchorAt = await initial('wiki-anchors', { path: note });
+		check('DR-49 Host: reading anchors by a library note path returns the same hierarchy',
+			anchorAt.status === 200 && JSON.stringify(JSON.parse(anchorAt.text).headings) === JSON.stringify(body.headings), anchorAt.text);
+		const contextualReply = await initial('wiki-anchors', { path: contextual });
+		const contextualBody = JSON.parse(contextualReply.text);
+		const boundaries = contextualBody.headings?.map(h => [h.line, h.text, h.endLine, h.fragment]);
+		const contextEmbed = await initial('embed', { target: '范围', from: source, heading: '当前部分' });
+		check('DR-49: title boundaries survive inline comment markers, skip containers and include unnamed sections',
+			contextualReply.status === 200 && JSON.stringify(boundaries) === JSON.stringify([
+				[1, '当前部分', 18, '当前部分'], [19, '', 25, null], [23, '段\u2028分\u2029行', 25, '段\u2028分\u2029行'],
+			]) && contextualBody.blocks.map(b => b.id).join() === 'preserved', contextualReply.text);
+		check('DR-49: lists, fences and comments stay within the excerpt of their top-level heading',
+			contextEmbed.status === 200 && JSON.parse(contextEmbed.text).markdown.includes('## 列表内')
+			&& !JSON.parse(contextEmbed.text).markdown.includes('留在空标题下'), contextEmbed.text);
+		const inline = join(vault, '行内标记.md');
+		writeFileSync(inline, [
+			'<'.repeat(8000) + ' ^unfinished',
+			'<'.repeat(8000) + '> ^closed',
+			'['.repeat(8000) + '] ^label',
+			']('.repeat(4000) + ') ^destination',
+		].join('\n\n'));
+		const inlineReply = await initial('wiki-anchors', { path: inline });
+		check('DR-51: a block marker after closed inline delimiters keeps its source position',
+			inlineReply.status === 200 && JSON.parse(inlineReply.text).blocks?.map(b => b.id).join() === 'closed,label,destination', inlineReply.text);
+		const escaped = await initial('wiki-anchors', { path: md });
+		check('DR-49 Host: the anchor list cannot read a Markdown note outside the library', escaped.status === 400, escaped.text);
+		const embed = await initial('embed', { target: '资料', from: source, heading: '乙组#复盘' });
+		check('DR-49 Host: a qualified embed clips only the requested section',
+			embed.status === 200 && JSON.parse(embed.text).markdown.includes('完整引用') && !JSON.parse(embed.text).markdown.includes('第一段'), embed.text);
+		const ambiguous = await initial('embed', { target: '资料', from: source, heading: '复盘' });
+		check('DR-49 Host: an unqualified repeated heading is ambiguous, never the first section',
+			ambiguous.status === 409 && JSON.parse(ambiguous.text).status === 'anchorAmbiguous' && !JSON.parse(ambiguous.text).markdown,
+			ambiguous.text);
+		const blocks = body.blocks ?? [];
+		check('DR-51 Host: block anchors distinguish paragraphs, quotes, list items, and whole lists',
+			blocks.some(b => b.id === 'first' && !b.standalone && b.line === 9) &&
+			blocks.some(b => b.id === 'quote' && b.standalone && b.line === 15 && b.endLine === 16) &&
+			blocks.some(b => b.id === 'item' && b.line === 20 && b.endLine === 21) &&
+			blocks.some(b => b.id === 'list' && b.standalone && b.line === 20 && b.endLine === 22), headings.text);
+		check('DR-51 Host: all repeated block IDs are flagged and superscripts, comments, and code are not indexed',
+			blocks.filter(b => b.id === 'dup').length === 2 && blocks.filter(b => b.id === 'dup').every(b => b.ambiguous)
+			&& !blocks.some(b => ['2', 'inside', 'fake', 'commented'].includes(b.id)), headings.text);
+		const paragraph = await initial('embed', { target: '资料', from: source, heading: '^first' });
+		check('DR-51 Host: a paragraph embed strips one separator and the ID while preserving whitespace',
+			paragraph.status === 200 && JSON.parse(paragraph.text).markdown === '第一段保留尾部行尾标记 ', paragraph.text);
+		const list = await initial('embed', { target: '资料', from: source, heading: '^list' });
+		check('DR-51 Host: a standalone list embed contains the entire list and no ID definition line',
+			list.status === 200 && JSON.parse(list.text).markdown === '- 父项 ^item\n  - 子项\n- 第二项', list.text);
+		const badId = await initial('embed', { target: '资料', from: source, heading: '^dup' });
+		const goneId = await initial('embed', { target: '资料', from: source, heading: '^deleted' });
+		check('DR-51 Host: duplicate and missing block references receive different statuses',
+			badId.status === 409 && JSON.parse(badId.text).status === 'anchorAmbiguous'
+			&& goneId.status === 404 && JSON.parse(goneId.text).status === 'anchorMissing', badId.text + goneId.text);
+		const outgoing = await initial('outgoing', { path: source });
+		const rows = JSON.parse(outgoing.text).rows ?? [];
+		check('DR-50 Host: outgoing links show valid, ambiguous and missing references and no examples or web URLs',
+			outgoing.status === 200 && rows.length === 7 && rows.map(m => m.status).join(',') === 'ok,missing,ambiguous,ok,ok,ok,missing',
+			outgoing.text);
+		check('DR-50 Host: outgoing rows contain original location evidence and no target path for ambiguity',
+			rows.every(m => Number.isInteger(m.lineHash) && Number.isInteger(m.docHash) && Number.isInteger(m.column))
+			&& rows[0]?.line === 3 && rows[0]?.column === 0 && rows[0]?.targetRel === '资料.md' && !rows[2]?.targetRel,
+			outgoing.text);
+		mkdirSync(join(vault, 'a/b/c/d/e/f/g/h'), { recursive: true });
+		writeFileSync(join(vault, 'a/b/c/d/e/f/g/h', '未检索.md'), '目录过深');
+		writeFileSync(source, '[[未检索]]\n');
+		const limited = await initial('outgoing', { path: source });
+		check('DR-50 Host: a truncated index distinguishes an unverified target from a known miss',
+			limited.status === 200 && JSON.parse(limited.text).rows?.[0]?.status === 'incomplete',
+			limited.text);
+		check('DR-49/50/51 Host: read-only requests preserve all original bytes',
+			readFileSync(note, 'utf8') === markdown && readFileSync(target, 'utf8') === '# 可用\n\n唯一段落 ^present\n');
+	} finally {
+		await postJson(ROUTE + '/config', old);
+		rmSync(created, { recursive: true, force: true });
+	}
+}
+
+// Property and task index boundaries through the public catalog and query responses.
+{
+  const prior = JSON.parse((await req(ROUTE + '/config')).text);
+  const root = await fsPromises.realpath(mkdtempSync(join(tmpdir(), 'dr-fields-contract-')));
+  const request = async (endpoint, params = {}) => {
+    const result = await req(ROUTE + '/' + endpoint + '?' + new URLSearchParams(params));
+    return { status: result.status, body: JSON.parse(result.text) };
+  };
+  const hits = response => response.body.rows?.map(row => row.rel).join();
+  try {
+    await postJson(ROUTE + '/config', { notesDir: root });
+    const tags = Array.from({ length: 32 }, (_, i) => 'topic' + (i + 1));
+    const inline = tags.map(tag => '#' + tag).join(' ');
+    const atLimit = join(root, '标签上限.md');
+    writeFileSync(join(root, '重复属性.md'), [
+      '---', 'aliases: [Roadmap, roadmap, Agenda]', 'tags: [Release, "#release", Team]', '---', '',
+    ].join('\n'));
+    const deduplication = await request('note-list', { fields: 1 });
+    const deduplicated = deduplication.body.notes?.find(row => row.rel === '重复属性.md');
+    check('DR-58: repeated alias spellings and normalized front matter tags yield one value apiece',
+      deduplication.status === 200 && deduplicated?.aliases.map(alias => alias.toLowerCase()).join() === 'roadmap,agenda'
+      && deduplicated.tags.join() === 'release,team' && deduplication.body.fields.partial === false,
+      JSON.stringify(deduplicated));
+    writeFileSync(atLimit, inline + '\n');
+    const metadata = await request('note-list', { fields: 1 });
+    const saturated = metadata.body.notes?.find(row => row.path === atLimit);
+    check('DR-58: all 32 distinct inline tags are returned with complete metadata coverage',
+      metadata.status === 200 && saturated?.tags.join() === tags.join()
+      && metadata.body.fields.partial === false && metadata.body.truncated === false,
+      JSON.stringify({ tags: saturated?.tags, scope: metadata.body.scope }));
+    writeFileSync(atLimit, inline + ' #overflow\n');
+    const overflow = await request('note-list', { fields: 1 });
+    check('DR-58: a thirty-third inline tag marks the catalog partial and preserves the first 32',
+      overflow.status === 200 && overflow.body.fields.partial === true && overflow.body.scope.fieldsLimit === true
+      && overflow.body.notes?.find(row => row.path === atLimit)?.tags.join() === tags.join(), JSON.stringify(overflow.body.scope));
+
+    mkdirSync(join(root, '任务'));
+    const label = '长'.repeat(239) + '尾';
+    writeFileSync(join(root, '任务', '检查清单.md'), [
+      '- [ ] 正常任务', '-     [ ] 缩进代码示例', '-    [ ] 四空格任务', '- [ ] ' + label + '超出的文字', '',
+    ].join('\n'));
+    const tasks = await request('note-tasks', { dir: '任务' });
+    const rows = tasks.body.rows ?? [];
+    check('DR-60: four spaces after a list marker keep the task and five make a code example',
+      tasks.status === 200 && rows.map(row => row.line).join() === '1,3,4'
+      && rows[0]?.label === '正常任务' && rows[1]?.label === '四空格任务',
+      rows.map(row => row.line + ':' + row.label.slice(0, 12)).join(' / '));
+    const long = rows.find(row => row.line === 4);
+    check('DR-60: a long task label keeps exactly its first 240 code units and its source marker',
+      tasks.status === 200 && long?.label === label && long.excerpt === '[ ]', long?.label.length);
+
+    mkdirSync(join(root, '筛选'));
+    for (const [name, date, status] of [
+      ['before', '2025-12-31', 'Done'], ['lower', '2026-01-01', 'Done'],
+      ['upper', '2026-06-30', 'DONE'], ['upper-open', '2026-06-30', 'Open'],
+      ['after', '2026-07-01', 'done'], ['undated', '', 'Done'],
+    ]) {
+      const tags = name.startsWith('upper') ? '[release, review]' : 'release';
+      writeFileSync(join(root, '筛选', name + '.md'), [
+        '---', 'tags: ' + tags, 'status: ' + status, ...(date ? ['date: ' + date] : []), '---', '',
+        '共享正文', '', '- [ ] 共享任务', '',
+      ].join('\n'));
+    }
+    const search = params => request('note-search', { q: '共享正文', dir: '筛选', ...params });
+    const range = { dateFrom: '2026-01-01', dateTo: '2026-06-30' };
+    const bounded = await search(range);
+    const latest = await search({ dateTo: range.dateTo });
+    check('DR-58: the date range includes both endpoints and the date ceiling works on its own',
+      bounded.status === 200 && hits(bounded) === '筛选/lower.md,筛选/upper-open.md,筛选/upper.md'
+      && latest.status === 200 && hits(latest) === '筛选/before.md,筛选/lower.md,筛选/upper-open.md,筛选/upper.md',
+      JSON.stringify({ bounded: hits(bounded), latest: hits(latest) }));
+    const filters = { ...range, tag: 'review', status: 'done' };
+    const matching = await search(filters);
+    check('DR-58: body search excludes a conflicting status with the same tag and date',
+      matching.status === 200 && hits(matching) === '筛选/upper.md', hits(matching));
+    const taskMatches = await request('note-tasks', { dir: '筛选', ...filters });
+    check('DR-60: the task list enforces status alongside shared tag and inclusive dates',
+      taskMatches.status === 200 && hits(taskMatches) === '筛选/upper.md'
+      && taskMatches.body.rows.every(row => row.label === '共享任务'), hits(taskMatches));
+  } finally {
+    await postJson(ROUTE + '/config', prior);
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+// DR-58 and DR-60 — metadata and task pages share the read-only note scope
+// and the same source-location evidence as body search.
+{
+  const before = JSON.parse((await req(ROUTE + '/config')).text);
+  const root = await fsPromises.realpath(mkdtempSync(join(tmpdir(), 'dr-note-fields-')));
+  const other = await fsPromises.realpath(mkdtempSync(join(tmpdir(), 'dr-note-fields-away-')));
+  const a = join(root, '甲');
+  const b = join(root, '乙');
+  const notePath = join(a, '实际标题.md');
+  const otherPath = join(b, '实际标题.markdown');
+  const simple = join(a, '勾选.md');
+  const source = [
+    '---', '中文备注: "未知属性保留"', 'aliases:', '  - 同名别称', "  - '研发, 季报'",
+    'tags: [目标/甲, Release, "#进度"]', 'status: "进行中" # 说明', 'date: 2026-12-20',
+    '自定义:', '  nested: value', '  - [ ] 属性内容', '---',
+    '', '# 复盘标题', '正文命中 #团队 #标签/二 #2026 [[未建|#显示名]] [[#章节]]',
+    '', '网址 https://local.invalid/a(#网址片段) [章节](#局部) [远程](https://local.invalid/#远程) <https://local.invalid/#角括号>',
+    '转义 \\#字面  ' + '\x60#行内代码\x60' + ' #真实',
+    '多行代码 ' + '\x60\x60#代码开头', '#代码续行\x60\x60 #代码之外',
+    '<!-- #评论', '#多行评论', '-->',
+    '', '~~~markdown', '# 示例标题', '#围栏标签', '- [ ] 围栏任务', '~~~',
+    '', '> ~~~', '> #引用围栏', '> - [ ] 引用围栏任务', '> ~~~',
+    '> 引用中的 #引用标签', '> - [ ] 引用的清单（不属于可编辑任务）',
+    '', '    #缩进代码', '    - [x] 缩进代码任务', '',
+    '- [ ] 同文任务 #任务标签',
+    '  - [x] 已完成子项',
+    '    1. [ ] 有序孙项',
+    '  - [ ] 同文任务 #任务标签',
+    '  - 分组',
+    '    - [ ] 分组任务',
+    '', '          #列表内代码', '          - [ ] 列表内缩进代码任务',
+    '', '  ~~~', '  #列表围栏', '  - [ ] 列表内围栏任务', '  ~~~',
+    '', '- [X] 顶层完成', '- [ ] 同文任务 #任务标签', '',
+  ];
+  const text = source.join('\n');
+  const onDisk = '\uFEFF' + source.join('\r\n');
+  const two = ['---','aliases: ["同名别称", "乙别名"]','tags: 目标/乙','status: 已归档','date: 2026-12-21','---','','正文命中','', '- [ ] 乙组任务',''].join('\n');
+  const invalid = ['---','aliases: *undefined','tags: {name: fake}','status: |','  multi','  line','date: 2026-02-30',
+    'aliases: 不使用重复值','未知字段: 测试','---','','正文命中 #可用',''].join('\n');
+  const invalidPath = join(a, '不支持属性.md');
+  const hash = value => {
+    let h = 2166136261;
+    for (let i = 0; i < value.length; i++) h = Math.imul(h ^ value.charCodeAt(i), 16777619);
+    return h >>> 0;
+  };
+  const query = async (part, params = {}, opts = {}) => {
+    const result = await req(ROUTE + '/' + part + '?' + new URLSearchParams(params), opts);
+    return { status: result.status, body: JSON.parse(result.text) };
+  };
+  const fields = () => query('note-list', { fields: 1 });
+  const tasks = params => query('note-tasks', params);
+  const search = (q, params) => query('note-search', { q, ...params });
+  const taskLabels = result => result.body.rows?.map(r => r.label);
+  try {
+    await postJson(ROUTE + '/config', { notesDir: root });
+    for (const path of [a, b, join(root, '.hidden'), join(root, 'assets')]) mkdirSync(path);
+    writeFileSync(notePath, onDisk);
+    writeFileSync(otherPath, two);
+    writeFileSync(simple, '# 勾选\n\n- [ ] 核对后勾选 #勾选试验\n');
+    writeFileSync(invalidPath, invalid);
+    writeFileSync(join(root, '.hidden', '隐藏.md'), two.replace('目标/乙', '隐藏标签'));
+    writeFileSync(join(root, 'assets', '附件.md'), two.replace('目标/乙', '附件标签'));
+    writeFileSync(join(other, '外面.md'), two.replace('目标/乙', '外部标签'));
+    symlinkSync(join(other, '外面.md'), join(root, '外部.md'));
+    symlinkSync(other, join(root, '外面目录'), 'dir');
+
+    let bodyReads = 0;
+    const basic = await withBacklinkFs({
+      open: open => async (file, ...args) => { if (String(file).startsWith(root + '/')) bodyReads++; return open(file, ...args); },
+      readFile: read => async (file, ...args) => { if (String(file).startsWith(root + '/')) bodyReads++; return read(file, ...args); },
+    }, () => query('note-list'));
+    check('DR-58: plain filename lookup still opens zero note bodies and keeps the old shape',
+      basic.status === 200 && bodyReads === 0 && basic.body.notes.length === 4 && basic.body.fields === undefined
+      && basic.body.notes.every(n => n.aliases === undefined), JSON.stringify({ bodyReads, names: basic.body.notes?.map(n => n.rel) }));
+
+    const catalog = await fields();
+    const aRow = catalog.body.notes?.find(n => n.path === notePath);
+    const bRow = catalog.body.notes?.find(n => n.path === otherPath);
+    const unsupported = catalog.body.notes?.find(n => n.path === invalidPath);
+    const expectedTags = ['目标/甲','release','进度','团队','标签/二','真实','代码之外','引用标签','任务标签'].sort();
+    check('DR-58: alias and common property projection preserves spelling and never selects between aliases',
+      catalog.status === 200 && aRow?.aliases.join('|') === '同名别称|研发, 季报' && aRow.status === '进行中' && aRow.date === '2026-12-20'
+      && bRow?.aliases.includes('同名别称') && bRow.rel === '乙/实际标题.markdown',
+      JSON.stringify([aRow,bRow]));
+    check('DR-58: inline tags skip link labels, anchors, URL fragments, comments, multiline code, quotes containing fenced code and nested indented code',
+      JSON.stringify(aRow?.tags.slice().sort()) === JSON.stringify(expectedTags), JSON.stringify(aRow?.tags));
+    check('DR-58: invalid and duplicate values stay unknown while the rest of the note remains searchable',
+      catalog.body.fields.partial && catalog.body.scope.fieldsLimit && unsupported?.aliases.length === 0 && unsupported.status === null
+      && unsupported.date === null && unsupported.tags.join() === '可用'
+      && (await search('正文命中')).body.rows?.some(n => n.path === invalidPath), JSON.stringify(unsupported));
+    check('DR-58: facets are canonical, and hidden, asset and symlink scopes contribute no metadata',
+      catalog.body.notes.length === 4 && expectedTags.every(tag => catalog.body.fields.tags.includes(tag))
+      && !catalog.body.fields.tags.some(tag => ['隐藏标签','附件标签','外部标签'].includes(tag))
+      && catalog.body.fields.statuses.includes('进行中') && catalog.body.fields.dates.join() === '2026-12-20,2026-12-21');
+    const wiki = await query('wiki-notes', { fields: 1 });
+    const wikiOriginal = await query('wiki-notes');
+    const resolve = await query('resolve', { target: '同名别称', from: a });
+    check('DR-58: completion carries both alias candidates with real library paths, without changing wiki resolution',
+      wiki.status === 200 && wiki.body.notes?.filter(n => n.aliases.includes('同名别称')).map(n => n.rel).join() === '乙/实际标题,甲/实际标题'
+      && resolve.status === 404 && wikiOriginal.body.notes.every(n => n.aliases === undefined),
+      JSON.stringify(wiki.body.notes?.map(n => n.rel)));
+    const combination = await search('正文命中', { tag: '#RELEASE', status: '进行中', dateFrom: '2026-12-19', dateTo: '2026-12-20' });
+    check('DR-58: body query applies exact canonical tag, status and inclusive dates together',
+      combination.status === 200 && combination.body.rows?.length === 1 && combination.body.rows[0].path === notePath &&
+      combination.body.rows[0].lineHash === hash(source[14]) && combination.body.rows[0].docHash === hash(text)
+      && (await search('正文命中', { tag: '目标' })).body.rows.length === 0,
+      JSON.stringify(combination.body.rows));
+    check('DR-58: exact date and directory filter can select the second file',
+      (await search('正文命中', { dir: '乙', tag: '目标/乙', status: '已归档', date: '2026-12-21' })).body.rows?.[0]?.path === otherPath);
+    check('DR-58: invalid dates and property filter values report 400 instead of a false empty list',
+      (await search('正文命中', { date: '2026-02-30' })).status === 400
+      && (await search('正文命中', { dateFrom: '2026-12-21', dateTo: '2026-12-20' })).status === 400
+      && (await search('正文命中', { tag: 'bad space' })).status === 400
+      && (await search('正文命中', { status: 'one\ntwo' })).status === 400);
+
+    const all = await tasks({ done: 'all', dir: '甲', tag: 'release', status: '进行中', date: '2026-12-20' });
+    const r = all.body.rows ?? [];
+    const expected = ['同文任务 #任务标签','已完成子项','有序孙项','同文任务 #任务标签','分组任务','顶层完成','同文任务 #任务标签'];
+    check('DR-60: include plain, ordered and nested tasks and skip examples, normal list rows, comments and quoted samples',
+      all.status === 200 && !all.body.nextCursor && JSON.stringify(taskLabels(all)) === JSON.stringify(expected), JSON.stringify(taskLabels(all)));
+    check('DR-60: parent line and label survive both checked parents and non-task list groups',
+      r.length === 7 && r[2].parentText === '已完成子项' && r[2].parentLine === r[1].line && r[2].depth === 2 &&
+      r[4].parentText === '分组' && r[4].depth === 2 && r[5].parentLine === null && r[5].checked, JSON.stringify(r));
+    check('DR-60: same-text tasks have distinct positions and carry the exact original marker and context',
+      r.length === 7 && new Set(r.filter(t => t.label === expected[0]).map(t => t.line)).size === 3 &&
+      r.every(t => t.path === notePath && t.excerpt === source[t.line - 1].slice(t.column, t.column + 3)
+        && t.lineHash === hash(source[t.line - 1]) && t.docHash === hash(text)
+        && t.beforeHash === hash(source[t.line - 2]) && t.afterHash === hash(source[t.line])),
+      JSON.stringify(r.map(x => ({ line: x.line, column: x.column, excerpt: x.excerpt, beforeHash: x.beforeHash, afterHash: x.afterHash }))));
+    const open = await tasks({ dir: '甲', tag: 'release' });
+    const done = await tasks({ done: 'done', dir: '甲', tag: 'release' });
+    check('DR-60: open is the default and completed tasks can be explicitly selected',
+      JSON.stringify(taskLabels(open)) === JSON.stringify(expected.filter((_, i) => i !== 1 && i !== 5))
+      && taskLabels(done)?.join(',') === '已完成子项,顶层完成' && open.body.rows.every(x => !x.checked));
+    check('DR-60: read-only requests leave every library file byte for byte intact',
+      readFileSync(notePath, 'utf8') === onDisk && readFileSync(otherPath, 'utf8') === two && readFileSync(invalidPath, 'utf8') === invalid);
+
+    const simpleBefore = readFileSync(simple, 'utf8');
+    const updated = await postJson(ROUTE + '/save', { path: simple, baseContent: simpleBefore, content: simpleBefore.replace('[ ]','[x]') });
+    check('DR-60: saving the checkmark in the original note updates both open and completed lists',
+      updated.status === 200 && (await tasks({ tag: '勾选试验' })).body.rows.length === 0
+      && taskLabels(await tasks({ tag: '勾选试验', done: 'done' }))?.join() === '核对后勾选 #勾选试验');
+
+    writeFileSync(notePath, onDisk.replace('同名别称','新别名').replace('进行中','已变更'));
+    const changed = await fields();
+    check('DR-58: external changes refresh aliases and status without making the old alias a current candidate',
+      changed.body.notes.find(n => n.path === notePath)?.aliases[0] === '新别名'
+      && changed.body.notes.find(n => n.path === notePath)?.status === '已变更'
+      && (await search('正文命中', { tag:'release', status:'进行中' })).body.rows.length === 0);
+    const renamed = await postJson(ROUTE + '/rename', { path: notePath, name: '已改名' });
+    const after = await query('wiki-notes', { fields: 1 });
+    check('DR-58: a rename updates the real alias destination on the next request',
+      renamed.status === 200 && !after.body.notes.some(n => n.path === notePath)
+      && after.body.notes.some(n => n.rel === '甲/已改名' && n.aliases.includes('新别名')));
+
+    const candidate = { target: '甲/已改名.md', from: b };
+    const prior = await query('resolve', candidate);
+    const shadowFile = join(b, '甲', '已改名.md');
+    mkdirSync(dirname(shadowFile));
+    writeFileSync(shadowFile, '外部刚刚新建的近邻');
+    const verified = await query('resolve', { ...candidate, fresh: 1 });
+    check('DR-58: insertion rechecks a newly shadowed alias path before the index TTL elapses',
+      prior.body.path === join(a, '已改名.md') && verified.body.path === shadowFile
+      && (await query('resolve', candidate)).body.path === shadowFile, JSON.stringify([prior, verified]));
+
+    const repeatedPath = join(b, '长清单.md');
+    const repeated = ['- [ ] 总项', ...Array.from({ length: 62 }, () => '  - [ ] 重复行'), ''].join('\n');
+    writeFileSync(repeatedPath, repeated.replace(/\n/gu, '\r')); // CR-only is valid source text
+    const page = await tasks({ dir: '乙' });
+    const next = await tasks({ dir: '乙', cursor: page.body.nextCursor });
+    const allRows = page.body.rows?.concat(next.body.rows) ?? [];
+    check('DR-60: a page boundary within a long CR-only list preserves line number and parent',
+      page.body.rows?.length === 50 && next.body.rows?.length === 14 && next.body.nextCursor === null && next.body.matched === 64
+      && new Set(allRows.map(n => n.rel + ':' + n.line)).size === 64
+      && allRows.filter(n => n.path === repeatedPath && n.label === '重复行').every(n => n.parentLine === 1 && n.docHash === hash(repeated)),
+      JSON.stringify({ previous: page.body.rows?.at(-1), next: next.body.rows?.[0] }));
+    check('DR-60: cursor cannot change task state, tag, or switch to the body search',
+      (await tasks({ dir: '乙', done: 'done', cursor: page.body.nextCursor })).status === 409
+      && (await tasks({ dir: '乙', tag: 'release', cursor: page.body.nextCursor })).status === 409
+      && (await search('重复行', { dir: '乙', cursor: page.body.nextCursor })).status === 409);
+    writeFileSync(repeatedPath, repeated.replace('- [ ] 总项','- [x] 总项'));
+    check('DR-60: concurrent external editing expires an existing task cursor',
+      (await tasks({ dir: '乙', cursor: page.body.nextCursor })).status === 409);
+    check('DR-60: no external directory or write route, and invalid done values are explicit',
+      (await tasks({ dir: '../' })).status === 400 && (await tasks({ dir: '外面目录' })).status === 400
+      && (await tasks({ done: 'maybe' })).status === 400 && (await postJson(ROUTE + '/note-tasks', {})).status === 405
+      && (await req(ROUTE + '/note-tasks', { headers: { 'sec-fetch-site': 'cross-site' } })).status === 403);
+
+    const bigger = join(root, '预算');
+    mkdirSync(bigger);
+    // A sparse file is enough to exercise the real byte budget. Bytes read
+    // do not depend on whether a filesystem uses sparse storage.
+    for (let i = 0; i < 17; i++) {
+      const file = join(bigger, String(i).padStart(2, '0') + '.md');
+      writeFileSync(file, '#预算大文件\n');
+      await fsPromises.truncate(file, 2 * 1024 * 1024);
+    }
+    writeFileSync(join(bigger, 'zz.md'), '预算后的笔记 #预算标签\n\n- [ ] 预算后任务');
+    const capped = await fields();
+    check('DR-58: metadata byte budget reports partial coverage and retains even unread filename candidates',
+      capped.status === 200 && capped.body.scope.byteLimit && capped.body.fields.partial
+      && capped.body.notes.some(n => n.rel === '预算/16.md' && n.tags.length === 0)
+      && capped.body.notes.some(n => n.rel === '预算/00.md' && n.tags.includes('预算大文件')));
+    let tail = await tasks({ dir: '预算' });
+    let skipped = 0;
+    while (tail.status === 200 && tail.body.nextCursor && skipped++ < 4) {
+      tail = await tasks({ dir: '预算', cursor: tail.body.nextCursor });
+    }
+    check('DR-60: a read budget boundary continues to the later files through an opaque cursor',
+      tail.status === 200 && !tail.body.nextCursor && skipped === 2 && taskLabels(tail).join() === '预算后任务');
+
+    await postJson(ROUTE + '/config', { notesDir: other });
+    const switched = await fields();
+    check('DR-58: a library switch cannot reuse the previous library metadata',
+      switched.body.notes?.length === 1 && switched.body.notes[0].path === join(other, '外面.md')
+      && switched.body.fields.tags.includes('外部标签') && !switched.body.fields.tags.includes('目标/甲'));
+  } finally {
+    await postJson(ROUTE + '/config', { notesDir: before.notesDir });
+    rmSync(root, { recursive: true, force: true });
+    rmSync(other, { recursive: true, force: true });
+  }
+}
+
 server.close();
 rmSync(dir, { recursive: true, force: true });
 rmSync(process.env.DOC_READER_HOME, { recursive: true, force: true });
+server.closeAllConnections?.();
+console.log('HOST SKIPPED: ' + skips.length);
 const fails = results.filter((x) => !x.ok);
 console.log(fails.length === 0 ? `\nHOST TESTS: ${results.length} ALL PASS` : `\nHOST TESTS: ${fails.length}/${results.length} FAILED`);
 process.exit(fails.length === 0 ? 0 : 1);

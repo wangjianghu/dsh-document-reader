@@ -10,14 +10,15 @@
 // only to same-host requests of the loopback web GUI. Only whitelisted
 // document extensions are readable; arbitrary code/config files stay out.
 
-import { createReadStream } from 'node:fs';
-import { readFile, stat, lstat, realpath, readdir, open as openFile } from 'node:fs/promises';
-import { basename, dirname, extname, isAbsolute, join, normalize, relative } from 'node:path';
+import { constants as fsConstants, createReadStream } from 'node:fs';
+import { readFile, stat, lstat, realpath, readdir, mkdir, link, unlink, rename, rmdir, open as openFile } from 'node:fs/promises';
+import { basename, dirname, extname, isAbsolute, join, normalize, relative, sep } from 'node:path';
 import { inflateRawSync } from 'node:zlib';
-import { request as httpsRequest } from 'node:https';
-import { randomBytes } from 'node:crypto';
+import { globalAgent as httpsGlobalAgent, request as httpsRequest } from 'node:https';
+import { createHash, randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
+import { execFile } from 'node:child_process';
 import { mkdirSync, readFileSync, renameSync, watch, writeFileSync } from 'node:fs';
 
 const ROUTE = '/doc-reader/dsh-document-reader';
@@ -1246,6 +1247,7 @@ export function apply(ctx) {
 		path: ROUTE,
 		handler: (req, res) => {
 			handleRequest(ctx, req, res, runtime).catch((error) => {
+				if (error?.status === 503 && error.message === HISTORY_BUSY) return fail(res, 503, HISTORY_BUSY, req);
 				ctx.logger.warn(`doc-reader route error: ${error?.message ?? error}`);
 				if (!res.headersSent) fail(res, 500, 'internal error');
 				else res.destroy();
@@ -1528,8 +1530,12 @@ function renderGroups(groups) {
  * the output is stable. `depth` counts path components below the root (a
  * direct child is 1). Report the bounds separately for the backlink index.
  */
-async function walkNotesTree(root, { notesOnly = false } = {}) {
+async function walkNotesTree(root, { notesOnly = false, startDepth = 1, signal, verifyDirectory } = {}) {
+	signal?.throwIfAborted();
 	const files = [];
+	const directFiles = [];
+	const listedDirs = new Map();
+	let directoryEntriesLeft = notesOnly ? WIKI_WALK_MAX_ENTRIES : 0;
 	const state = { truncated: false, stoppedAt: null, unreadable: 0, error: '', noteLimit: false, entryLimit: false, depthLimit: 0 };
 	let visited = 0;
 	const info = root ? await stat(root).catch(() => null) : null;
@@ -1540,22 +1546,46 @@ async function walkNotesTree(root, { notesOnly = false } = {}) {
 		state.stoppedAt = dirPath;
 	};
 	const visit = async (dirPath, depth) => {
+		signal?.throwIfAborted();
 		if (state.truncated) return;
 		if (depth > NOTES_SEARCH_MAX_DEPTH) { state.depthLimit += 1; return; }
 		let entries;
-		try { entries = await readdir(dirPath, { withFileTypes: true }); } catch {
+		try {
+			if (verifyDirectory && !await verifyDirectory(dirPath)) throw new Error('not a direct note directory');
+			signal?.throwIfAborted();
+			entries = await readdir(dirPath, { withFileTypes: true });
+			if (verifyDirectory && !await verifyDirectory(dirPath)) throw new Error('note directory changed');
+		} catch {
+			signal?.throwIfAborted();
 			state.unreadable += 1;
-			if (notesOnly && depth === 1) state.error = '无法读取笔记目录';
+			if (notesOnly && dirPath === root) state.error = '无法读取笔记目录';
 			return;
 		}
 		entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+		if (notesOnly && !verifyDirectory && entries.length <= directoryEntriesLeft) {
+			// The traversal can stop while descending into a child. The parent
+			// listing still proves all of its direct note names, without reading
+			// any more note contents or exceeding the directory-entry budget.
+			directoryEntriesLeft -= entries.length;
+			const children = new Set();
+			listedDirs.set(dirPath, children);
+			for (const entry of entries) {
+				if (entry.isSymbolicLink() || entry.name.startsWith('.')) continue;
+				if (entry.isDirectory() && entry.name !== 'assets') children.add(wikiKey(entry.name));
+				else if (entry.isFile() && WIKI_NOTE_EXTS.includes(extensionOf(entry.name))) {
+					directFiles.push(join(dirPath, entry.name));
+				}
+			}
+		}
 		for (const entry of entries) {
 			if (state.truncated) return;
 			if (notesOnly && ++visited > WIKI_WALK_MAX_ENTRIES) { stop('entryLimit', dirPath); return; }
+			if (signal && visited % 256 === 0) await new Promise(resolve => setImmediate(resolve));
+			signal?.throwIfAborted();
 			if (entry.name.startsWith('.')) continue;
 			if (entry.isSymbolicLink()) continue;
 			if (entry.isDirectory()) {
-				if (entry.name !== 'assets') await visit(join(dirPath, entry.name), depth + 1);
+				if ((verifyDirectory ? entry.name.toLowerCase() : entry.name) !== 'assets') await visit(join(dirPath, entry.name), depth + 1);
 				continue;
 			}
 			if (!entry.isFile()) continue;
@@ -1568,8 +1598,759 @@ async function walkNotesTree(root, { notesOnly = false } = {}) {
 			files.push(join(dirPath, entry.name));
 		}
 	};
-	await visit(root, 1);
-	return { files, ...state };
+	await visit(root, startDepth);
+	return notesOnly ? { files, directFiles, listedDirs, ...state } : { files, ...state };
+}
+
+// The picker needs names and paths. Building a wikilink index here would open
+// every note just to let the reader type a filename.
+async function withNoteQuery(req, res, run) {
+	const controller = new AbortController();
+	const abort = () => { if (!res.writableFinished) controller.abort(); };
+	req.once('aborted', abort);
+	res.once('close', abort);
+	if (req.aborted || res.destroyed) controller.abort();
+	try {
+		if (!controller.signal.aborted) await run(controller.signal);
+	} catch (error) {
+		if (!controller.signal.aborted) throw error;
+	} finally {
+		req.removeListener('aborted', abort);
+		res.removeListener('close', abort);
+	}
+}
+
+async function directNoteDirectory(path) {
+	return (await realpath(path).catch(() => null)) === path;
+}
+
+/** Resolve the configured library once. User-supplied directories are relative
+ * to it, and every child directory must be real and searchable. */
+async function noteQueryDirectory(runtime, input, signal) {
+	const raw = input ?? '';
+	if (raw.length > 4096 || /[\0\\]/u.test(raw) || isAbsolute(raw) || /^[a-z]:/iu.test(raw)) {
+		return { code: 400, error: 'a library-relative directory is required' };
+	}
+	const dir = raw === '.' ? '' : raw.replace(/\/+$/u, '');
+	const parts = dir ? dir.split('/') : [];
+	if (parts.some(p => !p || p.startsWith('.') || p.toLowerCase() === 'assets')) {
+		return { code: 400, error: 'directory is outside the searchable scope' };
+	}
+	const root = wikiRootOf(runtime);
+	const realRoot = root ? await realpath(root).catch(() => null) : null;
+	const info = realRoot ? await lstat(realRoot).catch(() => null) : null;
+	signal.throwIfAborted();
+	if (!info?.isDirectory()) return { code: 503, error: '笔记目录不存在或不是文件夹' };
+	const absoluteDir = join(realRoot, ...parts);
+	if (parts.length) {
+		let folder;
+		try {
+			folder = await lstat(absoluteDir);
+		} catch (error) {
+			signal.throwIfAborted();
+			return error?.code === 'ENOENT' || error?.code === 'ENOTDIR'
+				? { code: 404, error: 'search directory not found' }
+				: { code: 503, error: '无法读取搜索目录' };
+		}
+		signal.throwIfAborted();
+		if (!folder.isDirectory() || !await directNoteDirectory(absoluteDir)) {
+			return { code: 400, error: 'directory is outside the searchable scope' };
+		}
+	}
+	return { root, realRoot, rootKey: info.dev + ':' + info.ino, dir, absoluteDir, depth: 1 + parts.length };
+}
+
+async function walkNoteQuery(location, signal) {
+	const walk = await walkNotesTree(location.absoluteDir, {
+		notesOnly: true, startDepth: location.depth, signal, verifyDirectory: directNoteDirectory,
+	});
+	const notes = walk.files.map(file => {
+		const rel = relative(location.realRoot, file);
+		return { path: join(location.root, rel), rel: rel.split(sep).join('/'), name: stripNoteExt(basename(file)) };
+	});
+	notes.sort((a, b) => a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0);
+	return {
+		error: walk.error, notes,
+		scope: backlinkScope({ noteLimit: walk.noteLimit, entryLimit: walk.entryLimit, depthLimit: walk.depthLimit, unreadableDirs: walk.unreadable }),
+	};
+}
+
+function noteQueryIncomplete(scope) {
+	return Boolean(scope.noteLimit || scope.entryLimit || scope.depthLimit || scope.unreadableDirs || scope.unreadableFiles || scope.tooLarge
+		|| scope.byteLimit || scope.timeLimit || scope.fieldsLimit || scope.taskLimit);
+}
+
+/** GET /note-list — Markdown names and paths for the reader's quick opener. */
+async function handleNoteList(res, runtime, signal) {
+	const location = await noteQueryDirectory(runtime, '', signal);
+	if (location.error) return fail(res, location.code, location.error);
+	const { error, notes, scope } = await walkNoteQuery(location, signal);
+	signal.throwIfAborted();
+	if (error || location.root !== wikiRootOf(runtime)) return fail(res, 503, error || '笔记库已更改，请重试');
+	return jsonOk(res, {
+		ok: true, root: location.root, notes, scanned: notes.length, scope, truncated: noteQueryIncomplete(scope),
+		library: answerSourceLibrary(runtime, location).id,
+	});
+}
+
+// A batch scans only far enough to fill the page or spend its read budget.
+// Bookmarks keep the manifest and the current position, never note bodies.
+const NOTE_QUERY_PAGE_SIZE = 50;
+const NOTE_QUERY_PAGE_BYTES = 16 * 1024 * 1024;
+const NOTE_QUERY_CURSOR_MS = 5 * 60_000;
+const NOTE_QUERY_CURSOR_LIMIT = 16;
+const NOTE_QUERY_MAX_ACTIVE = 4;
+const NOTE_QUERY_PROBE_CONCURRENCY = 8;
+const noteSearchSessions = new WeakMap();
+let noteSearchEpoch = 0;
+
+function noteSearchExpired(res) {
+	return jsonOk(res, { ok: false, status: 'expired', error: '搜索结果已过期，请重新搜索' }, 409);
+}
+
+async function noteQueryInventory(location, signal) {
+	const { error, notes, scope } = await walkNoteQuery(location, signal);
+	if (error) return { error };
+	const files = [];
+	for (let i = 0; i < notes.length; i += NOTE_QUERY_PROBE_CONCURRENCY) {
+		signal.throwIfAborted();
+		const entries = await Promise.all(notes.slice(i, i + NOTE_QUERY_PROBE_CONCURRENCY).map(async note => {
+			const diskPath = join(location.realRoot, note.rel);
+			const info = await lstat(diskPath).catch(() => null);
+			if (!info?.isFile()) {
+				scope.unreadableFiles += 1;
+				return { ...note, diskPath, key: null, size: 0 };
+			}
+			if (info.size > WIKI_MAX_FILE_BYTES) scope.tooLarge += 1;
+			return { ...note, diskPath, key: wikiFileKey(info), size: info.size };
+		}));
+		files.push(...entries);
+	}
+	return { files, scope };
+}
+
+function noteQuerySameInventory(a, b) {
+	return a.files.length === b.files.length
+		&& a.files.every((file, i) => file.rel === b.files[i].rel && file.key === b.files[i].key)
+		&& Object.keys(a.scope).every(k => a.scope[k] === b.scope[k]);
+}
+
+async function readNoteQueryFile(file, signal) {
+	signal.throwIfAborted();
+	let handle;
+	try {
+		// NOFOLLOW rejects replacement symlinks at the leaf. NONBLOCK means a
+		// file replaced by a pipe cannot park one of the reader's IO workers.
+		const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+		handle = await openFile(file.diskPath, flags);
+		const before = await handle.stat();
+		if (!before.isFile() || wikiFileKey(before) !== file.key) return { changed: true };
+		if (!await directNoteDirectory(dirname(file.diskPath))) return { changed: true };
+		signal.throwIfAborted();
+		const bytes = Buffer.allocUnsafe(file.size);
+		let at = 0;
+		while (at < bytes.length) {
+			signal.throwIfAborted();
+			const read = await handle.read(bytes, at, Math.min(bytes.length - at, 128 * 1024), at);
+			if (!read.bytesRead) return { changed: true };
+			at += read.bytesRead;
+		}
+		if (wikiFileKey(await handle.stat()) !== file.key) return { changed: true };
+		signal.throwIfAborted();
+		// Use the same decoder as the other search route and remove the BOM
+		// the same way the client does before hashing or computing offsets.
+		return { text: decodeTextHost(bytes).replace(/^\uFEFF/u, '') };
+	} catch (error) {
+		signal.throwIfAborted();
+		if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR' || error?.code === 'ELOOP') return { changed: true };
+		return { unreadable: true };
+	} finally {
+		if (handle) await handle.close().catch(() => {});
+	}
+}
+
+function noteQueryLine(text, from, end) {
+	const limit = end < 0 ? text.length : end;
+	const stop = end >= 0 && limit > from && text.charCodeAt(limit - 1) === 13 ? limit - 1 : limit;
+	return text.slice(from, stop);
+}
+
+function noteQuerySnippet(line, column, length) {
+	let start = Math.max(0, column - 72);
+	let end = Math.min(line.length, column + length + 72);
+	if (start > 0 && /[\uDC00-\uDFFF]/u.test(line.charAt(start))) start -= 1;
+	if (end < line.length && /[\uDC00-\uDFFF]/u.test(line.charAt(end))) end += 1;
+	return (start ? '…' : '') + line.slice(start, end) + (end < line.length ? '…' : '');
+}
+
+function noteQueryHit(note, text, offset, end, line, source, hit, docHash) {
+	const priorOffset = offset > 1 ? text.lastIndexOf('\n', offset - 2) + 1 : 0;
+	const nextOffset = end < 0 ? text.length : end + 1;
+	return {
+		path: note.path, rel: note.rel, name: note.name, line, column: hit.index,
+		text: source.trim().slice(0, 240), lineHash: wikiLineHash(source), docHash,
+		snippet: noteQuerySnippet(source, hit.index, hit[0].length),
+		beforeHash: offset > 0 ? wikiLineHash(noteQueryLine(text, priorOffset, offset - 1)) : null,
+		afterHash: end >= 0 ? wikiLineHash(noteQueryLine(text, nextOffset, text.indexOf('\n', nextOffset))) : null,
+	};
+}
+
+// Optional fields are indexed separately from filename lookup and never written
+// back. Bound both the amount of Markdown read and the size of each record.
+const NOTE_FIELDS_BYTES = 32 * 1024 * 1024;
+const NOTE_FIELDS_MAX_MS = 5_000;
+const NOTE_FIELDS_MAX_FRONT = 64 * 1024;
+const NOTE_FIELDS_MAX_LINES = 100_000;
+const NOTE_FIELDS_MAX_ALIASES = 16;
+const NOTE_FIELDS_MAX_TAGS = 32;
+const NOTE_FIELDS_MAX_FACET = 512;
+const NOTE_FIELD_KEY = /^(?:"([^"]+)"[ \t]*|'([^']+)'[ \t]*|([\p{L}_][\p{L}\p{M}\p{N}_ -]*)(?:\t[ \t]*)?):[ \t]*(.*)$/u;
+const NOTE_FIELD_NAMES = new Map([['alias', 'aliases'], ['aliases', 'aliases'], ['tag', 'tags'], ['tags', 'tags'], ['status', 'status'], ['date', 'date']]);
+const NOTE_TAG_PART = String.raw`[\p{L}\p{M}\p{N}_-]+`;
+const NOTE_TAG_VALUE = new RegExp('^' + NOTE_TAG_PART + '(?:/' + NOTE_TAG_PART + ')*$', 'u');
+const NOTE_TAG_INLINE = new RegExp(String.raw`(?:^|[\s([{（【「『《，。；：！？、;,!:?])#(` + NOTE_TAG_PART + '(?:/' + NOTE_TAG_PART + String.raw`)*)(?![\p{L}\p{M}\p{N}_/#-])`, 'gu');
+const NOTE_TASK_FIND = /(?:^|[\r\n])[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+\[[ xX]\](?=[ \t\n]|$)/u;
+const NOTE_TASK_CHECK = /^\[([ xX])\](?:[ \t]+|$)/u;
+const noteFieldsCaches = new WeakMap();
+
+function normalizeNoteTag(value) {
+	const raw = value.trim().replace(/^#/u, '');
+	if (raw.length > 96) return null;
+	const tag = raw.normalize('NFC').toLowerCase();
+	return tag.length <= 96 && NOTE_TAG_VALUE.test(tag) && /[\p{L}\p{M}_-]/u.test(tag) ? tag : null;
+}
+
+function validNoteDate(value) {
+	if (!/^\d{4}-\d{2}-\d{2}$/u.test(value)) return false;
+	const date = new Date(value + 'T00:00:00Z');
+	return Number.isFinite(date.valueOf()) && date.toISOString().slice(0, 10) === value;
+}
+
+const noteYamlWithoutComment = raw => raw.replace(/(?:^|[ \t])#.*$/u, '').trim();
+
+function noteYamlScalar(raw) {
+	const value = raw.trim();
+	if (value.startsWith('"')) {
+		const m = /^("(?:[^"\\]|\\.)*")(?:[ \t]+#.*)?$/u.exec(value);
+		if (!m) return null;
+		try { return JSON.parse(m[1]); } catch { return null; }
+	}
+	if (value.startsWith("'")) {
+		const m = /^'((?:[^']|'')*)'(?:[ \t]+#.*)?$/u.exec(value);
+		return m ? m[1].replace(/''/gu, "'") : null;
+	}
+	const plain = noteYamlWithoutComment(value);
+	if (/^(?:[[\]{}&*!|>@`]|[?:-](?:\s|$))|:[ \t]|^(?:null|~)$/iu.test(plain)) return null;
+	return plain;
+}
+
+/** Accept simple scalar lists, including commas inside quoted YAML strings.
+ * Nested mappings, anchors, arbitrary tags and multiline scalars are left alone. */
+function noteYamlList(raw) {
+	const value = raw.trim();
+	if (!value.startsWith('[')) {
+		const scalar = noteYamlScalar(value);
+		return scalar == null ? null : scalar ? [scalar] : [];
+	}
+	const result = [];
+	let quote = '', start = 1, fresh = true;
+	for (let i = 1; i < value.length; i++) {
+		const ch = value[i];
+		if (quote) {
+			if ((quote === '"' && ch === '\\') || (quote === "'" && ch === "'" && value[i + 1] === "'")) i++;
+			else if (ch === quote) quote = '';
+			continue;
+		}
+		if ((ch === '"' || ch === "'") && fresh) {
+			quote = ch;
+			fresh = false;
+			continue;
+		}
+		if (ch !== ',' && ch !== ']') {
+			if (!/[ \t]/u.test(ch)) fresh = false;
+			continue;
+		}
+		const item = value.slice(start, i).trim();
+		if (item || ch === ',') {
+			const parsed = noteYamlScalar(item);
+			if (!parsed) return null;
+			result.push(parsed);
+		}
+		if (ch === ']') return noteYamlWithoutComment(value.slice(i + 1)) === '' ? result : null;
+		start = i + 1;
+		fresh = true;
+	}
+	return null;
+}
+
+/** Recognise a leading YAML document with a closing delimiter. Unknown keys
+ * (including their continuations) are skipped. Unsupported values stay unknown. */
+function noteFrontProperties(text) {
+	const properties = { aliases: [], tags: [], status: null, date: null };
+	const opener = /^---[ \t]*\n/u.exec(text);
+	if (!opener) return { properties, bodyAt: 0, partial: false };
+	const endMarker = /^---[ \t]*(?:\n|$)/gmu;
+	endMarker.lastIndex = opener[0].length;
+	const closing = endMarker.exec(text);
+	if (!closing) return { properties, bodyAt: 0, partial: false };
+	const frontStart = opener[0].length;
+	const firstLine = text.slice(frontStart, Math.min(closing.index, frontStart + NOTE_FIELDS_MAX_FRONT))
+		.split('\n').find(line => line.trim() && !line.trimStart().startsWith('#'));
+	if (!firstLine || !(NOTE_FIELD_KEY.test(firstLine) || /^-\s/u.test(firstLine))) {
+		return { properties, bodyAt: 0, partial: false };
+	}
+	const bodyAt = closing.index + closing[0].length;
+	if (closing.index - frontStart > NOTE_FIELDS_MAX_FRONT) return { properties, bodyAt, partial: true };
+
+	const lines = text.slice(frontStart, closing.index).split('\n');
+	const seen = new Set();
+	let partial = false;
+	for (let i = 0; i < lines.length; i++) {
+		const m = NOTE_FIELD_KEY.exec(lines[i]);
+		const key = m && NOTE_FIELD_NAMES.get(m[1] ?? m[2] ?? m[3].trimEnd());
+		if (!key) continue;
+		if (seen.has(key)) {
+			properties[key] = key === 'tags' || key === 'aliases' ? [] : null;
+			partial = true;
+			continue;
+		}
+		seen.add(key);
+		const list = key === 'tags' || key === 'aliases';
+		const raw = m[4].trim();
+		const nested = [];
+		// A block sequence can be indented or at the key's own column.
+		for (let at = i + 1; at < lines.length; at++) {
+			const line = lines[at];
+			if (!line.trim() || line.trimStart().startsWith('#')) continue;
+			if (!/^[ \t]/u.test(line) && !/^-[ \t]/u.test(line)) break;
+			nested.push(line);
+		}
+		let values;
+		if (list && nested.length && noteYamlWithoutComment(raw) === '') {
+			const item = /^([ ]*)-[ \t]+(.+)$/u;
+			const indent = item.exec(nested[0])?.[1];
+			values = nested.map(line => {
+				const match = item.exec(line);
+				return match?.[1] === indent && match ? noteYamlScalar(match[2]) : null;
+			});
+		} else if (nested.length) {
+			values = null;
+		} else {
+			values = list ? noteYamlList(raw) : [noteYamlScalar(raw)];
+		}
+		if (!values || values.some(v => typeof v !== 'string' || /[\u0000-\u001f\u007f]/u.test(v))) {
+			partial = true;
+			continue;
+		}
+		if (list) {
+			const limit = key === 'tags' ? NOTE_FIELDS_MAX_TAGS : NOTE_FIELDS_MAX_ALIASES;
+			const items = values.filter(v => v.trim()).map(v => key === 'tags' ? normalizeNoteTag(v) : v.trim().normalize('NFC'));
+			const valid = [...new Map(items.filter(v => v && v.length <= 160).map(v => [wikiKey(v), v])).values()];
+			if (items.some(v => !v || v.length > 160) || valid.length > limit) partial = true;
+			properties[key] = valid.slice(0, limit);
+		} else {
+			const value = values[0]?.trim().normalize('NFC');
+			if (!value) continue;
+			if (value.length > 160 || (key === 'date' && !validNoteDate(value))) partial = true;
+			else properties[key] = value;
+		}
+	}
+	return { properties, bodyAt, partial };
+}
+
+function noteIndexCanScan(text) {
+	let lines = 1, offset = -1;
+	while ((offset = text.indexOf('\n', offset + 1)) >= 0) {
+		if (++lines > NOTE_FIELDS_MAX_LINES) return false;
+	}
+	return true;
+}
+
+function noteIndentColumns(value, col = 0) {
+	for (const ch of value) col += ch === '\t' ? 4 - col % 4 : 1;
+	return col;
+}
+
+/** Use the established fence/comment classifier, then recognise list-item
+ * ownership by content column. At four additional columns in a list an
+ * indented example can look like a nested task in its raw source. */
+function* noteIndexedProse(text, bodyAt) {
+	const { rows } = drNoteAnchorSource(text.slice(bodyAt));
+	const list = [];
+	let blank = true, code = false, offset = bodyAt;
+	let line = bodyAt ? 1 + (text.slice(0, bodyAt).match(/\n/gu)?.length ?? 0) : 1;
+	for (const row of rows) {
+		const place = { line, offset, source: row.line };
+		line++;
+		offset += row.line.length + 1;
+		const indent = noteIndentColumns(/^[ \t]*/u.exec(row.line)[0]);
+		if (row.blocked || row.blank || row.quote) {
+			if (!row.blank) {
+				while (list.length && indent < list.at(-1).col) list.pop();
+			}
+			blank = row.blank === true;
+			if (!row.blank) code = false;
+			// Tags in a quoted paragraph count. Quote examples do not create
+			// editable top-level tasks, even if the prose contains a marker.
+			yield { ...place, blocked: !!(row.blocked || row.blank), split: true };
+			continue;
+		}
+		const heading = /^ {0,3}#{1,6}(?:[ \t]|$)/u.test(row.line);
+		const rule = /^ {0,3}(?:-(?:[ \t]*-){2,}|\*(?:[ \t]*\*){2,}|_(?:[ \t]*_){2,})[ \t]*$/u.test(row.line);
+		if (blank || code || row.list || heading || rule) {
+			while (list.length && indent < list.at(-1).col) list.pop();
+		}
+		const parent = list.at(-1);
+		const padding = indent - (parent?.col ?? 0);
+		if (padding >= 4 && (blank || code)) {
+			blank = false;
+			code = true;
+			yield { ...place, blocked: true };
+			continue;
+		}
+		blank = false;
+		code = false;
+		if (padding < 4 && row.list) {
+			const listPrefix = row.list[1] + row.list[2] + row.list[3];
+			const marker = row.list[4];
+			const prefixLength = listPrefix.length;
+			const col = noteIndentColumns(listPrefix);
+			if (col - indent > row.list[2].length + 4) {
+				// CommonMark treats extra leading spaces in a list item's
+				// payload as indented code, not a checkbox.
+				yield { ...place, blocked: true };
+				continue;
+			}
+			const task = NOTE_TASK_CHECK.exec(marker);
+			const label = marker.slice(task?.[0].length ?? 0).trim().slice(0, 240).replace(/[\uD800-\uDBFF]$/u, '');
+			const depth = list.length;
+			list.push({ col, line: place.line, text: label });
+			yield {
+				...place, split: true,
+				task: task ? { label, depth, parentLine: parent?.line ?? null, parentText: parent?.text || null, checked: task[1] !== ' ',
+					column: prefixLength, excerpt: marker.slice(0, 3) } : null,
+			};
+		} else {
+			yield { ...place, split: heading || rule };
+		}
+	}
+}
+
+function noteWithoutInlineCode(prose) {
+	if (!prose.includes('\x60')) return prose;
+	const ticks = [...prose.matchAll(/\x60+/gu)];
+	const next = new Map();
+	const close = new Array(ticks.length);
+	for (let i = ticks.length - 1; i >= 0; i--) {
+		const tick = ticks[i];
+		close[i] = next.get(tick[0].length);
+		next.set(tick[0].length, i);
+	}
+	let past = 0;
+	const parts = [];
+	for (let i = 0; i < ticks.length; i++) {
+		const tick = ticks[i], after = close[i];
+		if (after === undefined) continue;
+		// Outside code an odd number of backslashes escapes the opener.
+		let before = tick.index - 1;
+		while (before >= 0 && prose[before] === '\\') before--;
+		if ((tick.index - 1 - before) % 2) continue;
+		parts.push(prose.slice(past, tick.index), ' ');
+		past = ticks[after].index + tick[0].length;
+		i = after;
+	}
+	return parts.length ? parts.join('') + prose.slice(past) : prose;
+}
+
+/** A tag starts at a word boundary. The bracket destinations and URL tokens
+ * are masked as whole spans, so an anchor within them is not a tag. */
+function noteReadInlineTags(prose, add) {
+	if (!prose.includes('#')) return;
+	const readable = noteWithoutInlineCode(prose)
+		.replace(/\[\[[^[\]\n]*\]\]|\]\((?:<[^>\n]{0,4096}>|[^()\n]{0,4096})\)|\b(?:[a-z][a-z0-9+.-]{0,20}:\/\/|mailto:|www\.)[^\s<>]+/giu, ' ');
+	for (const m of readable.matchAll(NOTE_TAG_INLINE)) {
+		const tag = normalizeNoteTag(m[1]);
+		if (tag && add(tag) === false) break;
+	}
+}
+
+function noteExtractFields(text) {
+	const normalized = text.replace(/\r\n?/gu, '\n');
+	const { properties, bodyAt, partial } = noteFrontProperties(normalized);
+	if (!normalized.includes('#', bodyAt)) return { ...properties, partial };
+	if (!noteIndexCanScan(normalized)) return { ...properties, partial: true };
+
+	const tags = new Set(properties.tags);
+	let overflow = false;
+	const add = value => {
+		if (tags.has(value)) return;
+		if (tags.size >= NOTE_FIELDS_MAX_TAGS) { overflow = true; return false; }
+		tags.add(value);
+	};
+	let paragraph = [];
+	const flush = () => {
+		noteReadInlineTags(paragraph.join('\n'), add);
+		paragraph = [];
+	};
+	for (const row of noteIndexedProse(normalized, bodyAt)) {
+		const definition = /^ {0,3}\[[^\]\n]+\]:/u.test(row.source);
+		if (row.blocked || row.split || definition) flush();
+		if (overflow) break;
+		if (!row.blocked && !definition) paragraph.push(row.source);
+	}
+	if (!overflow) flush();
+	return { ...properties, tags: [...tags], partial: partial || overflow };
+}
+
+function cachedNoteFields(runtime, file, text) {
+	let cache = noteFieldsCaches.get(runtime);
+	if (!cache) {
+		cache = new Map();
+		noteFieldsCaches.set(runtime, cache);
+	}
+	const hit = cache.get(file.diskPath);
+	if (hit?.key === file.key) return hit.fields;
+	if (text === undefined) return null;
+	const fields = noteExtractFields(text);
+	cache.delete(file.diskPath);
+	cache.set(file.diskPath, { key: file.key, fields });
+	if (cache.size > NOTES_SEARCH_MAX_FILES) cache.delete(cache.keys().next().value);
+	return fields;
+}
+
+function noteFieldFilters(params) {
+	const rawTag = params.get('tag')?.trim() ?? '';
+	const tag = rawTag ? normalizeNoteTag(rawTag) : null;
+	const status = params.get('status')?.trim() ?? '';
+	const exact = params.get('date') ?? '';
+	const from = params.get('dateFrom') || exact || '';
+	const to = params.get('dateTo') || exact || '';
+	if ((rawTag && !tag) || status.length > 160 || /[\u0000-\u001f\u007f]/u.test(status)
+		|| ((exact && (from !== exact || to !== exact)) || [from, to].some(date => date && !validNoteDate(date)))
+		|| (from && to && from > to)) return null;
+	return { tag, status: wikiKey(status), from, to, active: Boolean(tag || status || from || to) };
+}
+
+function noteMatchesFields(fields, filters) {
+	return (!filters.tag || fields.tags.includes(filters.tag)) && (!filters.status || wikiKey(fields.status) === filters.status)
+		&& (!(filters.from || filters.to) || (fields.date && fields.date >= filters.from && (!filters.to || fields.date <= filters.to)));
+}
+
+async function noteQuerySameLocation(runtime, location) {
+	const root = wikiRootOf(runtime);
+	if (root !== location.root) return false;
+	const realRoot = await realpath(root).catch(() => null);
+	if (realRoot !== location.realRoot) return false;
+	const info = await lstat(realRoot).catch(() => null);
+	return info?.isDirectory() && location.rootKey === info.dev + ':' + info.ino;
+}
+
+async function runNoteFields(res, runtime, signal, wiki) {
+	const epoch = noteSearchEpoch;
+	const location = await noteQueryDirectory(runtime, '', signal);
+	if (location.error) return fail(res, location.code, location.error);
+	const inventory = await noteQueryInventory(location, signal);
+	if (inventory.error) return fail(res, 503, inventory.error);
+	const { files, scope } = inventory;
+	const tags = new Set(), statuses = new Map(), dates = new Set();
+	let bytesLeft = NOTE_FIELDS_BYTES;
+	const deadline = Date.now() + NOTE_FIELDS_MAX_MS;
+	let scanned = 0;
+	let fieldsLimit = false;
+	const notes = [];
+	for (const file of files) {
+		signal.throwIfAborted();
+		const { path, name } = file;
+		const rel = wiki ? stripNoteExt(file.rel) : file.rel;
+		const note = { path, rel, name, aliases: [], tags: [], status: null, date: null };
+		notes.push(note);
+		if (!file.key || file.size > WIKI_MAX_FILE_BYTES) continue;
+		let fields = cachedNoteFields(runtime, file);
+		if (!fields) {
+			if (file.size > bytesLeft) { scope.byteLimit = true; continue; }
+			if (Date.now() >= deadline) { scope.timeLimit = true; continue; }
+			bytesLeft -= file.size;
+			const read = await readNoteQueryFile(file, signal);
+			if (read.changed || read.unreadable) { scope.unreadableFiles++; continue; }
+			fields = cachedNoteFields(runtime, file, read.text);
+		}
+		scanned++;
+		fieldsLimit ||= fields.partial;
+		const { aliases, tags: noteTags, status, date } = fields;
+		Object.assign(note, { aliases, tags: noteTags, status, date });
+		for (const tag of noteTags) tags.add(tag);
+		if (status && !statuses.has(wikiKey(status))) statuses.set(wikiKey(status), status);
+		if (date) dates.add(date);
+	}
+	const sameRoot = await noteQuerySameLocation(runtime, location);
+	if (!sameRoot || epoch !== noteSearchEpoch) return fail(res, 409, '笔记库已更改，请重试');
+	signal.throwIfAborted();
+	const facets = [tags, statuses, dates];
+	fieldsLimit ||= facets.some(set => set.size > NOTE_FIELDS_MAX_FACET);
+	if (fieldsLimit) scope.fieldsLimit = true;
+	const partial = noteQueryIncomplete(scope);
+	return jsonOk(res, {
+		ok: true, root: location.root, notes, scanned, scope, truncated: partial, library: answerSourceLibrary(runtime, location).id,
+		fields: { tags: [...tags].sort().slice(0, NOTE_FIELDS_MAX_FACET),
+			statuses: [...statuses.values()].sort().slice(0, NOTE_FIELDS_MAX_FACET),
+			dates: [...dates].sort().slice(0, NOTE_FIELDS_MAX_FACET), partial },
+	});
+}
+
+function noteTaskPage(file, text, startLine, limit, state, previousHash) {
+	const normalized = text.replace(/\r\n?/gu, '\n');
+	if (!NOTE_TASK_FIND.test(normalized)) return { rows: [], nextLine: null };
+	if (!noteIndexCanScan(normalized)) return { rows: [], nextLine: null, limited: true };
+	const { bodyAt } = noteFrontProperties(normalized);
+	const rows = [];
+	let docHash = previousHash;
+	for (const row of noteIndexedProse(normalized, bodyAt)) {
+		const task = row.task;
+		if (!task || row.line < startLine || (state !== 'all' && task.checked !== (state === 'done'))) continue;
+		if (rows.length === limit) return { rows, nextLine: row.line, docHash };
+		docHash ??= wikiLineHash(normalized);
+		const end = normalized.indexOf('\n', row.offset);
+		const hit = { 0: task.excerpt, index: task.column };
+		rows.push({ ...noteQueryHit(file, normalized, row.offset, end, row.line, row.source, hit, docHash), ...task });
+	}
+	return { rows, nextLine: null };
+}
+
+async function noteQueryPage(files, progress, { pattern, filters, taskState, runtime }, signal) {
+	const rows = [];
+	let { fileIndex, offset, line, matched, scanned, readFailures, docHash = null, fieldsLimit = false, taskLimit = false } = progress;
+	let bytesLeft = NOTE_QUERY_PAGE_BYTES;
+	while (fileIndex < files.length && rows.length < NOTE_QUERY_PAGE_SIZE) {
+		signal.throwIfAborted();
+		const file = files[fileIndex];
+		if (file.key && file.size <= WIKI_MAX_FILE_BYTES) {
+			if (file.size > bytesLeft) break;
+			bytesLeft -= file.size;
+			const read = await readNoteQueryFile(file, signal);
+			if (read.changed) return null;
+			if (read.unreadable) {
+				readFailures += 1;
+			} else {
+				const { text } = read;
+				// On a filesystem with coarse timestamps, a same-size edit can
+				// retain the inventory key. Never resume inside different content.
+				if (docHash !== null && wikiLineHash(text.replace(taskState ? /\r\n?/gu : /\r\n/gu, '\n')) !== docHash) return null;
+				if (taskState ? line === 1 : offset === 0) scanned++;
+				const fields = filters.active ? cachedNoteFields(runtime, file, text) : null;
+				fieldsLimit ||= fields?.partial === true;
+				if (!fields || noteMatchesFields(fields, filters)) {
+					if (taskState) {
+						const page = noteTaskPage(file, text, line, NOTE_QUERY_PAGE_SIZE - rows.length, taskState, docHash);
+						taskLimit ||= page.limited === true;
+						rows.push(...page.rows);
+						if (page.nextLine !== null) {
+							line = page.nextLine;
+							docHash = page.docHash;
+							break;
+						}
+					} else {
+						while (offset < text.length && rows.length < NOTE_QUERY_PAGE_SIZE) {
+							if (line % 1024 === 0) await new Promise(resolve => setImmediate(resolve));
+							signal.throwIfAborted();
+							const end = text.indexOf('\n', offset);
+							const source = noteQueryLine(text, offset, end);
+							const hit = pattern.exec(source);
+							if (hit) {
+								docHash ??= wikiLineHash(text.replace(/\r\n/gu, '\n'));
+								rows.push(noteQueryHit(file, text, offset, end, line, source, hit, docHash));
+							}
+							offset = end < 0 ? text.length : end + 1;
+							line++;
+						}
+						if (offset < text.length) break;
+					}
+				}
+			}
+		}
+		fileIndex += 1;
+		offset = 0;
+		line = 1;
+		docHash = null;
+	}
+	matched += rows.length;
+	return { rows, progress: { fileIndex, offset, line, matched, scanned, readFailures, docHash, fieldsLimit, taskLimit } };
+}
+
+async function runNoteSearch(res, url, runtime, signal, cursors, tasks) {
+	const query = tasks ? '' : url.searchParams.get('q') ?? '';
+	if (!tasks && (!query.trim() || query.length > 512 || /[\r\n\0]/u.test(query))) {
+		return fail(res, 400, 'a single-line search phrase is required');
+	}
+	const taskState = tasks ? url.searchParams.get('done') ?? 'open' : null;
+	if (tasks && !['open', 'done', 'all'].includes(taskState)) return fail(res, 400, 'invalid task state');
+	const filters = noteFieldFilters(url.searchParams);
+	if (!filters) return fail(res, 400, 'invalid property or tag filter');
+	const selection = JSON.stringify([query, taskState, filters]);
+	const cursor = url.searchParams.get('cursor');
+	const now = Date.now();
+	for (const [key, record] of cursors) {
+		if (record.expires <= now || record.epoch !== noteSearchEpoch) cursors.delete(key);
+	}
+	const previous = cursor !== null ? cursors.get(cursor) : null;
+	if (cursor !== null && (!previous || previous.selection !== selection)) return noteSearchExpired(res);
+	const epoch = noteSearchEpoch;
+	const location = await noteQueryDirectory(runtime, url.searchParams.get('dir'), signal);
+	if (location.error) return previous ? noteSearchExpired(res) : fail(res, location.code, location.error);
+	if (previous && (previous.root !== location.root || previous.realRoot !== location.realRoot
+		|| previous.rootKey !== location.rootKey || previous.dir !== location.dir)) {
+		return noteSearchExpired(res);
+	}
+	const current = await noteQueryInventory(location, signal);
+	if (epoch !== noteSearchEpoch || (previous && (current.error || !noteQuerySameInventory(previous.inventory, current)))) {
+		return noteSearchExpired(res);
+	}
+	if (current.error) return fail(res, 503, current.error);
+	const inventory = previous?.inventory ?? current;
+	const progress = previous?.progress ?? { fileIndex: 0, offset: 0, line: 1, matched: 0, scanned: 0, readFailures: 0 };
+	// An escaped literal with Unicode case folding returns the source offset
+	// directly. Lowercasing a string can change its UTF-16 length.
+	const pattern = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&'), 'iu');
+	const result = await noteQueryPage(inventory.files, progress, { pattern, filters, taskState, runtime }, signal);
+	const sameRoot = await noteQuerySameLocation(runtime, location);
+	signal.throwIfAborted();
+	if (!result || epoch !== noteSearchEpoch || !sameRoot || (previous && previous.expires <= Date.now())) {
+		return noteSearchExpired(res);
+	}
+	const next = result.progress;
+	let nextCursor = null;
+	if (next.fileIndex < inventory.files.length) {
+		// An opaque token holds the query's place; clients cannot supply a
+		// path, skip the scope checks or invent an offset in a file.
+		nextCursor = randomBytes(16).toString('hex');
+		cursors.set(nextCursor, {
+			selection, root: location.root, realRoot: location.realRoot, rootKey: location.rootKey, dir: location.dir, epoch,
+			inventory, progress: next, expires: Date.now() + NOTE_QUERY_CURSOR_MS,
+		});
+		while (cursors.size > NOTE_QUERY_CURSOR_LIMIT) cursors.delete(cursors.keys().next().value);
+	}
+	const scope = { ...inventory.scope, unreadableFiles: inventory.scope.unreadableFiles + next.readFailures };
+	if (next.fieldsLimit) scope.fieldsLimit = true;
+	if (next.taskLimit) scope.taskLimit = true;
+	return jsonOk(res, {
+		ok: true, root: location.root, rows: result.rows, scanned: next.scanned, matched: next.matched,
+		scope, truncated: noteQueryIncomplete(scope), nextCursor,
+	});
+}
+
+/** Share the in-flight and cursor quotas between metadata-heavy requests. */
+async function withNoteQueryBudget(res, runtime, run) {
+	let session = noteSearchSessions.get(runtime);
+	if (!session) {
+		session = { active: 0, cursors: new Map() };
+		noteSearchSessions.set(runtime, session);
+	}
+	if (session.active >= NOTE_QUERY_MAX_ACTIVE) return fail(res, 503, '搜索繁忙，请重试');
+	session.active += 1;
+	try {
+		return await run(session.cursors);
+	} finally {
+		session.active -= 1;
+	}
 }
 
 /**
@@ -1690,7 +2471,7 @@ async function handleRequest(ctx, req, res, runtime) {
   const tail = url.pathname.slice(ROUTE.length); // "/list" | "/file/<encoded>" | "/rename" | "/reveal" | ...
   const kind = tail.replace(/^\//u, '').split('/')[0];
   // config is read-write (GET reads, POST updates); handleConfig splits itself
-  const write = kind === 'rename' || kind === 'save' || kind === 'active' || kind === 'translate' || kind === 'create' || kind === 'delete' || kind === 'move' || kind === 'upload' || kind === 'ai' || kind === 'notes';
+  const write = kind === 'rename' || kind === 'save' || kind === 'active' || kind === 'translate' || kind === 'create' || kind === 'delete' || kind === 'move' || kind === 'upload' || kind === 'ai' || kind === 'notes' || (kind === 'history' && (tail === '/history/restore' || tail === '/history/capacity' && req.method === 'POST'));
   if (!write && kind !== 'config' && req.method !== 'GET' && req.method !== 'HEAD') {
     res.writeHead(405, { allow: 'GET, HEAD' });
     return res.end();
@@ -1699,11 +2480,13 @@ async function handleRequest(ctx, req, res, runtime) {
     res.writeHead(405, { allow: 'POST' });
     return res.end();
   }
+  if (kind === 'history') return handleHistory(req, res, url, runtime);
   if (kind === 'katex-fonts') return handleKatexFont(req, res, url); // v1.0.110: KaTeX's woff2 files, by name only
   if (kind === 'list') return handleList(ctx, req, res, url);
   if (kind === 'file') return handleFile(ctx, req, res, url);
   if (kind === 'rename') return handleRename(ctx, req, res, runtime);
   if (kind === 'create') return handleCreate(ctx, req, res, runtime);
+  if (tail === '/notes/source-preview') return withNoteQuery(req, res, signal => handleAnswerSourcePreview(ctx, req, res, runtime, signal));
   if (kind === 'notes') return handleNoteSave(ctx, req, res, runtime);
   if (kind === 'delete') return handleDelete(ctx, req, res, runtime);
   if (kind === 'move') return handleMove(ctx, req, res, runtime);
@@ -1712,7 +2495,22 @@ async function handleRequest(ctx, req, res, runtime) {
   if (kind === 'reveal') return handleReveal(ctx, req, res, url);
   if (kind === 'resolve') return handleResolve(ctx, req, res, url, runtime);
   if (kind === 'backlinks') return handleBacklinks(ctx, req, res, url, runtime);
-  if (kind === 'wiki-notes') return handleNotesIndex(ctx, req, res, runtime); // not "notes-index": its URL would also match a "notes" route prefix
+  if (kind === 'wiki-notes' || kind === 'note-list') {
+    if (url.searchParams.get('fields') === '1') {
+      return withNoteQuery(req, res, signal => withNoteQueryBudget(res, runtime,
+        () => runNoteFields(res, runtime, signal, kind === 'wiki-notes')));
+    }
+    if (kind === 'wiki-notes') return handleNotesIndex(ctx, req, res, runtime);
+    return withNoteQuery(req, res, signal => handleNoteList(res, runtime, signal));
+  }
+  // Both searches return ordered source rows using the same cursor and evidence
+  // contract. The task endpoint has no write path.
+  if (kind === 'note-search' || kind === 'note-tasks') {
+    return withNoteQuery(req, res, signal => withNoteQueryBudget(res, runtime,
+      cursors => runNoteSearch(res, url, runtime, signal, cursors, kind === 'note-tasks')));
+  }
+  if (kind === 'wiki-anchors') return withNoteQuery(req, res, signal => handleWikiAnchors(res, url, runtime, signal));
+  if (kind === 'outgoing') return withNoteQuery(req, res, signal => handleOutgoing(res, url, runtime, signal));
   if (kind === 'embed') return handleEmbed(ctx, req, res, url, runtime);
   if (kind === 'config') return handleConfig(ctx, req, res, runtime);
   if (kind === 'active') return handleActive(ctx, req, res, runtime);
@@ -1783,7 +2581,7 @@ async function handleSave(ctx, req, res, runtime) {
     // v1.0.104: an oversized body is drained and answered as such — it used to come back as "invalid JSON body"
     return /body too large/iu.test(String(error?.message ?? '')) ? fail(res, 413, 'content too large') : fail(res, 400, 'invalid JSON body');
   }
-  const { path: target, baseContent, content } = body ?? {};
+  const { path: target, baseContent, content, source } = body ?? {};
   if (typeof target !== 'string' || typeof content !== 'string' || typeof baseContent !== 'string') {
     return fail(res, 400, 'path, baseContent and content required');
   }
@@ -1793,21 +2591,33 @@ async function handleSave(ctx, req, res, runtime) {
   if (!isAbsolute(file)) return fail(res, 400, 'absolute path required');
   const ext = extensionOf(file);
   if (!TEXTUAL.has(ext)) return fail(res, 403, 'only textual files are editable');
-  const { lstat, readFile } = await import('node:fs/promises');
   // v1.0.104: the read-compare-write runs under the file's lock. Two saves of one file in flight used to
   // race on one temp name (the same millisecond: one 500) and the OLDER one could be the one that landed;
   // a wikilink propagation (it rewrites notes) shares the lock, so neither can overwrite the other.
+  let vault, location;
+  try {
+    vault = await historyVault(runtime);
+    location = await textWriteLocation(vault, file);
+  } catch (error) {
+    if (historyNoEntry(error)) return fail(res, 404, 'file not found');
+    return fail(res, historyStatus(error), historyErrorText(error));
+  }
   return withFileLock(file, async () => {
-  // lstat: never follow a symlinked file (read or write) — the extension
-  // whitelist must apply to the real file, and writing must not punch through
-  // a link to an arbitrary target.
-  const info = await lstat(file).catch(() => null);
-  if (!info) return fail(res, 404, 'file not found');
-  if (info.isSymbolicLink()) return fail(res, 403, 'symbolic links are not editable');
-  if (!info.isFile()) return fail(res, 400, 'path is not a file');
-  if (info.size > MAX_TEXT_BYTES) return fail(res, 413, 'file too large');
-  const raw = await readUtf8Note(file); // v1.0.129: strict UTF-8 (BOM kept) — a GBK / UTF-16 file never equalled the editor's baseline and every save came back "file changed on disk"
-  if (raw === null) return fail(res, 404, 'file not found');
+  let old;
+  try {
+    await location.verifyDirectory();
+    const info = await historyStat(location.file);
+    if (!info) return fail(res, 404, 'file not found');
+    if (info.isSymbolicLink()) return fail(res, 403, 'symbolic links are not editable');
+    if (!info.isFile()) return fail(res, 400, 'path is not a file');
+    old = await readHistoryFile(location.file);
+    if (!old) return fail(res, 404, 'file not found');
+    await location.verifyDirectory();
+  } catch (error) {
+    if (historyNoEntry(error)) return fail(res, 404, 'file not found');
+    return fail(res, historyStatus(error), historyErrorText(error));
+  }
+  const raw = strictUtf8Note(old.data); // strict UTF-8, with a BOM kept for the disk bytes
   if (raw === false) return fail(res, 415, NOT_UTF8_NOTE);
   // v1.0.90: a UTF-8 BOM belongs to the file, not to its text. The reader strips it when it
   // decodes (client decodeText), so a BOM file never equalled the baseline the editor had
@@ -1825,9 +2635,12 @@ async function handleSave(ctx, req, res, runtime) {
   }
   // atomic write: temp file in the same directory + rename (writeFileAtomic, v1.0.104). A crash or race
   // can never leave a truncated document behind; a failed write leaves no temp file either, and says why.
+  let history;
   try {
-    await writeFileAtomic(file, (bom ? '\uFEFF' : '') + content, info.mode); // v1.0.90: a BOM file keeps its BOM
+    history = await writeWithHistory(runtime, file, old.data, source === 'autosave' ? 'autosave' : 'save',
+      (verify, canonical, info) => writeFileAtomic(canonical, (bom ? '\uFEFF' : '') + content, info.mode, verify), { vault, location });
   } catch (error) {
+    if (Number.isInteger(error?.status)) return fail(res, error.status, error.message);
     const code = error?.code;
     const status = code === 'ENOSPC' ? 507 : (code === 'EACCES' || code === 'EPERM') ? 403 : 500;
     const reason = code === 'ENOSPC' ? 'no space left on the device' : (code === 'EACCES' || code === 'EPERM') ? 'permission denied' : 'internal error';
@@ -1837,7 +2650,7 @@ async function handleSave(ctx, req, res, runtime) {
   wikiContentWritten(file);
   runtime?.touchWatch(file); // our own save must not echo back as an external change
   runtime?.clearDirty(file); // saved: the draft no longer differs from the disk
-  const payload = JSON.stringify({ ok: true });
+  const payload = JSON.stringify({ ok: true, ...(history ? { history } : {}) });
   res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
   return res.end(payload);
   });
@@ -1858,106 +2671,147 @@ async function handleRename(ctx, req, res, runtime) { // runtime (v1.0.102): the
   }
   const { path: from, name } = body ?? {};
   if (typeof from !== 'string' || typeof name !== 'string') return fail(res, 400, 'path and name required');
-  if (name.includes('\0')) return fail(res, 400, 'invalid name');
+  if (from.includes('\0') || name.includes('\0')) return fail(res, 400, 'invalid path or name');
   const target = normalize(from);
   if (!isAbsolute(target)) return fail(res, 400, 'absolute path required');
-  const ext = extensionOf(target);
-  // a folder is renamed by its bare name: it has no extension to whitelist. Real folders ("项目", not
-  // "notes.md") used to be refused here with 403 — only the test fixture's "sub.md" folder went through
-  // (found while wiring the wikilink propagation, v1.0.102)
-  const isDirectory = !!((await (await import('node:fs/promises')).lstat(target).catch(() => null))?.isDirectory()); // not `lstat`: that name is bound further down
-  if (!isDirectory && !READABLE.has(ext)) return fail(res, 403, 'unsupported file type');
-  // strip the extension when the user retyped it
-  let stem = name.trim();
-  if (ext && stem.toLowerCase().endsWith(ext)) stem = stem.slice(0, -ext.length).trim();
-  if (!stem) return fail(res, 400, 'name required');
-  if (stem === '.' || stem === '..' || stem.includes('/') || stem.includes('\\')) return fail(res, 400, 'invalid name');
-  // v1.0.104: a control character or a leading dot — the note was created but never shown in the tree
-  if (/[\u0000-\u001f\u007f]/u.test(stem) || stem.startsWith('.')) return fail(res, 400, 'invalid name');
-  const { basename, dirname } = await import('node:path');
-  if (basename(stem) !== stem) return fail(res, 400, 'invalid name');
-  if (Buffer.byteLength(`${stem}${ext}`, 'utf8') > 255) return fail(res, 400, 'name too long');
-  const fromName = basename(target);
-  const currentStem = ext && fromName.toLowerCase().endsWith(ext) ? fromName.slice(0, -ext.length) : fromName;
-  if (stem === currentStem) return fail(res, 400, 'unchanged');
-  const to = join(dirname(target), `${stem}${ext}`);
-  const { lstat, link, unlink, rename, access } = await import('node:fs/promises');
-  const info = await lstat(target).catch(() => null);
-  if (!info) return fail(res, 404, 'file not found');
-  if (info.isSymbolicLink()) return fail(res, 403, 'symbolic links are not editable');
-  if (info.isDirectory()) {
-    // folder rename (notes tree): same stem rules, no extension logic
-    let dirStem = name.trim();
-    if (!dirStem) return fail(res, 400, 'name required');
-    if (dirStem === '.' || dirStem === '..' || dirStem.includes('/') || dirStem.includes('\\')) return fail(res, 400, 'invalid name');
-    if (basename(dirStem) !== dirStem) return fail(res, 400, 'invalid name');
-    if (Buffer.byteLength(dirStem, 'utf8') > 255) return fail(res, 400, 'name too long');
-    const dirTo = join(dirname(target), dirStem);
-    if (dirTo === target) return fail(res, 400, 'unchanged');
-    const { rename: rn } = await import('node:fs/promises');
-    if (await lstat(dirTo).catch(() => null)) return fail(res, 409, 'target exists');
-    const dirCaseOnly = (process.platform === 'darwin' || process.platform === 'win32') && dirTo !== target && dirTo.toLowerCase() === target.toLowerCase();
-    if (dirCaseOnly) {
-      const hop = join(dirname(target), `.dsh-rename-${process.pid}-${Date.now()}`);
-      await rn(target, hop);
-      await rn(hop, dirTo).catch(async (error) => { await rn(hop, target).catch(() => {}); throw error; });
-    } else {
-      await rn(target, dirTo);
-    }
-    invalidateWikiIndex();
-    await orderRename(dirname(target), basename(target), dirStem);
-    // v1.0.102: links by path into the renamed folder follow it
-    const movedNotes = await mdNotesUnder(dirTo).catch(() => []);
-    const dirWiki = await propagateWikiRenames(runtime, movedNotes.map((p) => ({ from: join(target, p.slice(dirTo.length + 1)), to: p }))).catch(() => ({ files: 0, links: 0 }));
-    const dirPayload = JSON.stringify({ ok: true, path: dirTo, wiki: dirWiki });
+  try {
+    const info = await moveStat(target);
+    if (!info) return fail(res, 404, 'file not found');
+    if (info.isSymbolicLink()) return fail(res, 403, 'symbolic links are not editable');
+    const directory = info.isDirectory();
+    const ext = directory ? '' : extensionOf(target);
+    if (!directory && !READABLE.has(ext)) return fail(res, 403, 'unsupported file type');
+    if (!directory && !info.isFile()) return fail(res, 400, 'path is not a file');
+    let stem = name.trim();
+    if (ext && stem.toLowerCase().endsWith(ext)) stem = stem.slice(0, -ext.length).trim();
+    if (!stem) return fail(res, 400, 'name required');
+    if (stem.startsWith('.') || /[/\\\u0000-\u001f\u007f]/u.test(stem) || basename(stem) !== stem) return fail(res, 400, 'invalid name');
+    const newName = stem + ext;
+    if (Buffer.byteLength(newName, 'utf8') > 255) return fail(res, 400, 'name too long');
+    const oldName = basename(target);
+    if (stem === oldName.slice(0, oldName.length - ext.length)) return fail(res, 400, 'unchanged');
+    const to = join(dirname(target), newName);
+    const result = await withWikiLock(async () => {
+      const before = await captureWikiBeforeMove(runtime, target, to, directory);
+      const { history } = await withFileLock(target, () => relocateWithHistory(runtime, target, to, directory));
+      invalidateWikiIndex();
+      await orderRename(dirname(target), oldName, newName);
+      if (!directory) await runtime?.rekeyDirty?.(target, to);
+      const wiki = await propagateWikiRenames(runtime, before, target, to, directory, new Set());
+      return { wiki, history };
+    });
+    const payload = JSON.stringify({ ok: true, path: to, wiki: result.wiki, ...(result.history ? { history: result.history } : {}) });
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-    return res.end(dirPayload);
+    return res.end(payload);
+  } catch (error) {
+    return relocationFailure(res, error);
   }
-  if (!info.isFile()) return fail(res, 400, 'path is not a file');
-  // case-only rename on a case-insensitive volume needs a two-step hop
-  // (link/EEXIST cannot distinguish "same file, different case" there)
-  const caseOnly = (process.platform === 'darwin' || process.platform === 'win32') && to !== target && to.toLowerCase() === target.toLowerCase();
-  // v1.0.104: the rename and the link propagation that follows it run as one, under the propagation lock.
-  // Two renames at once used to interleave their read-modify-write of the same notes: the third note that
-  // linked both lost one of the two updates, and both answers said success.
-  const outcome = await withWikiLock(async () => {
-    if (caseOnly) {
-      const hop = join(dirname(target), `.dsh-rename-${process.pid}-${Date.now()}${ext}`);
-      await rename(target, hop);
-      await rename(hop, to).catch(async (error) => { await rename(hop, target).catch(() => {}); throw error; });
-    } else if (process.platform === 'win32') {
-      try { await access(to); return 'exists'; } catch { /* good: not exists */ }
-      await rename(target, to);
-    } else {
-      // hardlink+unlink: kernel-atomic no-clobber rename (link() fails with
-      // EEXIST if the target appeared, closing the access/rename TOCTOU gap)
-      const taken = await withFileLock(target, async () => { // v1.0.104: a save issued under the old name cannot land between link and unlink (its text was deleted by the unlink)
-      	try {
-      		await link(target, to);
-      	} catch (error) {
-      		if (error?.code === 'EEXIST') return true;
-      		if (!NO_LINK_CODES.has(error?.code)) throw error;
-      		// v1.0.104: exFAT / MS-DOS / many SMB shares have no hard links — every rename there was "internal error".
-      		// The rename is atomic and cannot clobber after this check (the small window is accepted there).
-      		if (await lstat(to).catch(() => null)) return true;
-      		await rename(target, to);
-      		return false;
-      	}
-      	await unlink(target).catch(async (error) => { await unlink(to).catch(() => {}); throw error; });
-      	return false;
-      });
-      if (taken) return 'exists';
+}
+
+async function moveStat(path) {
+  try { return await lstat(path); }
+  catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return null;
+    throw error;
+  }
+}
+
+function relocationFailure(res, error) {
+  if (Number.isInteger(error?.status)) return fail(res, error.status, error.message);
+  switch (error?.code) {
+    case 'ENOENT': case 'ENOTDIR': return fail(res, 404, 'source or target folder no longer exists');
+    case 'EEXIST': case 'ENOTEMPTY': case 'EISDIR': return fail(res, 409, 'target exists');
+    case 'ENAMETOOLONG': return fail(res, 400, 'path too long');
+    case 'EINVAL': return fail(res, 400, 'invalid source or target path');
+    case 'EXDEV': return fail(res, 400, 'cannot move across disks — copy it in the Finder instead');
+    case 'ENOSPC': case 'EDQUOT': return fail(res, 507, 'no space left on the device');
+    case 'EACCES': case 'EPERM': return fail(res, 403, 'permission denied');
+    default: throw error;
+  }
+}
+
+function sameMoveEntry(a, b) {
+  return !!a && !!b && a.dev === b.dev && a.ino === b.ino;
+}
+
+/** Use the names inside their resolved parents, and recheck those parents
+ * after any awaited work. The history journal still sees the original inode. */
+async function relocateWithHistory(runtime, from, to, directory) {
+  const fromDir = await realpath(dirname(from));
+  const toDir = await realpath(dirname(to));
+  const source = join(fromDir, basename(from));
+  const target = join(toDir, basename(to));
+  const [original, fromParent, toParent] = await Promise.all([moveStat(source), moveStat(fromDir), moveStat(toDir)]);
+  if (!original) throw noteError(404, 'source not found');
+  if (original.isSymbolicLink() || original.isDirectory() !== directory) throw noteError(409, 'source changed during move');
+  if (!fromParent?.isDirectory() || !toParent?.isDirectory()) throw noteError(404, 'source or target folder no longer exists');
+  const verifySource = async () => {
+    const [latest, srcParent, dstParent, sourceAlias, targetAlias] = await Promise.all([
+      moveStat(source), moveStat(fromDir), moveStat(toDir), realpath(dirname(from)), realpath(dirname(to)),
+    ]);
+    if (!latest) throw noteError(404, 'source not found');
+    if (sourceAlias !== fromDir || targetAlias !== toDir || !sameMoveEntry(original, latest)
+      || !sameMoveEntry(fromParent, srcParent) || !sameMoveEntry(toParent, dstParent)) {
+      throw noteError(409, 'source or target folder changed during move');
     }
-    invalidateWikiIndex(); // the new path can change the coverage of a walk with a bound
-    await orderRename(dirname(target), basename(target), basename(to));
-    await runtime?.rekeyDirty?.(target, to); // v1.0.104
-    // v1.0.102: the wikilinks that pointed at the old name follow the note (Obsidian updates internal links)
-    return propagateWikiRenames(runtime, [{ from: target, to }], { locked: true }).catch(() => ({ files: 0, links: 0 }));
+  };
+  return moveWithHistory(runtime, from, to, directory, async verifyJournal => {
+    if (source === target) throw noteError(409, 'target exists');
+    await verifyJournal?.();
+    // Case-insensitive volumes have one entry under both spellings. Readdir
+    // distinguishes that from two hard links to the same inode.
+    if (fromDir === toDir && pathKey(source) === pathKey(target) && sameMoveEntry(original, await moveStat(target))) {
+      const names = await readdir(fromDir);
+      if (!names.includes(basename(target))) {
+        await verifySource();
+        await rename(source, target);
+        return;
+      }
+    }
+    await verifySource();
+    if (directory) {
+      // mkdir claims the requested name exclusively. Replacing our empty
+      // reservation keeps the source inode and the move journal replayable.
+      if (fromParent.dev !== toParent.dev) throw Object.assign(new Error('cross-device move'), { code: 'EXDEV' });
+      await mkdir(target);
+      const placeholder = await moveStat(target);
+      try {
+        await verifySource();
+        await verifyJournal?.();
+        if (!placeholder?.isDirectory() || !sameMoveEntry(placeholder, await moveStat(target))) {
+          throw noteError(409, 'target changed during move');
+        }
+        await rename(source, target);
+      } catch (error) {
+        if (placeholder?.isDirectory() && sameMoveEntry(placeholder, await moveStat(target).catch(() => null))) {
+          await rmdir(target).catch(() => {});
+        }
+        throw error;
+      }
+      return;
+    }
+    try {
+      await link(source, target);
+    } catch (error) {
+      if (NO_LINK_CODES.has(error?.code)) throw noteError(409, 'cannot move safely on this volume: hard links unavailable');
+      throw error;
+    }
+    try {
+      await verifySource();
+      await verifyJournal?.();
+      if (!sameMoveEntry(original, await moveStat(target))) throw noteError(409, 'target changed during move');
+      await unlink(source);
+    } catch (error) {
+      // Roll back only our link while another entry to the original inode is
+      // still present. A target that was swapped out belongs to someone else.
+      const originalStillPresent = await moveStat(source).catch(() => null);
+      const targetStillPresent = await moveStat(target).catch(() => null);
+      if (sameMoveEntry(original, originalStillPresent) && sameMoveEntry(original, targetStillPresent)) {
+        await unlink(target).catch(() => {});
+      }
+      throw error;
+    }
   });
-  if (outcome === 'exists') return fail(res, 409, 'target exists');
-  const payload = JSON.stringify({ ok: true, path: to, wiki: outcome });
-  res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-  res.end(payload);
 }
 
 /** Manual tree order: <dir>/.dsh-order.json holds the drag-arranged names of
@@ -2071,9 +2925,8 @@ const noteError = (status, message) => Object.assign(new Error(message), { statu
 /** Write `content` as a NEW note and return its absolute path. Never
  * overwrites: a same-day name collision gets `-2`, `-3`, … A Markdown note gets
  * a front matter that records where it came from (kind, session id, time). */
-async function saveNote(runtime, { title, content, source = {}, ext = '.md' }) {
+async function saveNote(runtime, { title, content, source = {}, ext = '.md' }, dir = notesInboxDir(runtime.config.get())) {
   if (ext !== '.md' && ext !== '.txt') throw noteError(400, 'unsupported note type');
-  const dir = notesInboxDir(runtime.config.get());
   const text = typeof content === 'string' ? content : '';
   const stem = noteStem(String(title ?? '').replace(/\.(md|txt)$/iu, '').trim()) || 'note'; // v1.0.104: a title that is only a name with its extension made "x.md.md"
   const day = localDay();
@@ -2097,7 +2950,6 @@ async function writeNewNote(runtime, dir, name, content, { ext = '.md', ...sourc
   if (!text.trim()) throw noteError(400, 'content required');
   if (Buffer.byteLength(text, 'utf8') > NOTE_CONTENT_MAX) throw noteError(413, 'content too large');
   const { mkdir, writeFile, link, unlink, rename } = await import('node:fs/promises'); // v1.0.129: `rename` was not bound — on a volume without hard links every new note threw "rename is not defined"
-  await mkdir(dir, { recursive: true });
   const meta = [
     `source: ${/^[a-z0-9_-]+$/u.test(String(source.kind ?? '')) ? source.kind : 'reader'}`,
     `saved: ${new Date().toISOString()}`,
@@ -2106,6 +2958,8 @@ async function writeNewNote(runtime, dir, name, content, { ext = '.md', ...sourc
   ].filter(Boolean).join('\n');
   const body = ext === '.md' ? `---\n${meta}\n---\n\n${text.trim()}\n` : text;
   const target = join(dir, name);
+  return withHistoryCreation(runtime, target, async () => {
+  await mkdir(dir, { recursive: true });
   const identity = await dirIdentity(dir);
   // temp + link: the link is atomic and fails when the name already exists, so a
   // note is never clobbered — not even by a race — and nothing is written
@@ -2139,6 +2993,7 @@ async function writeNewNote(runtime, dir, name, content, { ext = '.md', ...sourc
   invalidateWikiIndex(); // v1.0.105: a note that just came into being is indexed by the next embed / backlinks request
   runtime?.broadcast({ type: 'change', path: target }); // open readers reload; the notes tree refreshes
   return target;
+  });
 }
 
 /** Text of the `text` blocks of one message. */
@@ -2261,7 +3116,7 @@ async function handleCreate(ctx, req, res, runtime) {
   const { writeFile, mkdir } = await import('node:fs/promises');
   try {
     if (type === 'dir') await mkdir(target); // plain mkdir: no recursive, EEXIST on conflict
-    else await writeFile(target, '', { encoding: 'utf8', flag: 'wx' }); // wx: never clobber an existing file
+    else await withHistoryCreation(runtime, target, () => writeFile(target, '', { encoding: 'utf8', flag: 'wx' })); // wx: never clobber an existing file
   } catch (error) {
     if (error?.code === 'EEXIST') return fail(res, 409, 'target exists');
     if (error?.code === 'EACCES' || error?.code === 'EPERM') return fail(res, 403, 'cannot create: permission denied');
@@ -2274,6 +3129,1218 @@ async function handleCreate(ctx, req, res, runtime) {
   const payload = JSON.stringify({ ok: true, path: target });
   res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
   res.end(payload);
+}
+
+// ---------- version history for Markdown notes (DR-43) ----------
+const HISTORY_FORMAT = 1;
+const HISTORY_ENTRY_ID = /^[a-f0-9]{24}$/u;
+const HISTORY_VERSION = /^[a-f0-9]{64}$/u;
+const HISTORY_REASON = new Set(['save', 'autosave', 'agent', 'delete', 'restore']);
+const HISTORY_AGE_MS = 30 * 86400000;
+const HISTORY_PER_NOTE = 50;
+const HISTORY_MAX_ENTRIES = 2000;
+const HISTORY_MAX_BYTES = 128 * 1024 * 1024;
+const HISTORY_MANIFEST_BYTES = 8 * 1024 * 1024;
+const HISTORY_TREE_ENTRIES = 20000;
+const historyLocks = new Map();
+const historyId = () => randomBytes(12).toString('hex');
+const historyHash = data => createHash('sha256').update(data).digest('hex');
+const historyIdentity = info => info ? `${info.dev}:${info.ino}` : '';
+const historyIsNote = file => WIKI_NOTE_EXTS.includes(extensionOf(file));
+const historyUnder = (dir, file) => file === dir || file.startsWith(`${dir}/`);
+const historyNoEntry = error => error?.code === 'ENOENT' || error?.code === 'ENOTDIR';
+
+async function historyStat(file) {
+  try { return await lstat(file); }
+  catch (error) { if (historyNoEntry(error)) return null; throw error; }
+}
+
+function historyRel(vault, file) {
+  if (typeof file !== 'string' || !isAbsolute(file) || /[\u0000-\u001f\u007f]/u.test(file)) return null;
+  const rel = wikiLibraryRel(vault.root, file) ?? wikiLibraryRel(vault.configured, file);
+  return rel && historyValidRel(rel) ? rel : null;
+}
+
+/** Resolve a directory alias and the spelling of a regular leaf. A library
+ * spelling may use an alias, but its parent must still resolve inside the library. */
+async function textWriteLocation(vault, path, { allowMissingParents = false, canonicalLeaf = true } = {}) {
+  const requestedDir = dirname(path);
+  let head = requestedDir;
+  const tail = [];
+  let realDir;
+  while (true) {
+    try { realDir = await realpath(head); break; }
+    catch (error) {
+      if (!allowMissingParents || !historyNoEntry(error) || await historyStat(head) || head === dirname(head)) throw error;
+      tail.unshift(basename(head));
+      head = dirname(head);
+    }
+  }
+  const identity = await dirIdentity(realDir);
+  if (!identity) throw noteError(409, '文件所在目录已改变');
+  let file = join(realDir, ...tail, basename(path));
+  if (vault && historyRel(vault, path) && !wikiLibraryRel(vault.root, file)) throw noteError(403, '目标不在笔记库内');
+  // Filesystems may fold the case or Unicode spelling of a regular leaf.
+  // realpath is safe as a spelling lookup after lstat, never as authority
+  // to follow a leaf symlink. Recheck the original name and resolved inode.
+  const leaf = canonicalLeaf && !tail.length && await historyStat(file);
+  if (leaf && !leaf.isSymbolicLink()) {
+    const canonical = await realpath(file).catch(() => null);
+    if (canonical && dirname(canonical) === realDir) {
+      const lookup = await historyStat(file);
+      if (!lookup?.isSymbolicLink() && historyIdentity(lookup) === historyIdentity(leaf)) file = canonical;
+    }
+  }
+  const canonicalRel = vault && wikiLibraryRel(vault.root, file);
+  const rel = historyValidRel(canonicalRel) ? canonicalRel : null;
+  if (!rel && vault && historyRel(vault, path)) throw noteError(403, '目标不在笔记库内');
+  return {
+    file, rel,
+    async verifyDirectory() {
+      if (await realpath(head).catch(() => null) !== realDir || await dirIdentity(realDir) !== identity) {
+        throw noteError(409, '文件所在目录已改变');
+      }
+      if (tail.length && await realpath(requestedDir).catch(() => null) !== dirname(file)) {
+        throw noteError(409, '文件所在目录已改变');
+      }
+    },
+  };
+}
+
+async function historyRequestLocation(vault, path, allowMissingParents = false) {
+  if (!vault || !historyRel(vault, path)) return null;
+  return textWriteLocation(vault, path, { allowMissingParents });
+}
+
+function historyValidRel(rel) {
+  return typeof rel === 'string' && !!rel && rel.length <= 4096 && !/[\\\u0000-\u001f\u007f]/u.test(rel)
+    && rel.split('/').every(part => part && part !== '.' && part !== '..' && Buffer.byteLength(part) <= 255);
+}
+
+async function historyVault(runtime) {
+  const configured = notesRootOf(runtime?.config?.get?.()).dir;
+  const root = await realpath(configured).catch(() => null);
+  const info = root && await historyStat(root);
+  if (!info?.isDirectory()) return null;
+  return { configured, root, key: historyHash(JSON.stringify([root, historyIdentity(info)])) };
+}
+
+async function assertHistoryVault(runtime, vault) {
+  if ((await historyVault(runtime))?.key !== vault.key) throw noteError(409, '笔记库已改变，请重新打开历史版本');
+}
+
+async function directHistoryDir(dir) {
+  const info = await historyStat(dir);
+  if (!info) return false;
+  if (!info.isDirectory() || await realpath(dir).catch(() => null) !== dir) {
+    throw noteError(403, '历史版本所在目录不是可用的普通目录');
+  }
+  return true;
+}
+
+async function historyHome(create) {
+  const appData = pluginDataDir();
+  if (create) await mkdir(appData, { recursive: true, mode: 0o700 });
+  const base = await realpath(appData).catch(() => null);
+  if (!base) return null;
+  const dir = join(base, 'history-v1');
+  if (create) await mkdir(dir, { mode: 0o700 }).catch(error => { if (error?.code !== 'EEXIST') throw error; });
+  return await directHistoryDir(dir) ? dir : null;
+}
+
+async function historyStore(vault, create) {
+  const home = await historyHome(create);
+  if (!home) return null;
+  const parent = join(home, vault.key);
+  if (create) await mkdir(parent, { mode: 0o700 }).catch(error => { if (error?.code !== 'EEXIST') throw error; });
+  if (!await directHistoryDir(parent)) return null;
+  const identity = await dirIdentity(parent);
+  if (!identity || !await directHistoryDir(parent)) throw noteError(409, '历史版本目录已改变');
+  return {
+    dir: parent, manifest: join(parent, 'manifest.json'),
+    async verify() {
+      if (!await directHistoryDir(parent) || await dirIdentity(parent) !== identity) {
+        throw noteError(409, '历史版本目录已改变');
+      }
+    },
+  };
+}
+
+const HISTORY_LOCK_TIMEOUT_MS = 10_000;
+const HISTORY_BUSY = '另一个宿主正在处理当前笔记库的历史版本，请稍后重试';
+const TEXT_WRITE_BUSY = '另一个宿主正在保存这个文件，请稍后重试';
+const HISTORY_LOCK_OWNER = /^owner-([1-9]\d{0,9})-([a-f0-9]{24})$/u;
+const HISTORY_SQLITE_OWNER = '1sqlite';
+const HISTORY_PID_OWNER = '1pid';
+const textWriteLocks = new Map();
+
+let lockDatabase;
+function lockDatabaseConstructor() {
+  if (lockDatabase === undefined) {
+    try { lockDatabase = process.getBuiltinModule?.('node:sqlite')?.DatabaseSync ?? null; }
+    catch { lockDatabase = null; }
+  }
+  return lockDatabase;
+}
+
+async function writeLockHome() {
+  const data = pluginDataDir();
+  await mkdir(data, { recursive: true, mode: 0o700 });
+  const base = await realpath(data);
+  const dir = join(base, 'locks-v1');
+  await mkdir(dir, { mode: 0o700 }).catch(error => { if (error?.code !== 'EEXIST') throw error; });
+  if (!await directHistoryDir(dir)) throw noteError(503, '写入锁目录不可用，请稍后重试');
+  return dir;
+}
+
+/** A SQLite transaction releases with its handle, even when the Host is
+ * killed or a filesystem marker cannot be unlinked. No lease can expire
+ * under a writer. An older Node shares only the directory lock below. */
+async function acquireKernelLock(dir, name, deadline, busy) {
+  const Database = lockDatabaseConstructor();
+  if (!Database) return null;
+  const path = join(dir, name);
+  const marker = await historyStat(path);
+  if (marker && (!marker.isFile() || marker.nlink !== 1)) throw noteError(403, '写入锁文件不可用');
+  const db = new Database(path);
+  try {
+    db.exec('PRAGMA busy_timeout = 0');
+    while (true) {
+      try {
+        db.exec('BEGIN EXCLUSIVE');
+        return () => db.close();
+      } catch (error) {
+        // SQLite may add an extended error class above the low byte.
+        if (![5, 6].includes(error?.errcode & 255)) throw error;
+        if (Date.now() >= deadline) throw noteError(503, busy);
+        await new Promise(resolve => setTimeout(resolve, 40));
+      }
+    }
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+async function legacyLockProcess(pid) {
+  if (pid === process.pid) return { uid: process.getuid?.(), started: Date.now() - process.uptime() * 1000 };
+  if (process.platform !== 'darwin' && process.platform !== 'linux') return null;
+  return new Promise(resolve => execFile('/bin/ps', ['-p', String(pid), '-o', 'uid=', '-o', 'lstart='], { timeout: 1000, env: { LC_ALL: 'C' } }, (error, stdout) => {
+    const match = !error && /^\s*(\d+)\s+(.+?)\s*$/u.exec(stdout);
+    resolve(match ? { uid: Number(match[1]), started: Date.parse(match[2]) } : null);
+  }));
+}
+
+async function lockMarkerStale(dir, marker, pid, hasKernelLock) {
+  const path = join(dir, marker);
+  const info = await historyStat(path);
+  if (!info?.isFile()) return false;
+  const data = (await readHistoryFile(path, 64).catch(() => null))?.data.toString();
+  if (data === '0sqlite' || data === '0pid') return true;
+  if (data === HISTORY_SQLITE_OWNER && hasKernelLock) return true;
+  let signal;
+  try { process.kill(pid, 0); }
+  catch (error) {
+    signal = error?.code;
+    if (signal === 'ESRCH') return true;
+  }
+  const owner = await legacyLockProcess(pid);
+  if (owner && (owner.uid !== undefined && owner.uid !== info.uid || owner.started > info.mtimeMs + 1000)) return true;
+  // launchd always belongs to root on macOS. It cannot own another user's
+  // marker, even when sandbox policy prevents a process-table query.
+  return process.platform === 'darwin' && pid === 1 && signal === 'EPERM' && info.uid !== 0;
+}
+
+/** Publish an owner in one rename, in the format earlier Hosts recognize.
+ * The owner descriptor lets us mark a completed operation even if unlink
+ * fails. A contender never assumes SQLite and the PID fallback are equivalent. */
+async function acquireDirectoryLock(parent, key, deadline, busy, hasKernelLock) {
+  const lock = join(parent, `.lock-${key}`);
+  const owner = `owner-${process.pid}-${historyId()}`;
+  const staged = join(parent, `.${owner}`);
+  const release = async (dir, marker, descriptor) => {
+    if (!await directHistoryDir(dir).catch(() => false)) return;
+    try { await unlink(join(dir, marker)); }
+    catch (error) {
+      if (!historyNoEntry(error) && descriptor) await descriptor.write('0', 0, 'utf8').catch(() => {});
+    }
+    await rmdir(dir).catch(() => {});
+  };
+  await mkdir(staged, { mode: 0o700 });
+  let descriptor, acquired = false, checkedOwner, checkedAt = 0;
+  try {
+    descriptor = await openFile(join(staged, owner), 'wx', 0o600);
+    await descriptor.writeFile(hasKernelLock ? HISTORY_SQLITE_OWNER : HISTORY_PID_OWNER);
+    while (!acquired) {
+      try {
+        await rename(staged, lock);
+        acquired = true;
+      } catch (error) {
+        if (!['EEXIST', 'ENOTEMPTY', 'EACCES', 'EPERM'].includes(error?.code)) throw error;
+        if (!await directHistoryDir(lock)) {
+          if (error.code === 'EACCES' || error.code === 'EPERM') throw error;
+        } else {
+          const entries = await readdir(lock).catch(error => { if (historyNoEntry(error)) return []; throw error; });
+          if (entries.length === 0) await rmdir(lock).catch(() => {});
+          else if (entries.length === 1) {
+            const marker = entries[0];
+            const match = HISTORY_LOCK_OWNER.exec(marker);
+            if (match && (marker !== checkedOwner || Date.now() - checkedAt >= 250)) {
+              checkedOwner = marker;
+              checkedAt = Date.now();
+              if (await lockMarkerStale(lock, marker, Number(match[1]), hasKernelLock)) await release(lock, marker);
+            }
+          }
+        }
+        if (Date.now() >= deadline) throw noteError(503, busy);
+        await new Promise(resolve => setTimeout(resolve, 40));
+      }
+    }
+    return async () => {
+      try { await release(lock, owner, descriptor); }
+      finally { await descriptor.close(); }
+    };
+  } finally {
+    if (!acquired) {
+      try { await release(staged, owner, descriptor); }
+      finally { await descriptor?.close(); }
+    }
+  }
+}
+
+function withHistoryLock(vault, task, onUnavailable) {
+  return withChain(historyLocks, vault.root, async () => {
+    const deadline = Date.now() + HISTORY_LOCK_TIMEOUT_MS;
+    const guardHome = await writeLockHome();
+    const name = 'history-' + vault.key;
+    const close = await acquireKernelLock(guardHome, name, deadline, HISTORY_BUSY);
+    try {
+      let parent, archiveError;
+      try { parent = await historyHome(true); }
+      catch (error) {
+        // Permission errors may conceal an active owner. Fall back only when
+        // the archive path is structurally unavailable to all cooperating Hosts.
+        if (!onUnavailable || !(error?.status === 403 || error?.code === 'ENOTDIR' || error?.code === 'ENOSPC')) throw error;
+        archiveError = error;
+      }
+      if (!parent && !archiveError) archiveError = noteError(500, '历史版本目录不可用');
+      if (archiveError && !onUnavailable) throw archiveError;
+      const release = await acquireDirectoryLock(parent ?? guardHome, parent ? vault.key : name, deadline, HISTORY_BUSY, !!close);
+      try { return archiveError ? await onUnavailable(archiveError) : await task(); }
+      finally { await release(); }
+    } finally { await close?.(); }
+  });
+}
+
+function withTextWriteLock(file, task) {
+  // Fixed shards bound the lock directory for arbitrary local documents.
+  const key = 'text-' + historyHash(file).slice(0, 2);
+  return withChain(textWriteLocks, key, async () => {
+    const deadline = Date.now() + HISTORY_LOCK_TIMEOUT_MS;
+    const dir = await writeLockHome();
+    const close = await acquireKernelLock(dir, key, deadline, TEXT_WRITE_BUSY);
+    try {
+      const release = await acquireDirectoryLock(dir, key, deadline, TEXT_WRITE_BUSY, !!close);
+      try { return await task(); }
+      finally { await release(); }
+    } finally { await close?.(); }
+  });
+}
+
+/** O_NOFOLLOW and O_NONBLOCK keep a replaced leaf or FIFO from taking the
+ * history reader beyond a regular file. Recheck the directory and inode after
+ * the read so a stale read never becomes a snapshot or restore expectation. */
+async function readHistoryFile(file, max = MAX_TEXT_BYTES) {
+  const initial = await historyStat(file);
+  if (!initial) return null;
+  if (!initial.isFile()) throw noteError(403, '只支持普通文件');
+  if (initial.size > max) throw noteError(413, '文件超过历史版本大小限制');
+  if (!await directHistoryDir(dirname(file))) throw noteError(409, '文件所在目录已改变');
+  const flags = fsConstants.O_RDONLY | (fsConstants.O_NOFOLLOW ?? 0) | (fsConstants.O_NONBLOCK ?? 0);
+  const fh = await openFile(file, flags);
+  try {
+    const before = await fh.stat();
+    if (!before.isFile() || wikiFileKey(before) !== wikiFileKey(initial)) throw noteError(409, '文件已改变，请重试');
+    const data = Buffer.alloc(before.size);
+    for (let at = 0; at < data.length; ) {
+      const step = await fh.read(data, at, Math.min(128 * 1024, data.length - at), at);
+      if (!step.bytesRead) throw noteError(409, '文件已改变，请重试');
+      at += step.bytesRead;
+    }
+    const after = await historyStat(file);
+    if (!after?.isFile() || wikiFileKey(after) !== wikiFileKey(before) || !await directHistoryDir(dirname(file))) {
+      throw noteError(409, '文件已改变，请重试');
+    }
+    return { data, info: before, digest: historyHash(data) };
+  } finally { await fh.close(); }
+}
+
+function validHistoryEntry(entry) {
+  return HISTORY_ENTRY_ID.test(entry?.id) && HISTORY_ENTRY_ID.test(entry.noteId)
+    && historyValidRel(entry.rel) && historyValidRel(entry.originalRel)
+    && historyIsNote(entry.rel) && historyIsNote(entry.originalRel) && typeof entry.deleted === 'boolean'
+    && Number.isSafeInteger(entry.at) && Number.isInteger(entry.bytes) && entry.bytes >= 0 && entry.bytes <= MAX_TEXT_BYTES
+    && HISTORY_VERSION.test(entry.digest) && HISTORY_REASON.has(entry.reason);
+}
+
+function validHistoryPending(pending) {
+  if (pending === null) return true;
+  if (pending?.kind === 'delete') return Array.isArray(pending.files) && pending.files.length <= HISTORY_MAX_ENTRIES
+    && pending.files.every(item => historyValidRel(item?.rel) && HISTORY_ENTRY_ID.test(item.noteId) && /^\d+:\d+$/u.test(item.key));
+  if (pending?.kind === 'move') return historyValidRel(pending.from) && (pending.to === null || historyValidRel(pending.to))
+    && typeof pending.directory === 'boolean' && /^\d+:\d+$/u.test(pending.key);
+  return false;
+}
+
+/** Journal replay never moves live files. If an operation was interrupted,
+ * its inode at the new name proves a move, and a missing original proves a
+ * deletion. Uncertain moves keep the previous history available as copies. */
+async function settleHistory(vault, store, state) {
+  const pending = state.pending;
+  if (!pending) return;
+  if (pending.kind === 'delete') {
+    const gone = new Set();
+    for (const item of pending.files) {
+      if (historyIdentity(await historyStat(join(vault.root, item.rel))) !== item.key) gone.add(item.noteId);
+    }
+    for (const entry of state.entries) if (gone.has(entry.noteId)) entry.deleted = true;
+  } else {
+    const oldPath = join(vault.root, pending.from);
+    const newPath = pending.to && join(vault.root, pending.to);
+    const oldGone = historyIdentity(await historyStat(oldPath)) !== pending.key;
+    const caseRename = newPath && !oldGone && dirname(oldPath) === dirname(newPath)
+      && basename(oldPath).toLowerCase() === basename(newPath).toLowerCase()
+      && await readdir(dirname(newPath)).then(names => names.includes(basename(newPath)) && !names.includes(basename(oldPath)), () => false);
+    if (oldGone || caseRename) {
+      const matches = entry => !entry.deleted && (pending.directory ? historyUnder(pending.from, entry.rel) : entry.rel === pending.from);
+      if (newPath && historyIdentity(await historyStat(newPath)) === pending.key) {
+        const destinations = new Set(state.entries.filter(matches).map(entry => pending.to + entry.rel.slice(pending.from.length)));
+        // A new note may replace an externally removed note with the same
+        // path. Retain its earlier timeline without attaching it to the move.
+        for (const entry of state.entries) if (!matches(entry) && destinations.has(entry.rel)) entry.deleted = true;
+        for (const entry of state.entries) if (matches(entry)) entry.rel = pending.to + entry.rel.slice(pending.from.length);
+      } else if (!newPath) {
+        for (const entry of state.entries) if (matches(entry)) entry.deleted = true;
+      }
+    }
+  }
+  state.pending = null;
+  await writeHistoryManifest(store, state);
+}
+
+async function writeHistoryManifest(store, state) {
+  const body = JSON.stringify(state);
+  if (Buffer.byteLength(body) > HISTORY_MANIFEST_BYTES) throw noteError(507, '历史版本清单达到容量上限');
+  await store.verify();
+  await writeFileAtomic(store.manifest, body, 0o600, store.verify);
+}
+
+async function loadHistory(vault, store) {
+  const manifest = store && await readHistoryFile(store.manifest, HISTORY_MANIFEST_BYTES);
+  if (!manifest) return { format: HISTORY_FORMAT, entries: [], pending: null };
+  let state;
+  try { state = JSON.parse(manifest.data.toString('utf8')); } catch { throw noteError(500, '历史版本清单无法读取'); }
+  if (state?.format !== HISTORY_FORMAT || !Array.isArray(state.entries) || state.entries.length > HISTORY_TREE_ENTRIES
+    || !state.entries.every(validHistoryEntry) || new Set(state.entries.map(entry => entry.id)).size !== state.entries.length
+    || !validHistoryPending(state.pending)) throw noteError(500, '历史版本清单格式无效');
+  await settleHistory(vault, store, state);
+  return state;
+}
+
+const historyBlob = (store, id) => join(store.dir, `${id}.bin`);
+
+async function stageHistory(store, state, staged, file, rel, reason) {
+  const previous = state.entries.findLast(entry => !entry.deleted && entry.rel === rel);
+  if (previous?.digest === file.digest) {
+    const existing = await readHistoryFile(historyBlob(store, previous.id));
+    if (existing?.digest === previous.digest) return previous;
+  }
+  const id = historyId();
+  const entry = {
+    id, noteId: previous?.noteId ?? historyId(), rel, originalRel: rel, deleted: false,
+    // Keep the v1 manifest readable by older Hosts sharing this library.
+    at: Date.now(), reason: reason === 'rewrite' ? 'save' : reason,
+    ...(reason === 'rewrite' ? { source: 'rewrite' } : {}),
+    bytes: file.data.length, digest: file.digest,
+  };
+  await store.verify();
+  await writeFileAtomic(historyBlob(store, id), file.data, 0o600, store.verify);
+  staged.push(id);
+  return entry;
+}
+
+const historyUsage = entries => ({ entries: entries.length, bytes: entries.reduce((sum, entry) => sum + entry.bytes, 0) });
+const historyOverCapacity = usage => usage.entries > HISTORY_MAX_ENTRIES || usage.bytes > HISTORY_MAX_BYTES;
+
+function planHistoryRetention(entries, protectedIds, keepLatest = false) {
+  // Existing manifest order breaks ties between snapshots made in one ms.
+  const newest = entries.slice().reverse().sort((a, b) => b.at - a.at);
+  const cutoff = Date.now() - HISTORY_AGE_MS;
+  const perNote = new Map();
+  const discard = new Set();
+  for (const entry of newest) {
+    if (protectedIds.has(entry.id)) perNote.set(entry.noteId, (perNote.get(entry.noteId) ?? 0) + 1);
+  }
+  for (const entry of newest) {
+    if (protectedIds.has(entry.id)) continue;
+    const count = perNote.get(entry.noteId) ?? 0;
+    if (keepLatest ? count >= 1 : entry.at < cutoff || count >= HISTORY_PER_NOTE) discard.add(entry.id);
+    else perNote.set(entry.noteId, count + 1);
+  }
+  if (!keepLatest) {
+    const usage = historyUsage(entries.filter(entry => !discard.has(entry.id)));
+    for (const entry of newest.reverse()) {
+      if (!historyOverCapacity(usage)) break;
+      if (protectedIds.has(entry.id) || discard.has(entry.id)) continue;
+      discard.add(entry.id);
+      usage.entries--;
+      usage.bytes -= entry.bytes;
+    }
+    if (historyOverCapacity(usage)) throw noteError(507, '历史版本空间不足，无法保留本次操作所需的版本');
+  }
+  return { entries: entries.filter(entry => !discard.has(entry.id)), removed: entries.filter(entry => discard.has(entry.id)) };
+}
+
+async function discardStagedHistory(store, staged) {
+  try {
+    for (const id of staged) {
+      await store.verify();
+      await unlink(historyBlob(store, id)).catch(() => {});
+    }
+  } catch { /* Leave files in a directory that changed underneath us. */ }
+}
+
+/** An interrupted write can leave unreferenced bodies or a temporary file.
+ * Sweep only names created by this archive and leave unrelated files alone. */
+async function sweepHistory(store, state) {
+  try {
+    await store.verify();
+    const referenced = new Set(state.entries.map(entry => entry.id));
+    const cutoffTmp = Date.now() - 24 * 60 * 60_000;
+    let complete = true;
+    const remove = async path => {
+      await store.verify();
+      await unlink(path).catch(error => { if (!historyNoEntry(error)) complete = false; });
+    };
+    for (const file of await readdir(store.dir, { withFileTypes: true })) {
+      if (!file.isFile()) continue;
+      const body = /^([a-f0-9]{24})\.bin$/u.exec(file.name);
+      if (body && !referenced.has(body[1])) await remove(join(store.dir, file.name));
+      else if (/^\.(?:manifest\.json|[a-f0-9]{24}\.bin)\.dsh-save-\d+-\d+-[a-f0-9]{8}$/u.test(file.name)) {
+        const path = join(store.dir, file.name);
+        const info = await historyStat(path).catch(() => null);
+        if (info?.isFile() && info.mtimeMs < cutoffTmp) await remove(path);
+      }
+    }
+    return complete;
+  } catch { return false; }
+}
+
+async function publishHistory(store, state, plan, staged = []) {
+  await writeHistoryManifest(store, { ...state, entries: plan.entries });
+  // The published manifest owns these blobs even if the subsequent directory
+  // flush fails. Never remove them through the abort path after publication.
+  staged.length = 0;
+  state.entries = plan.entries;
+  if (process.platform !== 'win32') {
+    await store.verify();
+    const directory = await openFile(store.dir, fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0));
+    try { await directory.sync(); }
+    finally { await directory.close(); }
+  }
+  return sweepHistory(store, state);
+}
+
+async function commitHistory(store, state, protectedIds, staged) {
+  return publishHistory(store, state, planHistoryRetention(state.entries, protectedIds), staged);
+}
+
+function historyStatus(error) {
+  if (Number.isInteger(error?.status)) return error.status;
+  if (error?.code === 'ENOSPC' || error?.code === 'EDQUOT') return 507;
+  if (error?.code === 'EACCES' || error?.code === 'EPERM' || error?.code === 'ELOOP') return 403;
+  return 500;
+}
+
+function historyErrorText(error) {
+  if (Number.isInteger(error?.status)) return error.message;
+  const status = historyStatus(error);
+  if (status === 507) return '历史版本空间不足';
+  if (status === 403) return '没有权限访问历史版本';
+  return '历史版本操作失败';
+}
+
+async function captureHistory(vault, rel, file, reason) {
+  const store = await historyStore(vault, true);
+  const state = await loadHistory(vault, store);
+  const staged = [];
+  try {
+    const entry = await stageHistory(store, state, staged, file, rel, reason);
+    if (staged.includes(entry.id)) state.entries.push(entry);
+    await commitHistory(store, state, new Set([entry.id]), staged);
+    return entry;
+  } catch (error) {
+    await discardStagedHistory(store, staged);
+    throw error;
+  }
+}
+
+async function guardedTextSnapshot(location, beforeText) {
+  await location.verifyDirectory();
+  const old = await readHistoryFile(location.file);
+  const expected = Buffer.isBuffer(beforeText) ? beforeText : Buffer.from(beforeText, 'utf8');
+  if (!old || !old.data.equals(expected)) throw noteError(409, 'file changed on disk — reopen it first');
+  const verify = async () => {
+    await location.verifyDirectory();
+    // Equal-size edits on coarse-resolution volumes can have the very
+    // same stat key. Verify the bytes too, including non-archived text.
+    const current = await readHistoryFile(location.file);
+    const latest = current?.info;
+    if (!latest?.isFile() || wikiFileKey(latest) !== wikiFileKey(old.info) || !current.data.equals(old.data)) {
+      throw noteError(409, 'file changed on disk — reopen it first');
+    }
+  };
+  return { old, verify };
+}
+
+async function guardedTextWrite(file, beforeText, write, runtime) {
+  const vault = runtime && await historyVault(runtime);
+  const location = await textWriteLocation(vault, file);
+  if (location.rel && historyIsNote(location.file)) throw noteError(409, '改写目标已进入当前笔记库');
+  const persist = async () => {
+    if (location.rel) await assertHistoryVault(runtime, vault);
+    const { old, verify } = await guardedTextSnapshot(location, beforeText);
+    return write(async () => {
+      if (location.rel) await assertHistoryVault(runtime, vault);
+      await verify();
+    }, location.file, old.info);
+  };
+  return withTextWriteLock(location.file, () => location.rel ? withHistoryLock(vault, persist, persist) : persist());
+}
+
+/** Ordinary saves may persist with a separate history warning. A rewrite
+ * must keep the exact pre-rewrite bytes before publishing its new content. */
+async function writeWithHistory(runtime, file, beforeText, reason, write, resolved) {
+  const vault = resolved ? resolved.vault : await historyVault(runtime);
+  const location = resolved?.location ?? await textWriteLocation(vault, file);
+  const archived = location.rel && historyIsNote(location.file);
+  if (reason === 'rewrite' && !archived) throw noteError(403, '改写目标不在当前笔记库内');
+  const persist = async lockError => {
+    if (location.rel) await assertHistoryVault(runtime, vault);
+    const { old, verify } = await guardedTextSnapshot(location, beforeText);
+    let result;
+    if (archived) {
+      result = lockError ? { saved: false, error: historyErrorText(lockError) } : { saved: true };
+      try { if (!lockError) await captureHistory(vault, location.rel, old, reason); }
+      catch (error) {
+        if (reason === 'rewrite') throw error;
+        result = { saved: false, error: historyErrorText(error) };
+      }
+    }
+    await write(async () => {
+      if (location.rel) await assertHistoryVault(runtime, vault);
+      await verify();
+    }, location.file, old.info);
+    return result;
+  };
+  const locked = () => location.rel ? withHistoryLock(vault, persist, reason === 'rewrite' ? undefined : persist) : persist();
+  return archived ? locked() : withTextWriteLock(location.file, locked);
+}
+
+/** Callers hold the affected file locks in path order. Share one verified
+ * manifest commit across this batch and retain every staged backup until all
+ * attempted rewrites finish. Errors belong to the input they prevented. */
+async function writeRewritesWithHistory(runtime, entries, protectedIds = new Set()) {
+  if (!entries.length) return [];
+  const results = entries.map(() => ({}));
+  const vault = await historyVault(runtime);
+  const failBatch = error => {
+    for (const result of results) result.error ??= error;
+    return results;
+  };
+  if (!vault) return failBatch(noteError(409, '笔记库已改变，请重试改写'));
+  try {
+    return await withHistoryLock(vault, async () => {
+      await assertHistoryVault(runtime, vault);
+      const store = await historyStore(vault, true);
+      const state = await loadHistory(vault, store);
+      if (protectedIds.size) {
+        const existingIds = new Set(state.entries.map(entry => entry.id));
+        if ([...protectedIds].some(id => !existingIds.has(id))) {
+          return failBatch(noteError(409, '先前改写的历史版本已改变，请重新检查笔记'));
+        }
+      }
+      const staged = [], prepared = [], seen = new Set();
+      // Keep validation, archive writes and replacements bounded. All snapshots
+      // still become durable in the manifest before the first replacement.
+      const concurrency = 12;
+      for (let at = 0; at < entries.length; at += concurrency) {
+        const batch = entries.slice(at, at + concurrency);
+        const locations = await Promise.allSettled(batch.map(item => textWriteLocation(vault, item.file)));
+        const checked = await Promise.all(locations.map(async (resolved, offset) => {
+          const index = at + offset;
+          const item = batch[offset];
+          try {
+            if (resolved.status === 'rejected') throw resolved.reason;
+            const location = resolved.value;
+            if (!location.rel || !historyIsNote(location.file)) throw noteError(403, '改写目标不在当前笔记库内');
+            // Claim destinations in input order before starting their concurrent reads.
+            if (seen.has(location.rel)) throw noteError(409, '多条改写指向同一篇笔记');
+            seen.add(location.rel);
+            const { old, verify } = await guardedTextSnapshot(location, item.raw);
+            return { index, item, location, old, verify };
+          } catch (error) { results[index].error = error; return null; }
+        }));
+        prepared.push(...checked.filter(Boolean));
+      }
+      try {
+        for (let at = 0; at < prepared.length; at += concurrency) {
+          await Promise.all(prepared.slice(at, at + concurrency).map(async entry => {
+            try { entry.snapshot = await stageHistory(store, state, staged, entry.old, entry.location.rel, 'rewrite'); }
+            catch (error) { results[entry.index].error = error; }
+          }));
+        }
+        const keep = new Set(protectedIds);
+        const usage = historyUsage(state.entries.filter(entry => keep.has(entry.id)));
+        const ready = [];
+        for (const entry of prepared) {
+          if (!entry.snapshot) continue;
+          const { id, bytes } = entry.snapshot;
+          if (!keep.has(id)) {
+            const next = { entries: usage.entries + 1, bytes: usage.bytes + bytes };
+            if (historyOverCapacity(next)) {
+              results[entry.index].error = noteError(507, '历史版本空间不足，无法保留本次改写所需的版本');
+              continue;
+            }
+            keep.add(id);
+            usage.entries = next.entries;
+            usage.bytes = next.bytes;
+          }
+          ready.push(entry);
+        }
+        if (!ready.length) {
+          await discardStagedHistory(store, staged);
+          return results;
+        }
+        const newIds = new Set(staged);
+        for (const { snapshot } of ready) if (newIds.has(snapshot.id)) state.entries.push(snapshot);
+        await commitHistory(store, state, keep, staged);
+        for (let at = 0; at < ready.length; at += concurrency) {
+          await Promise.all(ready.slice(at, at + concurrency).map(async ({ index, item, location, old, verify, snapshot }) => {
+            try {
+              await item.write(async () => {
+                await assertHistoryVault(runtime, vault);
+                await verify();
+              }, location.file, old.info);
+              protectedIds.add(snapshot.id);
+            } catch (error) { results[index].error = error; }
+          }));
+        }
+      } catch (error) {
+        await discardStagedHistory(store, staged);
+        return failBatch(error);
+      }
+      return results;
+    });
+  } catch (error) { return failBatch(error); }
+}
+
+async function withHistoryCreation(runtime, target, task) {
+  const vault = historyIsNote(target) && await historyVault(runtime);
+  if (!vault || !historyRel(vault, target)) return task();
+  return withHistoryLock(vault, task, () => task());
+}
+
+/** Wrap the filesystem step while the archive knows both names. Publish the
+ * intent first, so a crash after a successful rename is replayable. */
+async function moveWithHistory(runtime, from, to, directory, move) {
+  const vault = await historyVault(runtime);
+  const source = await textWriteLocation(vault, from);
+  const target = await textWriteLocation(vault, to, { canonicalLeaf: false });
+  const oldRel = source.rel, newRel = target.rel;
+  const tracked = oldRel && (directory || historyIsNote(source.file));
+  const verify = async () => {
+    if (oldRel || newRel) await assertHistoryVault(runtime, vault);
+    await source.verifyDirectory();
+    await target.verifyDirectory();
+  };
+  const perform = async () => {
+    await verify();
+    return move(verify);
+  };
+  const locked = async () => {
+    if (!oldRel && !newRel) return { value: await perform() };
+    return withHistoryLock(vault, async () => {
+      let store, state, history;
+      if (tracked) {
+        try {
+          store = await historyStore(vault, false);
+          state = await loadHistory(vault, store);
+          const affected = state.entries.some(entry => !entry.deleted && (directory ? historyUnder(oldRel, entry.rel) : entry.rel === oldRel));
+          if (affected) {
+            const first = await historyStat(source.file);
+            if (!first) throw noteError(409, '文件已改变，请重试');
+            state.pending = { kind: 'move', from: oldRel, to: newRel, directory, key: historyIdentity(first) };
+            await writeHistoryManifest(store, state);
+          }
+        } catch (error) {
+          history = { saved: false, error: historyErrorText(error) };
+        }
+      }
+      const value = await perform();
+      if (!history && state?.pending) {
+        try { await settleHistory(vault, store, state); }
+        catch (error) { history = { saved: false, error: historyErrorText(error) }; }
+      }
+      return { value, history };
+    }, async error => ({ value: await perform(), ...(tracked ? { history: { saved: false, error: historyErrorText(error) } } : {}) }));
+  };
+  return !directory && !tracked && TEXTUAL.has(extensionOf(source.file)) ? withTextWriteLock(source.file, locked) : locked();
+}
+
+/** A read or mkdir walks the canonical library a component at a time. The
+ * configured library root may have an alias, but its children cannot. */
+async function historyParent(vault, rel, create = false) {
+  if (!historyValidRel(rel)) throw noteError(403, '目标不在笔记库内');
+  let current = vault.root;
+  for (const part of rel.split('/').slice(0, -1)) {
+    current = join(current, part);
+    if (await directHistoryDir(current)) continue;
+    if (!create) return false;
+    await mkdir(current).catch(error => { if (error?.code !== 'EEXIST') throw error; });
+    if (!await directHistoryDir(current)) throw noteError(409, '目标目录已改变');
+  }
+  return true;
+}
+
+async function historyTree(vault, base, directory) {
+  const files = [];
+  let visited = 0, bytes = 0;
+  async function add(path) {
+    const rel = historyRel(vault, path);
+    if (!rel || !await historyParent(vault, rel)) throw noteError(409, '删除前验证时笔记已移动');
+    const info = await historyStat(path);
+    if (!info?.isFile()) throw noteError(409, '删除前验证时笔记已改变');
+    bytes += info.size;
+    if (info.size > MAX_TEXT_BYTES || bytes > HISTORY_MAX_BYTES || files.length >= HISTORY_MAX_ENTRIES) {
+      throw noteError(507, '删除范围里的笔记超过可保护容量');
+    }
+    files.push({ path, rel, info });
+  }
+  async function visit(dir, depth) {
+    if (depth > 64 || !await directHistoryDir(dir)) throw noteError(409, '无法完整验证待删除目录');
+    for (const ent of await readdir(dir, { withFileTypes: true })) {
+      if (++visited > HISTORY_TREE_ENTRIES) throw noteError(507, '删除范围里的文件过多，无法保留历史版本');
+      const path = join(dir, ent.name);
+      if (ent.isDirectory()) await visit(path, depth + 1);
+      else if (ent.isFile() && historyIsNote(path)) await add(path);
+    }
+  }
+  if (directory) await visit(base, 0);
+  else await add(base);
+  return files.sort((a, b) => a.rel < b.rel ? -1 : a.rel > b.rel ? 1 : 0);
+}
+
+/** All Markdown in the delete scope is backed up before the first unlink.
+ * The vault lock also covers saves and new Markdown, including those queued
+ * while this folder is walked. Soft limits refuse a delete as a whole. */
+async function deleteWithHistory(runtime, target, directory, remove, expected) {
+  const vault = await historyVault(runtime);
+  const location = await historyRequestLocation(vault, target);
+  if (!location?.rel) throw noteError(409, '笔记库已改变，请重试删除');
+  const file = location.file;
+  const archive = directory || historyIsNote(file);
+  const perform = async () => {
+    await assertHistoryVault(runtime, vault);
+    await location.verifyDirectory();
+    const starting = await historyStat(file);
+    if ((directory ? !starting?.isDirectory() : !starting?.isFile())
+      || expected && (file !== expected.file || wikiFileKey(starting) !== wikiFileKey(expected.info))) {
+      throw noteError(409, '删除目标已改变，请重试');
+    }
+    const verify = async () => {
+      await assertHistoryVault(runtime, vault);
+      await location.verifyDirectory();
+      const current = await historyStat(file);
+      if (!current || wikiFileKey(current) !== wikiFileKey(starting)) throw noteError(409, '删除目标已改变，请重试');
+    };
+    const removeChecked = async data => {
+      await verify();
+      return remove(file, verify, data);
+    };
+    if (!archive) return { file, value: await removeChecked() };
+
+    const inventory = await historyTree(vault, file, directory);
+    if (!inventory.length) return { file, value: await removeChecked() };
+    const store = await historyStore(vault, true);
+    const state = await loadHistory(vault, store);
+    const staged = [], items = [], keep = new Set();
+    let archivedData;
+    try {
+      for (const note of inventory) {
+        const data = await readHistoryFile(note.path);
+        if (!data || wikiFileKey(data.info) !== wikiFileKey(note.info)) throw noteError(409, '删除前笔记已改变，请重试');
+        if (!directory) archivedData = data.data;
+        const entry = await stageHistory(store, state, staged, data, note.rel, 'delete');
+        if (staged.at(-1) === entry.id) state.entries.push(entry);
+        keep.add(entry.id);
+        items.push({ noteId: entry.noteId, rel: entry.rel, key: historyIdentity(data.info) });
+      }
+      state.pending = { kind: 'delete', files: items };
+      await commitHistory(store, state, keep, staged);
+    } catch (error) {
+      await discardStagedHistory(store, staged);
+      throw error;
+    }
+    const latest = await historyTree(vault, file, directory);
+    if (latest.length !== inventory.length || latest.some((note, i) => note.rel !== inventory[i].rel || wikiFileKey(note.info) !== wikiFileKey(inventory[i].info))) {
+      await settleHistory(vault, store, state);
+      throw noteError(409, '删除范围已改变，请确认后重试');
+    }
+    const value = await removeChecked(archivedData);
+    let history = { saved: true, count: items.length };
+    try { await settleHistory(vault, store, state); }
+    catch (error) { history = { saved: true, count: items.length, warning: historyErrorText(error) }; }
+    return { file, value, history };
+  };
+  const locked = () => withHistoryLock(vault, perform, archive ? undefined : perform);
+  return !archive && TEXTUAL.has(extensionOf(file)) ? withTextWriteLock(file, locked) : locked();
+}
+
+const HISTORY_DAY_NAME = /^\d{4}-\d{2}-\d{2}$/u;
+const HISTORY_LEGACY_NAME = /^(\d{13})-\d{6,}-(.+\.(?:md|markdown|txt))$/iu;
+const legacyHistoryId = (day, file) => 'legacy-' + Buffer.from(`${day}/${file}`).toString('base64url');
+
+async function legacyHistoryRoot() {
+  const base = await realpath(pluginDataDir()).catch(() => null);
+  const dir = base && join(base, 'backups');
+  return dir && await directHistoryDir(dir) ? dir : null;
+}
+
+function legacyHistoryEntry(day, name, info) {
+  const match = HISTORY_LEGACY_NAME.exec(name);
+  if (!match || !info?.isFile() || info.size > MAX_TEXT_BYTES || !historyValidRel(match[2])) return null;
+  return { id: legacyHistoryId(day, name), noteId: null, rel: match[2], originalRel: null,
+    at: Number(match[1]), reason: 'legacy', bytes: info.size, deleted: false, legacy: true };
+}
+
+async function listLegacyHistory() {
+  const entries = [], limit = 500;
+  const root = await legacyHistoryRoot();
+  if (!root) return { entries, truncated: false };
+  for (const day of (await readdir(root)).filter(s => HISTORY_DAY_NAME.test(s)).sort().reverse()) {
+    const dir = join(root, day);
+    if (!await directHistoryDir(dir).catch(() => false)) continue;
+    for (const name of (await readdir(dir)).filter(s => HISTORY_LEGACY_NAME.test(s)).sort().reverse()) {
+      if (entries.length === limit) return { entries, truncated: true };
+      const entry = legacyHistoryEntry(day, name, await historyStat(join(dir, name)));
+      if (entry) entries.push(entry);
+    }
+  }
+  return { entries, truncated: false };
+}
+
+async function historyVersionEntry(store, state, id) {
+  if (typeof id !== 'string' || id.length > 512) throw noteError(400, '无效的历史版本编号');
+  if (id.startsWith('legacy-')) {
+    const fields = Buffer.from(id.slice(7), 'base64url').toString('utf8').split('/');
+    if (fields.length !== 2 || !HISTORY_DAY_NAME.test(fields[0]) || !HISTORY_LEGACY_NAME.test(fields[1])
+      || !historyValidRel(fields[1]) || id !== legacyHistoryId(...fields)) throw noteError(400, '无效的旧备份编号');
+    const base = await legacyHistoryRoot();
+    const dir = base && join(base, fields[0]);
+    const file = dir && await directHistoryDir(dir) && await readHistoryFile(join(dir, fields[1]));
+    const entry = file && legacyHistoryEntry(...fields, file.info);
+    if (!entry) throw noteError(404, '旧备份已不存在');
+    return { entry, file };
+  }
+  if (!HISTORY_ENTRY_ID.test(id)) throw noteError(400, '无效的历史版本编号');
+  const entry = state.entries.find(item => item.id === id);
+  if (!entry) throw noteError(404, '历史版本不存在或已过期');
+  const file = await readHistoryFile(historyBlob(store, id));
+  if (!file || file.digest !== entry.digest || file.data.length !== entry.bytes) throw noteError(500, '历史版本正文不完整');
+  return { entry, file };
+}
+
+// Local Markdown attachments are diagnosed at the restore destination. The
+// archive snapshots the note bytes only, so none of these paths are written.
+async function missingHistoryAssets(vault, rel, data) {
+  if (!rel) return [];
+  const paths = new Set();
+  const link = /!?\[[^\]\n]{0,1024}\]\([ \t]*(?:<([^>\n]{1,4096})>|([^\s)]{1,4096}))(?:[ \t]+"[^"\n]{0,1024}")?[ \t]*\)/gu;
+  const add = dst => {
+    if (!dst || /^(?:[a-z][a-z\d+.-]*:|#|\/)/iu.test(dst)) return;
+    try { dst = decodeURIComponent(dst.split(/[?#]/u)[0]); } catch { return; }
+    if (!dst || isAbsolute(dst) || /[\\\u0000-\u001f\u007f]/u.test(dst)) return;
+    if (!/(?:^|\/)assets\//u.test(dst) && (!READABLE.has(extensionOf(dst)) || historyIsNote(dst) || extensionOf(dst) === '.txt')) return;
+    const entry = historyRel(vault, join(vault.root, dirname(rel), dst));
+    if (entry) paths.add(entry);
+  };
+  const text = decodeTextHost(data);
+  // Keep dependencies bounded even for a note full of intentionally broken references.
+  let examined = 0;
+  walkProseLines(text, (_line, _from, _raw, prose) => {
+    const bounded = prose.slice(0, 16 * 1024);
+    const inMarkdownCode = wikiInlineCodeCursor(bounded);
+    for (const match of bounded.matchAll(link)) {
+      if (!inMarkdownCode(match.index)) add(match[1] ?? match[2]);
+      if (++examined >= 1000 || paths.size >= 200) return false;
+    }
+    const inWikiCode = wikiInlineCodeCursor(bounded);
+    for (const { embed, target: name, at } of wikiLinksInLine(bounded)) {
+      if (++examined >= 1000) return false;
+      if (!embed || !name || inWikiCode(at)) continue;
+      const ext = extensionOf(name);
+      if (!READABLE.has(ext) || historyIsNote(name)) continue;
+      // Bare embeds checked separately below because an attachment may live
+      // next to the note or in the note's assets directory.
+      if (name.includes('/')) add(name);
+      else paths.add(JSON.stringify(name));
+      if (paths.size >= 200) return false;
+    }
+  });
+  const missing = [];
+  const exists = async name => historyValidRel(name) && await historyParent(vault, name).catch(() => false)
+    && !!(await historyStat(join(vault.root, name)).catch(() => null))?.isFile();
+  for (const target of paths) {
+    if (historyValidRel(target) && !target.startsWith('"')) {
+      if (!await exists(target)) missing.push(target);
+    } else if (target.startsWith('"')) {
+      let name;
+      try { name = JSON.parse(target); } catch { continue; }
+      if (!historyValidRel(name)) continue;
+      const beside = historyRel(vault, join(vault.root, dirname(rel), name));
+      const assets = historyRel(vault, join(vault.root, dirname(rel), 'assets', name));
+      if (!await exists(beside) && !await exists(assets) && !await exists(name) && !await exists(`assets/${name}`)) missing.push(assets ?? name);
+    }
+  }
+  return [...new Set(missing)];
+}
+
+async function historyCurrent(vault, entry) {
+  const path = join(vault.root, entry.rel);
+  const disk = await historyParent(vault, entry.rel) ? await readHistoryFile(path) : null;
+  const version = historyHash(JSON.stringify([vault.key, entry.id, entry.rel, disk && [wikiFileKey(disk.info), disk.digest]]));
+  return { path, disk, version };
+}
+
+function historyCopyPath(vault, entry, attempt) {
+  const stem = noteStem(basename(entry.rel, extname(entry.rel))) || 'note';
+  return join(vault.root, dirname(entry.rel), `${stem}（历史副本）${attempt === 1 ? '' : `-${attempt}`}${extname(entry.rel)}`);
+}
+
+/** Install a completely written file without replacing an existing entry.
+ * A filesystem without atomic hard links receives an explicit failure. */
+async function writeHistoryCopy(vault, rel, data, verify) {
+  const path = join(vault.root, rel);
+  const dir = dirname(path);
+  await historyParent(vault, rel, true);
+  const tmp = join(dir, `.history-copy-${historyId()}.tmp`);
+  try {
+    const fh = await openFile(tmp, 'wx', 0o600);
+    try { await fh.writeFile(data); await fh.sync(); } finally { await fh.close(); }
+    await verify();
+    if (!await historyParent(vault, rel)) throw noteError(409, '目标目录已改变');
+    try { await link(tmp, path); }
+    catch (error) {
+      if (error?.code === 'EEXIST') throw noteError(409, '目标笔记已存在');
+      if (NO_LINK_CODES.has(error?.code)) throw noteError(503, '目标磁盘无法安全创建历史副本');
+      throw error;
+    }
+  } finally { await unlink(tmp).catch(() => {}); }
+  await orderInsert(dir, basename(path), 0);
+  return path;
+}
+
+async function completeHistoryRestore(runtime, vault, store, state, body) {
+  const { entry, file } = await historyVersionEntry(store, state, body?.id);
+  if (body.mode === 'copy') {
+    if (entry.legacy && typeof body.path !== 'string') throw noteError(400, '请选择旧备份的副本路径');
+    const location = body.path !== undefined ? await historyRequestLocation(vault, body.path, true) : null;
+    const rel = location?.rel;
+    if (body.path !== undefined && (!rel || !/\.(?:md|markdown|txt)$/iu.test(rel))) throw noteError(403, '副本路径应为库内已有目录中的笔记');
+    const verify = async () => {
+      await assertHistoryVault(runtime, vault);
+      await location?.verifyDirectory();
+    };
+    for (let attempt = 1; attempt <= 100; attempt++) {
+      const dest = rel || historyRel(vault, historyCopyPath(vault, entry, attempt));
+      const expected = join(vault.root, dest);
+      if (await isDirtyNote(runtime, expected)) throw noteError(409, '目标处有未保存的草稿');
+      try {
+        const path = await writeHistoryCopy(vault, dest, file.data, verify);
+        return { path, rel: dest, missing: await missingHistoryAssets(vault, dest, file.data) };
+      } catch (error) { if (rel || error?.status !== 409 || error?.message !== '目标笔记已存在') throw error; }
+    }
+    throw noteError(409, '无法为历史副本选择可用文件名');
+  }
+  if (body.mode !== 'restore' || entry.legacy || !HISTORY_VERSION.test(body.expectedVersion)) {
+    throw noteError(400, '请先读取历史版本并确认恢复');
+  }
+  const location = body.path !== undefined ? await historyRequestLocation(vault, body.path, true) : null;
+  if (body.path !== undefined && location?.rel !== entry.rel) throw noteError(409, '笔记已移动，请重新打开历史版本');
+  const current = await historyCurrent(vault, entry);
+  if (current.version !== body.expectedVersion || (entry.deleted && current.disk)) throw noteError(409, '目标笔记已改变，请重新打开历史版本');
+  if (await isDirtyNote(runtime, current.path)) throw noteError(409, '这篇笔记有未保存的草稿，请先保存或另存副本');
+  const verify = async () => {
+    await assertHistoryVault(runtime, vault);
+    await location?.verifyDirectory();
+    if (await isDirtyNote(runtime, current.path)) throw noteError(409, '这篇笔记有未保存的草稿，请先保存或另存副本');
+    if ((await historyCurrent(vault, entry)).version !== current.version) throw noteError(409, '目标笔记已改变，请重新打开历史版本');
+  };
+  if (current.disk) {
+    if (!current.disk.data.equals(file.data)) {
+      const staged = [];
+      try {
+        const snapshot = await stageHistory(store, state, staged, current.disk, entry.rel, 'restore');
+        if (staged.includes(snapshot.id)) state.entries.push(snapshot);
+        await commitHistory(store, state, new Set([snapshot.id, entry.id]), staged);
+      } catch (error) {
+        await discardStagedHistory(store, staged);
+        throw error;
+      }
+      await writeFileAtomic(current.path, file.data, current.disk.info.mode, verify);
+    }
+  } else {
+    const previous = state.entries.filter(item => item.noteId === entry.noteId);
+    // Install first. If persisting a reattached history fails, the restored
+    // note and its original versions are still readable.
+    await writeHistoryCopy(vault, entry.rel, file.data, verify);
+    for (const item of state.entries) if (item.noteId !== entry.noteId && item.rel === entry.rel) item.deleted = true;
+    for (const item of previous) item.deleted = false;
+    try { await writeHistoryManifest(store, state); }
+    catch (error) { return { path: current.path, rel: entry.rel, warning: historyErrorText(error), missing: await missingHistoryAssets(vault, entry.rel, file.data) }; }
+  }
+  return { path: current.path, rel: entry.rel, missing: await missingHistoryAssets(vault, entry.rel, file.data) };
+}
+
+const historyCleanupTokens = new Map();
+const HISTORY_CLEANUP_TTL = 5 * 60_000;
+const HISTORY_LIMITS = { entries: HISTORY_MAX_ENTRIES, bytes: HISTORY_MAX_BYTES, perNote: HISTORY_PER_NOTE, ageDays: HISTORY_AGE_MS / 86_400_000 };
+
+function historyCleanupFingerprint(vault, state, keep, plan) {
+  return historyHash(JSON.stringify([vault.key, keep, state, plan.removed.map(entry => entry.id)]));
+}
+
+function historyCapacityPreview(vault, state, keep, plan) {
+  const now = Date.now();
+  for (const [key, preview] of historyCleanupTokens) {
+    if (preview.expires <= now) historyCleanupTokens.delete(key);
+  }
+  if (historyCleanupTokens.size >= 128) historyCleanupTokens.delete(historyCleanupTokens.keys().next().value);
+  const token = historyId();
+  historyCleanupTokens.set(token, {
+    fingerprint: historyCleanupFingerprint(vault, state, keep, plan),
+    expires: now + HISTORY_CLEANUP_TTL,
+  });
+  return { usage: historyUsage(state.entries), limits: HISTORY_LIMITS, cleanup: { ...historyUsage(plan.removed), token } };
+}
+
+async function handleHistoryCapacity(req, res, url, runtime, vault) {
+  const update = req.method === 'POST';
+  let body;
+  if (update) {
+    try { body = await readJsonBody(req); } catch { return fail(res, 400, 'invalid JSON body'); }
+    if (typeof body?.token !== 'string' || !HISTORY_ENTRY_ID.test(body.token)) return fail(res, 400, '请先预览要清理的历史版本');
+  }
+  const mode = update ? body?.keep : url.searchParams.get('keep') ?? undefined;
+  if (mode !== undefined && mode !== 'latest') return fail(res, 400, '无效的历史版本清理方式');
+  const keep = mode === 'latest';
+  return withHistoryLock(vault, async () => {
+    await assertHistoryVault(runtime, vault);
+    const store = await historyStore(vault, false);
+    const state = await loadHistory(vault, store);
+    const plan = planHistoryRetention(state.entries, new Set(), keep);
+    if (!update) return jsonOk(res, { ok: true, ...historyCapacityPreview(vault, state, keep, plan) });
+
+    const preview = historyCleanupTokens.get(body.token);
+    if (!preview || preview.expires <= Date.now() || preview.fingerprint !== historyCleanupFingerprint(vault, state, keep, plan)) {
+      throw noteError(409, '历史版本清理预览已过期，请重新预览');
+    }
+    historyCleanupTokens.delete(body.token);
+    await assertHistoryVault(runtime, vault);
+    const removed = historyUsage(plan.removed);
+    const complete = !removed.entries || await publishHistory(store, state, plan);
+    const next = historyCapacityPreview(vault, state, keep, planHistoryRetention(state.entries, new Set(), keep));
+    return jsonOk(res, { ok: true, ...next, removed, ...(complete ? {} : { warning: '清单已更新，磁盘上部分旧版本文件将在下次清理时重试' }) });
+  });
+}
+
+async function handleHistory(req, res, url, runtime) {
+  const route = url.pathname.slice(ROUTE.length);
+  try {
+    const vault = await historyVault(runtime);
+    if (!vault) throw noteError(403, '请先设置笔记库');
+    if (route === '/history/capacity') return await handleHistoryCapacity(req, res, url, runtime, vault);
+    if (route === '/history/restore') {
+      if (req.method !== 'POST') return fail(res, 405, 'POST required');
+      let body;
+      try { body = await readJsonBody(req); } catch { return fail(res, 400, 'invalid JSON body'); }
+      if (!['copy', 'restore'].includes(body?.mode)) return fail(res, 400, 'invalid restore mode');
+      // Rename and replace share the existing document locks. Read metadata
+      // first, then take the file lock before taking the archive lock again.
+      return await withWikiLock(async () => {
+        const destination = body.mode === 'restore' ? await withHistoryLock(vault, async () => {
+          const store = await historyStore(vault, false);
+          const state = await loadHistory(vault, store);
+          const entry = state.entries.find(item => item.id === body.id);
+          return entry && join(vault.root, entry.rel);
+        }) : (await historyRequestLocation(vault, body.path, true))?.file;
+        const run = () => withHistoryLock(vault, async () => {
+          await assertHistoryVault(runtime, vault);
+          const store = await historyStore(vault, false);
+          const state = await loadHistory(vault, store);
+          const outcome = await completeHistoryRestore(runtime, vault, store, state, body);
+          invalidateWikiIndex();
+          runtime.broadcast({ type: 'change', path: join(vault.configured, outcome.rel) });
+          return jsonOk(res, { ok: true, ...outcome, path: join(vault.configured, outcome.rel) });
+        });
+        return destination ? withFileLock(destination, run) : run();
+      });
+    }
+    if (req.method !== 'GET' && req.method !== 'HEAD') return fail(res, 405, 'GET required');
+    if (route !== '/history/read' && route !== '/history') return fail(res, 404, 'not found');
+    return await withHistoryLock(vault, async () => {
+      await assertHistoryVault(runtime, vault);
+      if (route === '/history' && url.searchParams.get('legacy') === '1') return jsonOk(res, { ok: true, ...await listLegacyHistory() });
+      const store = await historyStore(vault, false);
+      const state = await loadHistory(vault, store);
+      if (route === '/history/read') {
+        const { entry, file } = await historyVersionEntry(store, state, url.searchParams.get('id'));
+        const current = entry.legacy ? null : await historyCurrent(vault, entry).catch(error => {
+          // Keep the archived content viewable and copyable when the former
+          // location has become a symlink, directory or an unreadable file.
+          return { path: join(vault.root, entry.rel), disk: null, version: null, blocked: true, reason: historyErrorText(error) };
+        });
+        return jsonOk(res, {
+          ok: true, entry: historyPublicEntry(entry, !!current && !current.disk && !current.blocked), text: decodeTextHost(file.data),
+          path: current ? join(vault.configured, entry.rel) : null,
+          missing: await missingHistoryAssets(vault, current && entry.rel, file.data),
+          current: current ? { exists: !!current.disk || current.blocked === true, version: current.version, text: current.disk ? decodeTextHost(current.disk.data) : '',
+            blocked: current.blocked || entry.deleted && !!current.disk || await isDirtyNote(runtime, current.path),
+            ...(current.reason ? { reason: current.reason } : {}) } : null,
+        });
+      }
+      const path = url.searchParams.get('path');
+      const rel = path !== null && (await historyRequestLocation(vault, path, true))?.rel;
+      if (path !== null && (!rel || !historyIsNote(rel))) throw noteError(403, '历史版本仅支持库内 Markdown 笔记');
+      const entries = state.entries.filter(entry => !rel || entry.rel === rel).slice().reverse();
+      const paths = [...new Set(entries.filter(entry => !entry.deleted).map(entry => entry.rel))];
+      const missing = new Set();
+      for (let at = 0; at < paths.length; at += 16) {
+        await Promise.all(paths.slice(at, at + 16).map(async rel => {
+          if (!await historyParent(vault, rel).catch(() => false) || !(await historyStat(join(vault.root, rel)).catch(() => null))?.isFile()) missing.add(rel);
+        }));
+      }
+      return jsonOk(res, { ok: true, entries: entries.map(entry => historyPublicEntry(entry, missing.has(entry.rel))), truncated: false });
+    });
+  } catch (error) {
+    return fail(res, historyStatus(error), historyErrorText(error));
+  }
+}
+
+function historyPublicEntry(entry, missing = false) {
+  const { digest: _digest, source, ...summary } = entry;
+  return { ...summary, ...(source === 'rewrite' ? { reason: 'rewrite' } : {}), deleted: entry.deleted || missing, legacy: entry.legacy === true };
 }
 
 // ---------- the `note` agent tool (v1.0.77) ----------
@@ -2362,6 +4429,9 @@ async function backupNote(file) {
 async function readUtf8Note(file) {
   const buf = await readFile(file).catch(() => null);
   if (buf === null) return null;
+  return strictUtf8Note(buf);
+}
+function strictUtf8Note(buf) {
   try { return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buf); } catch { return false; }
 }
 const NOT_UTF8_NOTE = '这篇笔记不是 UTF-8 编码(可能是 GBK / Big5 / UTF-16):阅读器能显示它,但不能按原编码改写;请先用其他工具把它转成 UTF-8,再让 AI 写入';
@@ -2381,7 +4451,7 @@ async function dirIdentity(dir) {
  * identity is compared around the write: a folder swapped for a symlink in
  * the meantime makes the result untrusted.
  */
-async function writeNoteAtomically(target, text) {
+async function writeNoteAtomically(target, text, verify) {
   const { open, rename, unlink } = await import('node:fs/promises');
   const dir = dirname(target);
   const before = await dirIdentity(dir);
@@ -2391,6 +4461,7 @@ async function writeNoteAtomically(target, text) {
   try {
     const fh = await open(tmp, 'wx', mode); // v1.0.129: written, flushed to the disk, closed — then renamed (a power loss after the rename could leave an empty note)
     try { await fh.writeFile(text, 'utf8'); await fh.chmod(mode); await fh.sync(); } finally { await fh.close(); } // chmod after the write: open()'s mode is masked by the umask
+    await verify?.();
     await rename(tmp, target);
   } catch (error) {
     await unlink(tmp).catch(() => {});
@@ -2593,12 +4664,15 @@ async function runNoteAction(ctx, runtime, args, exec) {
   // meanwhile, and a symlink swapped in during the wait led the write outside
   // the library).
   await assertUnchangedNote(root, raw, target, rawText); // the disk text, endings included
-  const backup = await backupNote(target);
-  await writeNoteAtomically(target, next);
+  let backup;
+  const history = await writeWithHistory(runtime, target, rawText, 'agent', async verify => {
+    backup = await backupNote(target);
+    await writeNoteAtomically(target, next, verify);
+  });
   wikiContentWritten(target);
   runtime?.broadcast({ type: 'change', path: target }); // an open reader reloads it or shows the conflict bar
   const where = action === 'append' && typeof args?.heading === 'string' && args.heading.trim() ? `(标题「${args.heading.trim()}」下)` : '';
-  return `${action === 'append' ? '已追加到' : '已替换 1 处'}:${target}${where}(原文件备份:${backup})`;
+  return `${action === 'append' ? '已追加到' : '已替换 1 处'}:${target}${where}${history?.saved === false ? `（历史版本未保存：${history.error}）` : ''}(原文件备份:${backup})`;
   });
 }
 
@@ -2738,6 +4812,197 @@ async function sessionNote(ctx, body) {
   };
 }
 
+const ANSWER_SOURCE_MAX = 240;
+const ANSWER_SOURCE_TTL = 5 * 60_000;
+const ANSWER_SOURCE_PREVIEWS = 24;
+const answerSourceLibraries = new WeakMap();
+const answerContentHash = (text) => createHash('sha256').update(text).digest('hex');
+
+function answerSourceLibrary(runtime, location) {
+  let library = answerSourceLibraries.get(runtime);
+  if (!library || library.root !== location.root || library.realRoot !== location.realRoot || library.rootKey !== location.rootKey) {
+    library = {
+      root: location.root, realRoot: location.realRoot, rootKey: location.rootKey,
+      id: randomBytes(16).toString('hex'), previews: new Map(), locks: new Map(),
+    };
+    answerSourceLibraries.set(runtime, library);
+  }
+  return library;
+}
+
+function answerSourceIdentity(body) {
+  const { sessionId, messageId } = body ?? {};
+  return typeof sessionId === 'string' && sessionId.length > 0 && sessionId.length <= 500
+    && typeof messageId === 'string' && messageId.length > 0 && messageId.length <= 500
+    ? { kind: 'answer', sessionId, messageId } : null;
+}
+
+async function answerSourceFile(location, rel, signal) {
+  if (typeof rel !== 'string' || !rel || rel.length > 4096 || /[\u0000-\u001f\u007f\\]/u.test(rel)
+    || isAbsolute(rel) || /^[a-z]:/iu.test(rel) || !WIKI_NOTE_EXTS.includes(extensionOf(rel))) {
+    throw noteError(400, 'a library-relative Markdown path is required');
+  }
+  const parts = rel.split('/');
+  if (parts.length > NOTES_SEARCH_MAX_DEPTH || parts.some(p => !p || p.startsWith('.') || p.toLowerCase() === 'assets')) {
+    throw noteError(400, 'source is outside the searchable scope');
+  }
+  const diskPath = join(location.realRoot, ...parts);
+  if (!await directNoteDirectory(dirname(diskPath))) throw noteError(404, 'source note is unavailable');
+  const info = await lstat(diskPath).catch(() => null);
+  signal.throwIfAborted();
+  if (!info?.isFile()) throw noteError(404, 'source note is unavailable');
+  if (info.size > WIKI_MAX_FILE_BYTES) throw noteError(413, 'source note is too large to preview');
+  return { diskPath, key: wikiFileKey(info), size: info.size };
+}
+
+async function readAnswerSource(file, signal) {
+  const read = await readNoteQueryFile(file, signal);
+  if (read.changed) throw noteError(409, 'source note changed');
+  if (read.unreadable) throw noteError(503, 'source note is unreadable');
+  return read.text.replace(/\r\n?/gu, '\n');
+}
+
+function answerSourceHeadings(text) {
+  // Use the same headings as completion, including Setext headings. Source
+  // previews have normalized line endings, and textarea offsets use UTF-16.
+  const headings = drNoteAnchors(text).headings.slice(0, 2000);
+  let offset = 0, line = 1;
+  return headings.map(entry => {
+    while (line < entry.line) {
+      offset = text.indexOf('\n', offset) + 1;
+      line++;
+    }
+    return { offset, title: [...entry.text].slice(0, 200).join('') };
+  });
+}
+
+async function handleAnswerSourcePreview(ctx, req, res, runtime, signal) {
+  let body;
+  try { body = await readJsonBody(req, 16 * 1024); }
+  catch { return fail(res, 400, 'invalid source preview request'); }
+  const answer = answerSourceIdentity(body);
+  if (!answer) return fail(res, 400, 'sessionId and messageId required');
+  try {
+    const location = await noteQueryDirectory(runtime, '', signal);
+    if (location.error) return fail(res, location.code, location.error);
+    const library = answerSourceLibrary(runtime, location);
+    if (body.library !== library.id) return fail(res, 409, 'notes library changed');
+    const rel = body.rel;
+    const file = await answerSourceFile(location, rel, signal);
+    const { content } = await sessionNote(ctx, answer);
+    if (!content.trim()) return fail(res, 400, 'content required');
+    const text = await readAnswerSource(file, signal);
+    if (location.root !== wikiRootOf(runtime)) return fail(res, 409, 'notes library changed');
+    const now = Date.now();
+    for (const [id, preview] of library.previews) {
+      if (preview.expires <= now && !library.locks.has(id)) library.previews.delete(id);
+    }
+    if (library.previews.size >= ANSWER_SOURCE_PREVIEWS) {
+      const oldest = [...library.previews.keys()].find(id => !library.locks.has(id));
+      if (!oldest) return fail(res, 429, 'too many source previews');
+      library.previews.delete(oldest);
+    }
+    const id = randomBytes(16).toString('hex');
+    library.previews.set(id, {
+      ...answer, rel, key: file.key, docHash: answerContentHash(text),
+      answerHash: answerContentHash(content), expires: now + ANSWER_SOURCE_TTL,
+    });
+    return jsonOk(res, { ok: true, id, rel, title: stripNoteExt(basename(rel)), text, headings: answerSourceHeadings(text) });
+  } catch (error) {
+    if (!signal.aborted) return fail(res, error?.status ?? 500, 'could not verify the source preview');
+  }
+}
+
+const answerSourceEncode = (value) => encodeURIComponent(value).replace(/[!'()*]/gu, ch => '%' + ch.charCodeAt(0).toString(16).toUpperCase());
+const answerSourceEscape = (value) => value.replace(/[!"#$%&'()*+,\-./:;<=>?@[\\\]^_\x60{|}~]/gu, '\\$&');
+
+function answerSourceLink(text, selection, inbox, diskPath) {
+  const { rel, offset, excerpt } = selection;
+  if (offset > text.length || text.slice(offset, offset + excerpt.length) !== excerpt) {
+    throw noteError(409, 'selected excerpt changed');
+  }
+  const before = offset === 0 ? 0 : text.lastIndexOf('\n', offset - 1) + 1;
+  const after = text.indexOf('\n', offset);
+  const line = text.slice(before, after < 0 ? undefined : after);
+  const priorStart = before > 1 ? text.lastIndexOf('\n', before - 2) + 1 : 0;
+  const nextEnd = after < 0 ? -1 : text.indexOf('\n', after + 1);
+  const heading = answerSourceHeadings(text).findLast(item => item.offset <= offset)?.title;
+  const label = rel + ' · ' + (heading || stripNoteExt(basename(rel)));
+  const href = relative(inbox, diskPath).split(sep).map(answerSourceEncode).join('/');
+  const hit = {
+    excerpt, line: text.slice(0, before).split('\n').length, column: offset - before,
+    lineHash: wikiLineHash(line), docHash: wikiLineHash(text),
+    beforeHash: before === 0 ? null : wikiLineHash(text.slice(priorStart, before - 1)),
+    afterHash: after < 0 ? null : wikiLineHash(text.slice(after + 1, nextEnd < 0 ? undefined : nextEnd)),
+  };
+  const dest = href + '#dsh-source=' + answerSourceEncode(JSON.stringify(hit));
+  return '[' + answerSourceEscape(label) + '](' + dest + ')\n\n> ' + answerSourceEscape(excerpt);
+}
+
+async function saveAnswerWithSource(ctx, runtime, body) {
+  const answer = answerSourceIdentity(body);
+  const selection = body.citation;
+  const { id, rel, offset, excerpt } = selection ?? {};
+  if (!answer || body.kind !== 'answer' || typeof id !== 'string' || !/^[a-f0-9]{32}$/u.test(id)
+    || typeof rel !== 'string' || !Number.isSafeInteger(offset) || offset < 0
+    || typeof excerpt !== 'string' || !excerpt || excerpt.trim() !== excerpt || excerpt.length > ANSWER_SOURCE_MAX
+    || /[\r\n\u0000\uD800-\uDFFF]/u.test(excerpt)) {
+    throw noteError(400, 'a confirmed one-line excerpt is required');
+  }
+  const signal = new AbortController().signal;
+  const location = await noteQueryDirectory(runtime, '', signal);
+  if (location.error) throw noteError(location.code, location.error);
+  const library = answerSourceLibrary(runtime, location);
+  return withChain(library.locks, id, async () => {
+    const preview = library.previews.get(id);
+    if (!preview || preview.sessionId !== answer.sessionId || preview.messageId !== answer.messageId || preview.rel !== rel) {
+      throw noteError(409, 'source preview does not match this answer');
+    }
+    if (preview.saved) {
+      if (preview.saved.offset === offset && preview.saved.excerpt === excerpt) return preview.saved.path;
+      throw noteError(409, 'this source preview was already saved');
+    }
+    if (preview.expires <= Date.now()) throw noteError(409, 'source preview expired');
+    let file;
+    try { file = await answerSourceFile(location, rel, signal); }
+    catch { throw noteError(409, 'source note changed; preview it again'); }
+    const note = await sessionNote(ctx, answer);
+    if (!note.content.trim()) throw noteError(400, 'content required');
+    if (answerContentHash(note.content) !== preview.answerHash) throw noteError(409, 'answer changed; preview the source again');
+    return withFileLock(file.diskPath, async () => {
+      const current = await noteQueryDirectory(runtime, '', signal);
+      if (current.error || answerSourceLibrary(runtime, current) !== library) throw noteError(409, 'notes library changed');
+      if (file.key !== preview.key) throw noteError(409, 'source note changed; preview it again');
+      const text = await readAnswerSource(file, signal);
+      if (answerContentHash(text) !== preview.docHash) throw noteError(409, 'source note changed; preview it again');
+      const inboxName = relative(location.root, notesInboxDir(runtime.config.get()));
+      const inbox = join(location.realRoot, inboxName);
+      const link = answerSourceLink(text, selection, inbox, file.diskPath);
+      if (inboxName) {
+        const { mkdir } = await import('node:fs/promises');
+        await mkdir(inbox).catch(error => { if (error?.code !== 'EEXIST') throw error; });
+      }
+      if (!await directNoteDirectory(inbox) || !(await lstat(inbox)).isDirectory()) {
+        throw noteError(409, 'notes inbox is unavailable');
+      }
+      const verified = await noteQueryDirectory(runtime, '', signal);
+      if (verified.error || answerSourceLibrary(runtime, verified) !== library) throw noteError(409, 'notes library changed');
+      const finalFile = await answerSourceFile(verified, rel, signal).catch(() => null);
+      // On a coarse-resolution volume two same-size edits can share
+      // mtime, ctime and inode. Check the actual source again before commit.
+      if (finalFile?.key !== preview.key || await readAnswerSource(finalFile, signal) !== text) {
+        throw noteError(409, 'source note changed; preview it again');
+      }
+      // Put the citation before the answer so an open Markdown fence in the
+      // answer cannot hide the link. The saved answer text is otherwise intact.
+      const diskPath = await saveNote(runtime, { ...note, content: link + '\n\n---\n\n' + note.content }, inbox);
+      const path = join(location.root, relative(location.realRoot, diskPath));
+      preview.saved = { path, offset, excerpt };
+      return path;
+    });
+  });
+}
+
 /** POST /notes/save — land chat content as a note in the notes library.
  *   { title?, content }                      direct text
  *   { kind: 'answer', sessionId, messageId }  one answer, read from the committed
@@ -2753,6 +5018,7 @@ async function handleNoteSave(ctx, req, res, runtime) {
     return fail(res, 400, 'invalid JSON body');
   }
   try {
+    if (body?.citation != null) return jsonOk(res, { ok: true, path: await saveAnswerWithSource(ctx, runtime, body) });
     const fromSession = (body?.kind === 'answer' || body?.kind === 'session')
       && typeof body?.sessionId === 'string' && body.sessionId !== '';
     const note = fromSession
@@ -2837,7 +5103,12 @@ async function handleDelete(ctx, req, res, runtime) {
       res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
       return res.end(payload);
     }
-    await withFileLock(realFile, () => rm(realFile, { recursive: true, force: false })); // v1.0.129
+    let deleted;
+    try {
+      deleted = await withWikiLock(() => deleteWithHistory(runtime, file, true, (canonical, verify) => {
+        return verify().then(() => rm(canonical, { recursive: true, force: false }));
+      }, { file: realFile, info }));
+    } catch (error) { return fail(res, historyStatus(error), historyErrorText(error)); }
     invalidateWikiIndex();
     await orderRemove(dirname(realFile), basename(realFile));
     try {
@@ -2845,7 +5116,7 @@ async function handleDelete(ctx, req, res, runtime) {
       runtime.state.recent = runtime.state.recent.filter((e) => e.path !== realFile && !e.path.startsWith(`${realFile}/`));
       if (runtime.state.recent.length !== before) runtime.persistRecent();
     } catch { /* runtime optional in tests */ }
-    const okPayload = JSON.stringify({ ok: true, files: counts.files, dirs: counts.dirs });
+    const okPayload = JSON.stringify({ ok: true, files: counts.files, dirs: counts.dirs, ...(deleted.history ? { history: deleted.history } : {}) });
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
     return res.end(okPayload);
   }
@@ -2865,27 +5136,40 @@ async function handleDelete(ctx, req, res, runtime) {
     if (!shown) return fail(res, 403, 'only notes, images inside an assets folder or folders can be deleted here');
     if (!info.isFile() || info.isSymbolicLink()) return fail(res, 403, 'not a regular file');
     // Under the file's lock like a note's unlink: a save in flight of an editable file must not land behind it
-    const gone = await withFileLock(file, () => trashFileDetailed(file));
+    let deleted;
+    try {
+      deleted = await withFileLock(file, () => deleteWithHistory(runtime, file, false, (canonical, verify) => trashFileDetailed(canonical, verify), { file: realFile, info }));
+    } catch (error) { return fail(res, historyStatus(error), historyErrorText(error)); }
+    const gone = deleted.value;
     // A move that failed is REPORTED and the file stays — it was promised as recoverable, so it is never unlinked in its place
     if (!gone.ok) return fail(res, 500, `cannot delete ${basename(file)}: ${gone.error?.code ?? gone.error?.message ?? 'it did not leave its folder'}`);
     runtime?.clearDirty?.(file); // a textual file carries a draft mark like a note
     invalidateWikiIndex(); // no embed / backlink answer from an index that still has it
-    await orderRemove(dirname(file), basename(file));
+    await orderRemove(dirname(deleted.file), basename(deleted.file));
     // drop it from the host-side recent list (/doc command) when present — an image opened from the tree is a recent document too
     try {
       const before = runtime.state.recent.length;
       runtime.state.recent = runtime.state.recent.filter((e) => e.path !== file);
       if (runtime.state.recent.length !== before) runtime.persistRecent();
     } catch { /* runtime optional in tests */ }
-    const shownPayload = JSON.stringify({ ok: true, trashed: gone.trashed });
+    const shownPayload = JSON.stringify({ ok: true, trashed: gone.trashed, ...(deleted.history ? { history: deleted.history } : {}) });
     res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
     return res.end(shownPayload);
   }
   if (!info.isFile() || info.isSymbolicLink()) return fail(res, 403, 'not a regular file');
-  const content = await withFileLock(file, async () => { const c = await readFile(file, 'utf8').catch(() => ''); await unlink(file); return c; }); // v1.0.129: read and delete under the file's lock — a save in flight resurrected the deleted note
+  let deleted;
+  try {
+    deleted = await withFileLock(file, () => deleteWithHistory(runtime, file, false, async (canonical, verify, archived) => {
+      const content = archived?.toString('utf8') ?? await readFile(canonical, 'utf8').catch(() => '');
+      await verify();
+      await unlink(canonical);
+      return content;
+    }, { file: realFile, info }));
+  } catch (error) { return fail(res, historyStatus(error), historyErrorText(error)); }
+  const content = deleted.value;
   runtime?.clearDirty?.(file); // v1.0.104: the note is gone, so is its draft mark
   invalidateWikiIndex(); // v1.0.105: no backlink / embed answers from an index that still has it
-  await orderRemove(dirname(file), basename(file));
+  await orderRemove(dirname(deleted.file), basename(deleted.file));
   // orphan cleanup (confirmed 2026-11-20): assets referenced ONLY by the
   // deleted note leave the tree — macOS Trash, direct delete elsewhere
   let cleaned = 0;
@@ -2893,19 +5177,33 @@ async function handleDelete(ctx, req, res, runtime) {
   try {
     // v2.0.2: WHICH images may leave is what it was — those of the note's own assets/ folder, linked as
     // assets/<name> — but "does anybody else use it" is now answered over the WHOLE library (scanNotes /
-    // markReferencedBy). It used to be the notes of the same folder only, so a note that had moved away —
+    // trackReferences). It used to be the notes of the same folder only, so a note that had moved away —
     // linking this image as ../folder/assets/x.png — could not protect it: the image was trashed under it
     // and its link went 404. Better to keep one image too many: a scan that did not see every note answers
     // "not sure", and nothing is cleaned.
     const wanted = [];
-    for (const name of collectAssetRefs(content)) {
-      const img = join(dirname(file), 'assets', name);
-      const info = await lstat(img).catch(() => null);
-      if (info?.isFile()) wanted.push({ img, ...wantedOf(img) });
+    const assets = join(dirname(deleted.file), 'assets');
+    const assetsKey = await dirIdentity(assets);
+    if (assetsKey && await directHistoryDir(assets)) {
+      for (const name of collectAssetRefs(content)) {
+        const img = join(assets, name);
+        const info = await lstat(img).catch(() => null);
+        if (info?.isFile()) wanted.push({ img, fileKey: wikiFileKey(info), ...wantedOf(img) });
+      }
     }
     if (wanted.length > 0) {
-      scan = await scanNotes(root, { visit: (p, note) => !markReferencedBy(wanted, note) });
-      if (scan.complete) for (const w of wanted) { if (!w.referenced && await trashFile(w.img)) cleaned += 1; }
+      const stillUnreferenced = trackReferences(wanted);
+      scan = await scanNotes(root, { visit: (p, note) => !stillUnreferenced(note) });
+      if (scan.complete) for (const w of wanted) {
+        if (w.referenced) continue;
+        const gone = await trashFileDetailed(w.img, async () => {
+          const info = await historyStat(w.img);
+          if (!info?.isFile() || wikiFileKey(info) !== w.fileKey || !await directHistoryDir(assets) || await dirIdentity(assets) !== assetsKey) {
+            throw noteError(409, '附件已改变');
+          }
+        });
+        if (gone.ok) cleaned += 1;
+      }
     }
   } catch { /* best effort */ }
   // drop it from the host-side recent list (/doc command) when present
@@ -2914,7 +5212,7 @@ async function handleDelete(ctx, req, res, runtime) {
     runtime.state.recent = runtime.state.recent.filter((e) => e.path !== file);
     if (runtime.state.recent.length !== before) runtime.persistRecent();
   } catch { /* runtime optional in tests */ }
-  const payload = JSON.stringify({ ok: true, cleaned, ...(scan && process.env.DOC_READER_SCAN_STATS ? { scan: { complete: scan.complete, notes: scan.notes, bytes: scan.bytes } } : {}) }); // DOC_READER_SCAN_STATS: a test seam, the suite reads what the scan read
+  const payload = JSON.stringify({ ok: true, cleaned, ...(deleted.history ? { history: deleted.history } : {}), ...(scan && process.env.DOC_READER_SCAN_STATS ? { scan: { complete: scan.complete, notes: scan.notes, bytes: scan.bytes } } : {}) }); // DOC_READER_SCAN_STATS: a test seam, the suite reads what the scan read
   res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
   res.end(payload);
 }
@@ -2948,7 +5246,7 @@ function collectAssetRefs(content) {
 // note's own folder for a note outside it (there is no library to ask there — the scope it always had).
 //
 // The question is only ever asked whether to KEEP an image, and the answer is ONE rule, conservative by
-// construction (markReferencedBy): the image's FILE NAME appears anywhere in a note's text — the note
+// construction (trackReferences): the image's FILE NAME appears anywhere in a note's text — the note
 // decoded the lossy way, stripped of all whitespace, line breaks included, folded in case and Unicode
 // form. Whatever way a reference is written it has to spell the name out somewhere, and one reference too
 // many only keeps one image too many.
@@ -3134,21 +5432,78 @@ function wantedOf(file) {
  *  encoding (fifth review: `&fjlig;` in a GBK page spelled an ASCII name) — and a percent run that decoded
  *  outside ASCII is a doubt for a name outside ASCII only:
  *  it may be that name in another encoding. A note that cannot be read may reference anything: everything is marked.
- *  Returns false once all of them are marked — the scan has nothing more to learn and stops. */
-function markReferencedBy(wanted, note) {
-  const text = typeof note?.text === 'string' ? note.text : null;
-  const raw = typeof note?.latin1 === 'string' ? note.latin1 : null;
-  if (text === null && raw === null) { for (const w of wanted) w.referenced = true; return false; }
-  const read = lossyReading(text ?? raw);
-  let open = false;
-  for (const w of wanted) {
+ *  The returned visitor answers false once all of them are marked, so the scan can stop. */
+function trackReferences(wanted) {
+  let remaining = wanted.filter(w => !w.referenced).length;
+  const mark = (w) => {
     if (!w.referenced) {
-      const doubt = text !== null ? read.uncertain || (read.foreign && !w.ascii) : !w.ascii || read.entityUnknown; // bytes of an unknown encoding: no ASCII name hides behind a leftover (a trail byte can pose as a backslash), but behind an entity nobody decodes one can
-      if (doubt || read.text.includes(w.name)) w.referenced = true;
+      w.referenced = true;
+      remaining -= 1;
     }
-    if (!w.referenced) open = true;
+    return remaining === 0;
+  };
+  // With many names, a trie with failure links (Aho–Corasick) finds every
+  // substring in one pass through each normalized note.
+  const find = wanted.length <= 8 ? text => {
+    for (const w of wanted) if (!w.referenced && text.includes(w.name)) mark(w);
+  } : assetNameMatcher(wanted, mark);
+  return (note) => {
+    const text = typeof note?.text === 'string' ? note.text : null;
+    const raw = typeof note?.latin1 === 'string' ? note.latin1 : null;
+    if (text === null && raw === null) {
+      for (const w of wanted) mark(w);
+      return false;
+    }
+    const read = lossyReading(text ?? raw);
+    if (text !== null ? read.uncertain : read.entityUnknown) {
+      for (const w of wanted) mark(w);
+      return false;
+    }
+    if (text === null || read.foreign) {
+      for (const w of wanted) if (!w.ascii) mark(w);
+    }
+    if (remaining) find(read.text);
+    return remaining > 0;
+  };
+}
+
+function assetNameMatcher(wanted, mark) {
+  const node = () => ({ edges: new Map(), matches: [], fail: null, output: null });
+  const root = node();
+  for (const w of wanted) {
+    if (!w.name) { mark(w); continue; }
+    let at = root;
+    for (let i = 0; i < w.name.length; i++) {
+      const code = w.name.charCodeAt(i);
+      if (!at.edges.has(code)) at.edges.set(code, node());
+      at = at.edges.get(code);
+    }
+    at.matches.push(w);
   }
-  return open;
+  const queue = [...root.edges.values()];
+  for (const child of queue) child.fail = root;
+  for (let i = 0; i < queue.length; i++) {
+    const at = queue[i];
+    for (const [code, child] of at.edges) {
+      let back = at.fail;
+      while (back !== root && !back.edges.has(code)) back = back.fail;
+      child.fail = back.edges.get(code) ?? root;
+      child.output = child.fail.matches.length ? child.fail : child.fail.output;
+      queue.push(child);
+    }
+  }
+  return (text) => {
+    let at = root;
+    for (let i = 0; i < text.length; i++) {
+      const code = text.charCodeAt(i);
+      while (at !== root && !at.edges.has(code)) at = at.fail;
+      at = at.edges.get(code) ?? root;
+      for (const w of at.matches) if (mark(w)) return;
+      for (let out = at.output; out; out = out.output) {
+        for (const w of out.matches) if (mark(w)) return;
+      }
+    }
+  };
 }
 
 /** The bytes of a note as readUtf8Note decodes them: strict UTF-8 (a BOM kept as U+FEFF), `false` when the
@@ -3160,12 +5515,12 @@ function decodeUtf8Note(buf) {
 /** Reads every text note under `dir` — or, with `recursive` false, in `dir` itself — one at a time and
  *  hands each to `visit(path, note)` — `{ text, latin1 }`: the UTF-8 text, or, for a file that is not
  *  UTF-8, its bytes read one byte a character (`latin1`; a UTF-16 NUL dropped), both null when it cannot be
- *  read (markReferencedBy reads it). A UTF-16 file without a BOM passes as UTF-8 (a NUL is valid): a text
+ *  read (trackReferences reads it). A UTF-16 file without a BOM passes as UTF-8 (a NUL is valid): a text
  *  that holds a NUL takes the byte road too. The notes are not kept: one is in memory at a time, and
  *  `visit` returning true ends the scan — in a subfolder as well — when nothing more is to be learned.
  *  `exclude` is the note the question is asked FOR (the one being moved): it is excluded by its exact
- *  path, and only on a volume that ignores case (darwin, win32) by the folded key as well — on a
- *  case-sensitive one `next/a.md` is another note than the moved `next/A.md`.
+ *  path or a folded alias that resolves to the same path. On a case-sensitive
+ *  volume `next/a.md` and `next/A.md` are distinct notes.
  *  `complete` is false when a bound stopped the scan (depth, count, the bytes read), when a folder could
  *  not be listed or a file looked at. Symbolic links, the plugin's own .dsh-order.json and everything that
  *  is not a regular file are skipped — hidden entries are read — and a file is looked at (its size)
@@ -3173,7 +5528,8 @@ function decodeUtf8Note(buf) {
 async function scanNotes(dir, { recursive = true, exclude = null, visit }) {
   const { readdir: rd, readFile: rbf, stat: st } = await import('node:fs/promises');
   const limits = refScanLimits();
-  const foldKey = exclude !== null && (process.platform === 'darwin' || process.platform === 'win32') ? pathKey(exclude) : null;
+  const foldKey = exclude === null ? null : pathKey(exclude);
+  const excluded = exclude && await realpath(exclude).catch(() => null);
   let complete = true;
   let settled = false; // the visit ended the scan: nothing more to learn
   let count = 0;
@@ -3193,7 +5549,7 @@ async function scanNotes(dir, { recursive = true, exclude = null, visit }) {
       const info = await st(p).catch(() => null);
       if (!info) { complete = false; return; } // it cannot be looked at (a folder that may be listed but not entered): not sure
       if (!info.isFile()) continue; // a FIFO, a socket, a device is never opened
-      if (exclude !== null && (p === exclude || (foldKey !== null && pathKey(p) === foldKey))) continue;
+      if (p === exclude || (excluded && pathKey(p) === foldKey && await realpath(p).catch(() => null) === excluded)) continue;
       if (count >= limits.notes) { complete = false; return; }
       count += 1;
       if (bytes + info.size > limits.bytes) { complete = false; return; } // too big for what is left: not read at all
@@ -3215,7 +5571,7 @@ async function scanNotes(dir, { recursive = true, exclude = null, visit }) {
  *  { ok, trashed, error } — ok says whether the file left the notes tree,
  *  trashed whether it can still be recovered (the OS trash; macOS only), and
  *  error is what a failed move or unlink threw (v2.0.1: /delete reports it). */
-async function trashFileDetailed(file) {
+async function trashFileDetailed(file, verify) {
   const { rename, unlink } = await import('node:fs/promises');
   try {
     if (process.platform === 'darwin') {
@@ -3225,12 +5581,15 @@ async function trashFileDetailed(file) {
         const m = /^(.*)(\.[^.]+)$/.exec(basename(file));
         dest = join(trashDir, `${m?.[1] ?? basename(file)}-${Date.now()}${m?.[2] ?? ''}`);
       }
+      await verify?.();
       await rename(file, dest);
       return { ok: true, trashed: true, error: null };
     }
+    await verify?.();
     await unlink(file);
     return { ok: true, trashed: false, error: null };
   } catch (error) {
+    if (Number.isInteger(error?.status)) throw error;
     return { ok: false, trashed: false, error };
   }
 }
@@ -3270,13 +5629,10 @@ const UNWRITABLE_DEST = /[&#?<>`\\\u0000-\u001f\u007f]/u;
 // fences, front matter, bracket counts, a whole-note precheck) each left a construct that was rewritten
 // wrongly: deciding what a line IS does not converge, and this plugin never needed it to.
 
-/** The destinations as written in a note, for the ASSET links of a move. In angle brackets: the whole inner path,
- *  spaces included. Bare: no whole link is matched — `[x](<outer![x](assets/chart.png)>)` used to be swallowed as one
- *  destination, and the inner link stayed as it was where v1.0.35's replaceAssetRef re-pointed both (sixth review).
- *  What is looked for instead is a path fragment — `[^\s()]*assets/[^\s()/]+`, e.g. `assets/chart.png` or
- *  `../unit/assets/chart.png` — which then has to stand as `](fragment)` in the text. */
+/** Scan angle destinations and bare asset fragments separately. An angle
+ *  destination can enclose a bare link such as `[x](<outer![x](assets/chart.png)>)`. */
 const ANGLE_DEST = /\]\(<([^<>\n]*)>\)/gu;
-const ASSET_FRAGMENT = /[^\s()]*assets\/[^\s()/]+/gu;
+const BARE_ASSET_DEST = /\]\(([^()\s]+)\)/gu;
 /** Every destination as written, for the links INTO a moved folder (not only assets/ images). */
 const ANY_DEST = /\]\((<[^<>\n]*>|[^)\s]+)\)/gu;
 
@@ -3306,7 +5662,7 @@ function inCodeBlock(line, blank, state) {
 
 /** The link rewriting of a move, in two steps — a LITERAL string replacement, the way v1.0.35's replaceAssetRef did
  *  it for the shared images of a folder. No line is read as code, a quote, a comment or a title.
- *  1. Candidates: every destination written in `content` (ANGLE_DEST / ASSET_FRAGMENT for the asset links of a move,
+ *  1. Candidates: every destination written in `content` (ANGLE_DEST / BARE_ASSET_DEST for the asset links of a move,
  *     ANY_DEST for the links into a moved folder) goes to `map(destination, { angled })`, once per distinct one.
  *  2. Replacement: for each one `map` answers with a new spelling, EVERY occurrence of the exact text `](old)`
  *     (`](<old>)` in the angle form) in the whole note becomes `](new)` — at one pass, so an occurrence is visited once
@@ -3314,22 +5670,46 @@ function inCodeBlock(line, blank, state) {
  *     left the link inside `[x](<outer![x](assets/chart.png)>)` as it was). */
 async function rewriteLinkDestinations(content, map, { assetLinks = true } = {}) {
   if (typeof content !== 'string' || !content.includes('](')) return content;
-  const olds = new Map(); // a destination as framed in the text (`dest` or `<dest>`) → angled?
+  const olds = new Map(); // destination with any angle brackets → whether it is angled
+  const occurrences = [];
   if (assetLinks) {
-    for (const m of content.matchAll(ANGLE_DEST)) olds.set(`<${m[1]}>`, true);
-    for (const m of content.matchAll(ASSET_FRAGMENT)) { const framed = m[0]; if (!olds.has(framed) && content.includes(`](${framed})`)) olds.set(framed, false); }
+    for (const m of content.matchAll(ANGLE_DEST)) {
+      const framed = `<${m[1]}>`;
+      olds.set(framed, true);
+      occurrences.push({ framed, at: m.index, length: m[0].length });
+    }
+    for (const m of content.matchAll(BARE_ASSET_DEST)) {
+      const framed = m[1];
+      const slash = framed.lastIndexOf('/');
+      if (slash < 6 || slash === framed.length - 1 || framed.slice(slash - 6, slash) !== 'assets' || olds.get(framed)) continue;
+      olds.set(framed, false);
+      occurrences.push({ framed, at: m.index, length: m[0].length });
+    }
   } else {
-    for (const m of content.matchAll(ANY_DEST)) { const framed = m[1]; const angled = framed.length > 1 && framed.startsWith('<') && framed.endsWith('>'); olds.set(framed, angled); }
+    for (const m of content.matchAll(ANY_DEST)) {
+      const framed = m[1];
+      olds.set(framed, framed.length > 1 && framed.startsWith('<') && framed.endsWith('>'));
+    }
   }
-  const swaps = new Map(); // the exact text `](old)` → what replaces it, wherever it stands
+  const swaps = new Map();
   for (const [framed, angled] of olds) {
     const dest = angled ? framed.slice(1, -1) : framed;
     const next = await map(dest, { angled });
-    if (typeof next === 'string' && next !== dest) swaps.set(`](${framed})`, `](${next})`);
+    if (typeof next === 'string' && next !== dest) swaps.set(framed, `](${next})`);
   }
   if (swaps.size === 0) return content;
-  const pattern = [...swaps.keys()].sort((a, b) => b.length - a.length).map((text) => text.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')).join('|'); // the longest first; one pass
-  return content.replace(new RegExp(pattern, 'gu'), (whole) => swaps.get(whole));
+  if (!assetLinks) {
+    const pattern = [...swaps.keys()].sort((a, b) => b.length - a.length).map(framed => `](${framed})`.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&')).join('|');
+    return content.replace(new RegExp(pattern, 'gu'), whole => swaps.get(whole.slice(2, -1)));
+  }
+  const pieces = [];
+  let cursor = 0;
+  for (const { framed, at, length } of occurrences.sort((a, b) => a.at - b.at || b.length - a.length)) {
+    if (at < cursor || !swaps.has(framed)) continue;
+    pieces.push(content.slice(cursor, at), swaps.get(framed));
+    cursor = at + length;
+  }
+  return pieces.join('') + content.slice(cursor);
 }
 
 /** What a move re-points (v2.0.2, third review): a relative link to an image directly inside a folder
@@ -3383,12 +5763,183 @@ async function repointAssetImages(content, fromDir, toDir, root, { moving = null
   });
 }
 
+/** Read the exact bytes that the rewrite is based on. Use the resolved
+ * parent but reject symlink leaves and changes to the original spelling. */
+async function readRewriteNote(file, limit = MAX_TEXT_BYTES) {
+  const parent = await realpath(dirname(file));
+  const diskFile = join(parent, basename(file));
+  const parentKey = await dirIdentity(parent);
+  const before = await readHistoryFile(diskFile, limit);
+  if (!before) throw noteError(404, 'file not found');
+  const text = decodeUtf8Note(before.data);
+  if (typeof text !== 'string') return null;
+  const verify = async () => {
+    const [alias, latest, key] = await Promise.all([realpath(dirname(file)).catch(() => null), moveStat(diskFile), dirIdentity(parent)]);
+    if (alias !== parent || key !== parentKey || !latest?.isFile() || wikiFileKey(latest) !== wikiFileKey(before.info)) {
+      throw noteError(409, 'file changed on disk — reopen it first');
+    }
+  };
+  return {
+    file, diskFile, text, verify,
+    entry(next) {
+      return {
+        file, raw: before.data,
+        write: (historyVerify, canonical = diskFile) => {
+          if (canonical !== diskFile) throw noteError(409, 'file changed during move');
+          return writeFileAtomic(canonical, next, before.info.mode, async () => {
+            await historyVerify?.();
+            await verify();
+          });
+        },
+      };
+    },
+  };
+}
+
+function rewriteFailure(file, error) {
+  const status = error?.status ?? historyStatus(error);
+  const code = error?.code ?? ({ 403: 'permission', 404: 'missing', 409: 'changed', 503: 'busy', 507: 'no-space' }[status] ?? 'history');
+  return { path: file, code, status };
+}
+
+function hasRewriteHistory(runtime, vault, file) {
+  return historyIsNote(file) && ((vault && historyRel(vault, file)) || wikiLibraryRel(notesRootOf(runtime?.config?.get?.()).dir, file));
+}
+
+/** Outside-library text and plain text use the existing, recoverable legacy
+ * backup format. Scope the name to the parent so two same-name notes neither
+ * collide nor prune one another's backups. */
+async function backupLegacyRewrite(file, raw) {
+  const appData = pluginDataDir();
+  await mkdir(appData, { recursive: true, mode: 0o700 });
+  const base = await realpath(appData);
+  const root = join(base, 'backups');
+  const folder = join(root, localDay());
+  for (const dir of [root, folder]) {
+    await mkdir(dir, { mode: 0o700 }).catch(error => { if (error?.code !== 'EEXIST') throw error; });
+    if (!await directHistoryDir(dir)) throw noteError(409, '历史版本目录已改变');
+  }
+  const key = await dirIdentity(folder);
+  const checkFolder = async () => {
+    if (!await directHistoryDir(folder) || !key || await dirIdentity(folder) !== key) throw noteError(409, '历史版本目录已改变');
+  };
+  const prefix = historyHash(file).slice(0, 16);
+  const ext = extensionOf(file);
+  const supported = ['.md', '.markdown', '.txt'].includes(ext);
+  const stem = (supported ? basename(file).slice(0, -ext.length) : basename(file)).replace(/[\\\u0000-\u001f\u007f]/gu, '_');
+  let safeStem = '';
+  for (const ch of stem) {
+    if (Buffer.byteLength(safeStem + ch, 'utf8') > 140) break;
+    safeStem += ch;
+  }
+  const backupName = `${prefix}-${safeStem}${supported ? ext : '.txt'}`;
+  const sequence = `0${String(randomBytes(5).readUIntBE(0, 5)).padStart(14, '0')}`;
+  const target = join(folder, `${Date.now()}-${sequence}-${backupName}`);
+  await writeFileAtomic(target, raw, 0o600, checkFolder, { exclusive: true });
+  // Flush the published directory entry as well as the body before permitting
+  // a live file to be replaced.
+  if (process.platform !== 'win32') {
+    const handle = await openFile(folder, fsConstants.O_RDONLY | (fsConstants.O_DIRECTORY ?? 0) | (fsConstants.O_NOFOLLOW ?? 0));
+    try { await handle.sync(); } finally { await handle.close(); }
+  }
+  await checkFolder();
+  const rewriteBackup = /^\d{13}-0\d{14}-([a-f0-9]{16}-.+)$/u;
+  const names = await readdir(folder).catch(() => []);
+  const sameNote = names.filter(name => name !== basename(target) && rewriteBackup.exec(name)?.[1] === backupName).sort().reverse();
+  for (const name of sameNote.slice(NOTE_BACKUP_PER_NOTE - 1)) await unlink(join(folder, name)).catch(() => {});
+  const cutoff = localDay(new Date(Date.now() - NOTE_BACKUP_DAYS * 86_400_000));
+  for (const day of await readdir(root).catch(() => [])) {
+    if (!HISTORY_DAY_NAME.test(day) || day >= cutoff) continue;
+    const previous = join(root, day);
+    if (!await directHistoryDir(previous).catch(() => false)) continue;
+    for (const name of await readdir(previous).catch(() => [])) {
+      if (rewriteBackup.test(name)) await unlink(join(previous, name)).catch(() => {});
+    }
+  }
+}
+
+async function commitLinkRewrites(runtime, root, prepared, protectedIds) {
+  const results = prepared.map(() => ({}));
+  if (!prepared.length) return results;
+  const verifyRoot = () => {
+    if (wikiRootOf(runtime) !== root) throw noteError(409, '笔记库已改变，请重试改写');
+  };
+  try {
+    verifyRoot();
+    const vault = await historyVault(runtime);
+    const archived = [];
+    for (const [i, { note, next }] of prepared.entries()) {
+      const entry = note.entry(next);
+      const write = (historyVerify, canonical) => entry.write(async () => {
+        verifyRoot();
+        await historyVerify?.();
+      }, canonical);
+      if (hasRewriteHistory(runtime, vault, note.diskFile) || hasRewriteHistory(runtime, vault, entry.file)) {
+        archived.push({ i, entry: { ...entry, write } });
+      } else {
+        try {
+          await guardedTextWrite(entry.file, entry.raw, async (verify, canonical) => {
+            verifyRoot();
+            if (canonical !== note.diskFile) throw noteError(409, 'file changed during move');
+            await backupLegacyRewrite(canonical, entry.raw);
+            await write(verify, canonical);
+          }, runtime);
+        } catch (error) {
+          results[i].error = error;
+        }
+      }
+    }
+    if (archived.length) {
+      try {
+        const written = await writeRewritesWithHistory(runtime, archived.map(item => item.entry), protectedIds);
+        for (let i = 0; i < written.length; i++) results[archived[i].i] = written[i];
+      } catch (error) {
+        for (const { i } of archived) results[i].error = error;
+      }
+    }
+  } catch (error) {
+    for (const entry of results) entry.error ??= error;
+  }
+  return results;
+}
+
+/** Collect an image at the new path without removing the old entry until the
+ * note's rewrite succeeds. This also keeps the old image if writing the
+ * snapshot or the note fails after the destination name was reserved. */
+async function stageMovedAsset(wanted, destDir) {
+  const dir = join(await realpath(destDir), 'assets');
+  await mkdir(dir).catch(error => { if (error?.code !== 'EEXIST') throw error; });
+  if (!await directHistoryDir(dir)) return null;
+  const base = basename(wanted.img);
+  const ext = extname(base);
+  const stem = base.slice(0, base.length - ext.length);
+  const now = Date.now();
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const name = attempt === 0 ? base : `${stem}-${now + attempt - 1}${ext}`;
+    if (UNWRITABLE_DEST.test(name) && name !== base) return null;
+    const dest = join(dir, name);
+    try { await link(wanted.img, dest); }
+    catch (error) { if (error?.code === 'EEXIST') continue; return null; }
+    const [source, info] = await Promise.all([moveStat(wanted.img), moveStat(dest)]);
+    if (info?.isFile() && sameMoveEntry(wanted.info, info) && sameMoveEntry(source, info)) return { name, dest, from: wanted.img, info };
+    return null;
+  }
+  return null;
+}
+
+async function finishMovedAsset(entry, committed) {
+  const keep = committed ? entry.dest : entry.from;
+  const remove = committed ? entry.from : entry.dest;
+  const [current, other] = await Promise.all([moveStat(keep), moveStat(remove)]);
+  if (sameMoveEntry(current, entry.info) && sameMoveEntry(other, entry.info)) await unlink(remove);
+}
+
 /** A1 (confirmed 2026-11-20): a moved NOTE takes its exclusively-referenced
  *  assets/ images along; images still referenced by other notes stay put and
  *  the moved note's references are rewritten to reach back. Broken refs are
  *  left untouched.
  *  v2.0.2: "exclusively" is judged over the WHOLE library (scanNotes +
- *  markReferencedBy). It was the note's own folder, so an image a note
+ *  trackReferences). It was the note's own folder, so an image a note
  *  elsewhere links as ../folder/assets/x.png moved away with its note and
  *  that link broke. A scan that is not sure (bounds, a folder that cannot be
  *  listed) leaves the image in place. A note OUTSIDE the notes root has no
@@ -3398,48 +5949,68 @@ async function repointAssetImages(content, fromDir, toDir, root, { moving = null
  *  assets/ images are re-pointed from the new place (repointAssetImages): only
  *  `assets/<name>` links were known, so the `../…` link an earlier move wrote
  *  stayed as it was at the next move and pointed nowhere. */
-async function moveNoteAssetsAndRewrite(runtime, src, target) {
+async function moveNoteAssetsAndRewrite(runtime, src, target, failed, protectedIds) {
   const srcDir = dirname(src);
   const destDir = dirname(target);
-  if (srcDir === destDir) return; // plain rename: relative refs stay valid
-  const { mkdir: mk, rename: rn } = await import('node:fs/promises');
-  let content;
-  try { content = await readUtf8Note(target); } catch { return; }
-  if (typeof content !== 'string') return; // v1.0.129: not readable or not UTF-8 — left byte for byte (it used to be read leniently and written back as mojibake, with no backup)
-  let root = null;
-  try { root = notesRootOf(runtime?.config.get()).dir; } catch { root = null; }
-  const inRoot = (pth) => typeof root === 'string' && (pth === root || pth.startsWith(`${root}/`));
-  // the images of the note's own assets/ folder that exist where the note links them
-  const wanted = [];
-  for (const name of collectAssetRefs(content)) {
-    const imgSrc = join(srcDir, 'assets', name);
-    const info = await lstat(imgSrc).catch(() => null);
-    if (info?.isFile()) wanted.push({ img: imgSrc, ...wantedOf(imgSrc) });
-  }
-  // who else references them: the whole library for a note inside it, the note's own folder for one outside
-  const scan = wanted.length > 0
-    ? await scanNotes(inRoot(src) ? root : srcDir, { recursive: inRoot(src), exclude: target, visit: (p, note) => !markReferencedBy(wanted, note) }).catch(() => ({ complete: false }))
-    : null;
-  const followed = new Map(); // an image that now sits in the new folder's assets/, by the path it lay at → the link that names it there
-  const followedFolded = FOLDED_KEYS ? new Map() : null; // …and by the folded key, where the volume ignores case
-  for (const w of wanted) {
-    if (!scan.complete || w.referenced) continue; // shared — or not surely exclusive: it stays where it is
-    try {
-      await mk(join(destDir, 'assets'), { recursive: true });
-      let imgDest = join(destDir, 'assets', basename(w.img));
-      if (await lstat(imgDest).catch(() => null)) {
-        const m = /^(.*)(\.[^.]+)$/.exec(basename(w.img));
-        imgDest = join(destDir, 'assets', `${m?.[1] ?? basename(w.img)}-${Date.now()}${m?.[2] ?? ''}`);
+  if (srcDir === destDir || !SCAN_TEXT_EXT.has(extensionOf(target))) return;
+  try {
+    await withFileLock(target, async () => {
+      const note = await readRewriteNote(target);
+      if (!note) return; // leave non-UTF-8 notes byte for byte
+      const root = notesRootOf(runtime?.config?.get?.()).dir;
+      const inRoot = (pth) => pth === root || pth.startsWith(`${root}/`);
+      const images = new Map();
+      const assets = join(await realpath(srcDir), 'assets');
+      if (await directHistoryDir(assets).catch(() => false)) {
+        for (const name of collectAssetRefs(note.text)) {
+          const img = join(assets, name);
+          const info = await moveStat(img).catch(() => null);
+          if (!info?.isFile()) continue;
+          const key = FOLDED_KEYS ? await realpath(img).catch(() => img) : img;
+          if (images.has(key)) images.get(key).spellings.push(name);
+          else images.set(key, { img, info, spellings: [name], ...wantedOf(img) });
+        }
       }
-      await rn(w.img, imgDest);
-      followed.set(w.img, `assets/${basename(imgDest)}`);
-      followedFolded?.set(w.key, `assets/${basename(imgDest)}`);
-    } catch { /* it did not move: it stays where it is, and its link below points back to it */ }
+      const wanted = [...images.values()];
+      const stillUnreferenced = trackReferences(wanted);
+      const scan = wanted.length > 0
+        ? await scanNotes(inRoot(src) ? root : srcDir, { recursive: inRoot(src), exclude: target, visit: (p, record) => !stillUnreferenced(record) }).catch(() => ({ complete: false }))
+        : null;
+      const staged = [];
+      const followed = new Map();
+      const followedFolded = FOLDED_KEYS ? new Map() : null;
+      let committed = false;
+      try {
+        for (const w of wanted) {
+          if (!scan.complete || w.referenced) continue;
+          const image = await stageMovedAsset(w, destDir).catch(() => null);
+          if (!image) continue; // still present at the old path
+          staged.push(image);
+          const newLink = `assets/${image.name}`;
+          for (const spelling of w.spellings) {
+            const oldPath = join(srcDir, 'assets', spelling);
+            followed.set(oldPath, newLink);
+            followedFolded?.set(pathKey(oldPath), newLink);
+          }
+        }
+        const next = await repointAssetImages(note.text, srcDir, destDir, inRoot(src) && inRoot(target) ? root : null, { followed, followedFolded });
+        if (next !== note.text) {
+          const [result] = await commitLinkRewrites(runtime, root, [{ note, next }], protectedIds);
+          if (result.error) throw result.error;
+        } else if (staged.length) {
+          await note.verify();
+        }
+        committed = true;
+      } finally {
+        for (const image of staged) {
+          try { await finishMovedAsset(image, committed); }
+          catch (error) { failed.push(rewriteFailure(target, error)); }
+        }
+      }
+    });
+  } catch (error) {
+    failed.push(rewriteFailure(target, error));
   }
-  // the links are written after the images: a shared image gets the path that reaches it, a followed one its new name.
-  // No boundary when an end of the move lies outside the notes root.
-  const next = await repointAssetImages(content, srcDir, destDir, inRoot(src) && inRoot(target) ? root : null, { followed, followedFolded });
-  if (next !== content) { const info = await lstat(target).catch(() => null); await writeFileAtomic(target, next, info?.mode).catch((error) => { loggerWarn(`doc-reader: rewriting the asset links of a moved note failed (${error?.code ?? error?.message ?? error})`); }); } // v1.0.129: atomic (temp + rename), and a failure is logged — an in-place write cut short left the note truncated while /move answered 200
 }
 
 /** v2.0.2: a folder moved — the notes INSIDE it hold `../…` links out of it, and
@@ -3450,7 +6021,7 @@ async function moveNoteAssetsAndRewrite(runtime, src, target) {
  *  links to assets/ images are re-pointed from where it lies now. A file that
  *  was inside the folder moved along — its link is already right. Same bounds
  *  as the reference scan, counted per note; best effort, never blocks the move. */
-async function rewriteRefsOutOfSubtree(runtime, src, target) {
+async function rewriteRefsOutOfSubtree(runtime, src, target, failed, protectedIds) {
   let root = null;
   try { root = notesRootOf(runtime.config.get()).dir; } catch { return; }
   const inRoot = (pth) => pth === root || pth.startsWith(`${root}/`);
@@ -3469,14 +6040,10 @@ async function rewriteRefsOutOfSubtree(runtime, src, target) {
     }
   };
   await walk(target, 0);
-  for (const p of notes) {
-    let c;
-    try { c = await readUtf8Note(p); } catch { continue; }
-    if (typeof c !== 'string') continue; // v1.0.129: not UTF-8 — untouched
-    const oldDir = join(src, relative(target, dirname(p)));
-    const next = await repointAssetImages(c, oldDir, dirname(p), root, { moving: src }).catch(() => c);
-    if (next !== c) { const info = await lstat(p).catch(() => null); await writeFileAtomic(p, next, info?.mode).catch((error) => { loggerWarn(`doc-reader: rewriting the links of ${p} failed (${error?.code ?? error?.message ?? error})`); }); } // atomic, failures logged
-  }
+  await rewriteRelativeNotes(runtime, root, notes, failed, protectedIds, (file, text) => {
+    const oldDir = join(src, relative(target, dirname(file)));
+    return repointAssetImages(text, oldDir, dirname(file), root, { moving: src });
+  });
 }
 
 /** Folder move: the subtree (its assets included) relocates together, so only
@@ -3490,7 +6057,7 @@ async function rewriteRefsOutOfSubtree(runtime, src, target) {
  *  here and read from their old place by rewriteRefsOutOfSubtree. Their links
  *  are read as exact text now (no context), and the cap counts notes
  *  inside the loop — a flat folder of 2005 used to be read whole. */
-async function rewriteRefsIntoSubtree(runtime, src, target) {
+async function rewriteRefsIntoSubtree(runtime, src, target, failed, protectedIds) {
   let root = null;
   try { root = notesRootOf(runtime.config.get()).dir; } catch { return; }
   const inRoot = (pth) => pth === root || pth.startsWith(`${root}/`);
@@ -3511,23 +6078,30 @@ async function rewriteRefsIntoSubtree(runtime, src, target) {
     }
   };
   await walk(root, 0);
-  for (const p of notes) {
-    let c;
-    try { c = await readUtf8Note(p); } catch { continue; }
-    if (typeof c !== 'string') continue; // v1.0.129: not UTF-8 — untouched
-    if (!c.includes(basename(src))) continue; // cheap prefilter on the folder name
-    const dir = dirname(p);
-    const next = await rewriteLinkDestinations(c, (dest, link) => {
+  await rewriteRelativeNotes(runtime, root, notes, failed, protectedIds, (file, text) => {
+    if (!text.includes(basename(src))) return text;
+    const dir = dirname(file);
+    return rewriteLinkDestinations(text, (dest, link) => {
       if (!isRelativeRef(dest)) return null;
       const { path: pathPart, suffix } = splitLinkDest(dest);
       const resolved = normalize(join(dir, pathPart));
       if (resolved !== src && !resolved.startsWith(`${src}/`)) return null;
       const from = relative(dir, target + resolved.slice(src.length));
-      if (UNWRITABLE_DEST.test(from)) return null; // cannot be written as a destination
-      if (!link.angled && /[\s()]/u.test(from)) return null; // a bare destination is not re-spelled into the angle form
+      if (UNWRITABLE_DEST.test(from)) return null;
+      if (!link.angled && /[\s()]/u.test(from)) return null;
       return link.angled ? `<${from}${suffix}>` : `${from}${suffix}`;
-    }, { assetLinks: false }).catch(() => c); // every relative link into the folder, as v1.0.35 wrote it
-    if (next !== c) { const info = await lstat(p).catch(() => null); await writeFileAtomic(p, next, info?.mode).catch((error) => { loggerWarn(`doc-reader: rewriting the links of ${p} failed (${error?.code ?? error?.message ?? error})`); }); } // v1.0.129: atomic, failures logged
+    }, { assetLinks: false });
+  });
+}
+
+async function rewriteRelativeNotes(runtime, root, notes, failed, protectedIds, plan) {
+  const batchSize = 16; // a relative link may appear in a full-sized note
+  for (let at = 0; at < notes.length; at += batchSize) {
+    const result = await rewriteNotesBatch(runtime, root, notes.slice(at, at + batchSize), protectedIds, async note => {
+      const next = await plan(note.file, note.text);
+      return next === note.text ? null : { note, next, links: 0 };
+    });
+    failed.push(...result.failed);
   }
 }
 
@@ -3638,65 +6212,57 @@ async function handleMove(ctx, req, res, runtime) {
   const src = normalize(from);
   const dest = normalize(to);
   if (!isAbsolute(src) || !isAbsolute(dest)) return fail(res, 400, 'absolute path required');
-  const { lstat, rename } = await import('node:fs/promises'); // basename/dirname come from node:path
-  const srcInfo = await lstat(src).catch(() => null);
-  if (!srcInfo) return fail(res, 404, 'source not found');
-  if (srcInfo.isSymbolicLink()) return fail(res, 403, 'symbolic links are not movable');
-  const destInfo = await stat(dest).catch(() => null);
-  if (!destInfo) return fail(res, 404, 'target folder not found');
-  if (!destInfo.isDirectory()) return fail(res, 400, 'target must be a folder');
-  const name = basename(src);
-  const target = join(dest, name);
-  if (target === src) {
-    const noOp = JSON.stringify({ ok: true, path: src, unchanged: true });
-    res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
-    return res.end(noOp);
-  }
-  if (dest === src || dest.startsWith(`${src}/`)) return fail(res, 400, 'cannot move a folder into itself');
-  // v1.0.89: existence check and rename under one lock per destination folder — a
-  // same-named entry means NOTHING moves, and two drops racing each other cannot
-  // both slip past the check (see withMoveLock)
-  return withMoveLock(dest, async () => {
-    if (await lstat(target).catch(() => null)) return fail(res, 409, 'target exists');
-    // 3-level folder cap, enforced inside the notes root only
-    try {
-      const root = notesRootOf(runtime.config.get()).dir;
+  try {
+    const srcInfo = await moveStat(src);
+    if (!srcInfo) return fail(res, 404, 'source not found');
+    if (srcInfo.isSymbolicLink()) return fail(res, 403, 'symbolic links are not movable');
+    let destInfo;
+    try { destInfo = await stat(dest); }
+    catch (error) { if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return fail(res, 404, 'target folder not found'); throw error; }
+    if (!destInfo.isDirectory()) return fail(res, 400, 'target must be a folder');
+    const name = basename(src);
+    const target = join(dest, name);
+    if (target === src) {
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      return res.end(JSON.stringify({ ok: true, path: src, unchanged: true }));
+    }
+    if (dest === src || dest.startsWith(`${src}/`)) return fail(res, 400, 'cannot move a folder into itself');
+    const directory = srcInfo.isDirectory();
+    return await withMoveLock(dest, async () => {
+      if (await moveStat(target)) return fail(res, 409, 'target exists');
+      // The three-level folder cap applies inside the configured notes root.
+      const root = notesRootOf(runtime?.config?.get?.()).dir;
       const inRoot = (pth) => pth === root || pth.startsWith(`${root}/`);
-      if (inRoot(src) && inRoot(dest) && srcInfo.isDirectory()) {
-        const depth = (pth) => (pth === root ? 0 : pth.slice(root.length).split('/').filter(Boolean).length);
-        if (depth(dest) >= 3) return fail(res, 400, 'folders support at most 3 levels');
+      if (directory && inRoot(src) && inRoot(dest) && dest.slice(root.length).split('/').filter(Boolean).length >= 3) {
+        return fail(res, 400, 'folders support at most 3 levels');
       }
-    } catch { /* runtime/config optional: cap is best-effort outside the root */ }
-    // v1.0.104: the move and the link propagation that follows it run as one, under the propagation lock (see /rename)
-    const moved = await withWikiLock(async () => {
-      try {
-        await withFileLock(src, () => rename(src, target)); // v1.0.129: under the file's lock — a save landing during the move recreated the old path with the saved text while the new one kept the old
-      } catch (error) {
-        if (error?.code === 'EXDEV') return 'cross-disk'; // v1.0.104: an opaque 500 before
-        throw error;
-      }
-      invalidateWikiIndex(); // a move can change both membership and the order of a bounded walk
-      await runtime?.rekeyDirty?.(src, target); // v1.0.104
-      await orderRemove(dirname(src), name);
-      await orderInsert(dest, name, index);
-      if (!srcInfo.isDirectory()) runtime?.touchWatch(target); // moved file: watcher keyed to the new path
-      // v1.0.35 A1: take exclusively-referenced images along / rewrite references
-      // pointing into a moved folder. Best effort — never blocks the move itself.
-      if (srcInfo.isFile()) await moveNoteAssetsAndRewrite(runtime, src, target).catch(() => {});
-      else {
-        await rewriteRefsIntoSubtree(runtime, src, target).catch(() => {});
-        await rewriteRefsOutOfSubtree(runtime, src, target).catch(() => {}); // v2.0.2: then the notes inside the folder — their ../ links out of it
-      }
-      // v1.0.102: wikilinks to a moved note — or to the notes of a moved folder — follow it
-      if (srcInfo.isFile()) return propagateWikiRenames(runtime, [{ from: src, to: target }], { locked: true }).catch(() => null);
-      return mdNotesUnder(target).then((notes) => propagateWikiRenames(runtime, notes.map((p) => ({ from: join(src, p.slice(target.length + 1)), to: p })), { locked: true })).catch(() => null);
+      const { history, wiki } = await withWikiLock(async () => {
+        const before = await captureWikiBeforeMove(runtime, src, target, directory);
+        const { history } = await withFileLock(src, () => relocateWithHistory(runtime, src, target, directory));
+        invalidateWikiIndex();
+        await runtime?.rekeyDirty?.(src, target);
+        await orderRemove(dirname(src), name);
+        await orderInsert(dest, name, index);
+        if (!directory) runtime?.touchWatch(target);
+        const protectedIds = new Set();
+        const relativeFailures = [];
+        if (srcInfo.isFile()) {
+          await moveNoteAssetsAndRewrite(runtime, src, target, relativeFailures, protectedIds);
+        } else {
+          await rewriteRefsIntoSubtree(runtime, src, target, relativeFailures, protectedIds);
+          await rewriteRefsOutOfSubtree(runtime, src, target, relativeFailures, protectedIds);
+        }
+        const wiki = await propagateWikiRenames(runtime, before, src, target, directory, protectedIds);
+        if (relativeFailures.length) wiki.failed = [...relativeFailures, ...(wiki.failed ?? [])];
+        return { history, wiki };
+      });
+      const payload = JSON.stringify({ ok: true, path: target, ...(history ? { history } : {}), ...(wiki.links || wiki.failed?.length || wiki.skipped ? { wiki } : {}) });
+      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+      return res.end(payload);
     });
-    if (moved === 'cross-disk') return fail(res, 400, 'cannot move across disks — copy it in the Finder instead');
-    const moveWiki = moved && typeof moved === 'object' ? moved : null;
-    const payload = JSON.stringify({ ok: true, path: target, ...(moveWiki && (moveWiki.links || moveWiki.failed?.length || moveWiki.skipped) ? { wiki: moveWiki } : {}) });
-    res.writeHead(200, { 'content-type': 'application/json; charset=utf8' });
-    res.end(payload);
-  });
+  } catch (error) {
+    return relocationFailure(res, error);
+  }
 }
 
 
@@ -3729,7 +6295,6 @@ async function handleKatexFont(req, res, url) {
 // ---------- wikilink index (v1.0.101): backlinks, autocomplete, embeds, rename propagation ----------
 // Reuse unchanged file records between index builds. A manual refresh reads the files again.
 // Bounded like the notes search: hidden entries, `assets`, symbolic links and the depth / file caps.
-const WIKI_LINK = /(!?)\[\[([^\]\n|#]{0,512})(?:#([^\]\n|]{0,512}))?(?:\|([^\]\n]{0,1024}))?\]\]/gu; // bounded (v1.0.104): with `*`, a line of ten thousand "[[a|" took seconds and the whole Host stood still
 const WIKI_NOTE_EXTS = ['.md', '.markdown'];
 const WIKI_MAX_FILE_BYTES = 2 * 1024 * 1024; // a larger note is indexed as link-free — and the rename answer says so (v1.0.104)
 const WIKI_MAX_UNLINKED_UNITS = 64 * 1024; // JS string length, independent of file size in bytes
@@ -3747,18 +6312,72 @@ let wikiCacheText = 0; // UTF-16 units of note text (and its lowercase copy) hel
 let wikiIndexState = null; // { root, builtAt, index } | { root, promise }
 const wikiKey = (s) => String(s ?? '').normalize('NFC').toLowerCase(); // v1.0.104: macOS names are NFD and links are typed NFC; "Ä" and "ä" are one key
 const stripNoteExt = (name) => name.replace(/\.(md|markdown)$/iu, '');
-const HEADING_LINE = /^(#{1,6})[ \t]+(.+)$/gmu; // the closing #s are trimmed in code (v1.0.104): `(.+?)[ \t]*#*[ \t]*$` went quadratic on "# a" + spaces + #s
-const headingTextOf = (raw) => { const text = raw.trim(); const cut = text.replace(/[ \t]+#+$/u, ''); return (cut ? cut : text).trim(); };
 
-/** `true` when offset `at` of `line` lies inside an inline code span (an odd number of backtick runs before it). */
-function wikiInlineCodeAt(line, at) {
-	let open = 0;
-	for (const run of line.matchAll(/`+/gu)) {
-		if (run.index >= at) break;
-		if (open === 0) open = run[0].length;
-		else if (run[0].length === open) open = 0;
+const WIKI_LINK_PART_MAX = 512;
+const WIKI_LINK_ALIAS_MAX = 1024;
+
+/** Each run up to a closing bracket can yield at most one wikilink. Find
+ * the earliest valid opener in that run, counting Unicode code points as
+ * the old bounded pattern did. Its failed starts on long "[" runs used
+ * to re-read up to 512 characters for every pair of brackets. */
+function* wikiLinksInLine(line) {
+	const maxUnits = 2 * (2 * WIKI_LINK_PART_MAX + WIKI_LINK_ALIAS_MAX) + 4;
+	for (let from = 0; from < line.length; ) {
+		const close = line.indexOf(']', from);
+		if (close === -1) break;
+		let opener = -1, headingAt = close, aliasAt = close;
+		if (line[close + 1] === ']') {
+			const first = Math.max(from, close - maxUnits);
+			let hash = close, pipe = close;
+			let distance = 0, hashDistance = 0, pipeDistance = 0;
+			for (let i = close - 1; i >= first; i--) {
+				const ch = line.charCodeAt(i);
+				distance++;
+				if (ch === 0x23) { hash = i; hashDistance = distance; }
+				else if (ch === 0x7c) { pipe = i; pipeDistance = distance; }
+				else if (ch === 0x5b && line[i + 1] === '[') {
+					const targetSize = distance - Math.max(hashDistance, pipeDistance) - 2;
+					if (targetSize <= WIKI_LINK_PART_MAX && hashDistance - pipeDistance - 1 <= WIKI_LINK_PART_MAX &&
+						pipeDistance - 1 <= WIKI_LINK_ALIAS_MAX) {
+						opener = i;
+						headingAt = hash < pipe ? hash : close;
+						aliasAt = pipe;
+					}
+				} else if (ch >= 0xdc00 && ch <= 0xdfff && i > first) {
+					const high = line.charCodeAt(i - 1);
+					if (high >= 0xd800 && high <= 0xdbff) i--;
+				}
+			}
+		}
+		if (opener === -1) { from = close + 1; continue; }
+		const embed = opener > from && line[opener - 1] === '!';
+		const at = embed ? opener - 1 : opener;
+		const end = close + 2;
+		yield {
+			at, raw: line.slice(at, end), embed,
+			target: line.slice(opener + 2, Math.min(headingAt, aliasAt)).trim(),
+			heading: headingAt < aliasAt ? line.slice(headingAt + 1, aliasAt).trim() : '',
+			alias: aliasAt < close ? line.slice(aliasAt + 1, close).trim() : '',
+		};
+		from = end;
 	}
-	return open !== 0;
+}
+
+/** Each caller visits offsets in source order, so every backtick run is
+ * considered once. Keep the index's conservative treatment of unclosed code. */
+function wikiInlineCodeCursor(line) {
+	const ticks = line.matchAll(/`+/gu);
+	let next = ticks.next().value;
+	let open = 0;
+	return at => {
+		while (next && next.index < at) {
+			const length = next[0].length;
+			if (!open) open = length;
+			else if (open === length) open = 0;
+			next = ticks.next().value;
+		}
+		return open !== 0;
+	};
 }
 
 /** The lines of a note that can hold links, one at a time (v1.0.104: a link inside code — fenced,
@@ -3767,7 +6386,7 @@ function wikiInlineCodeAt(line, at) {
  *  the line break, `prose` the part of it that is neither code nor comment ('' when the whole line is),
  *  beginning at offset `base`. This is the WIKI index's reading (a link on it is a backlink, and a rename
  *  follows it); the link rewriting of a move replaces exact text and reads no context (v2.0.2).
- *  Inline code is not taken out here — wikiInlineCodeAt decides that, per position. Returns the line starts.
+ *  Inline code is not taken out here — wikiInlineCodeCursor decides that, per position. Returns the line starts.
  *  The KNOWN IMPRECISION of a paragraph line indented by four spaces after a blank line lives in inCodeBlock. */
 function walkProseLines(text, visit, lineStarts) {
 	if (!lineStarts) {
@@ -3804,18 +6423,21 @@ function walkProseLines(text, visit, lineStarts) {
 /** What one note's text tells: line starts, its wikilinks (with offsets), its headings. A link inside code —
  *  fenced, indented or inline — or inside an HTML comment is not a link (v1.0.104): it is not rendered as one
  *  either, yet it used to be counted as a backlink and rewritten by a rename. */
-function wikiRecordOf(text) {
+function wikiRecordOf(text, collectLinks = true) {
 	const links = [];
 	const headings = [];
 	const lineStarts = walkProseLines(text, (k, start, line, prose, base) => {
 		if (!prose) return;
-		for (const m of prose.matchAll(WIKI_LINK)) {
-			if (wikiInlineCodeAt(prose, m.index)) continue; // `[[x]]` in inline code stays text
-			links.push({ raw: m[0], embed: m[1] === '!', target: m[2].trim(), heading: (m[3] ?? '').trim(), alias: (m[4] ?? '').trim(), at: base + m.index, line: k });
+		if (collectLinks) {
+			const inCode = wikiInlineCodeCursor(prose);
+			for (const link of wikiLinksInLine(prose)) {
+				if (inCode(link.at)) continue; // `[[x]]` in inline code stays text
+				links.push({ ...link, at: base + link.at, line: k });
+			}
 		}
-		if (base === start) {
-			const h = /^(#{1,6})[ \t]+(.+)$/u.exec(prose);
-			if (h) headings.push({ level: h[1].length, text: headingTextOf(h[2]), line: k });
+		if (base === start && prose[0] === '#') {
+			const heading = drAtxHeading(prose);
+			if (heading) headings.push({ ...heading, line: k });
 		}
 	});
 	return { lineStarts, links, headings, text };
@@ -3833,10 +6455,11 @@ const wikiPathOrder = (a, b) => {
 async function buildWikiIndex(root, cachedRecords) {
 	const walk = await walkNotesTree(root, { notesOnly: true }); // v1.0.104: attachments no longer use up the note cap
 	const index = {
-		root, files: new Map(), paths: new Set(), byside: new Set(), canonical: new Map(), byExactName: new Map(), notes: [],
+		root, files: new Map(), paths: new Set(), notes: [],
 		truncated: walk.truncated, error: walk.error, large: 0, long: 0,
 		noteLimit: walk.noteLimit, entryLimit: walk.entryLimit, depthLimit: walk.depthLimit, unreadableDirs: walk.unreadable, unreadableFiles: 0,
 	};
+	index.lookup = wikiLookup(root, walk.files, walk.directFiles, walk.listedDirs);
 	if (walk.error) return index;
 	const mdFiles = walk.files;
 	let next = 0;
@@ -3856,22 +6479,17 @@ async function buildWikiIndex(root, cachedRecords) {
 				}
 				index.files.set(file, record);
 				index.paths.add(file);
-				index.byside.add(`${wikiKey(dirname(file))}/${wikiKey(basename(file))}`);
 				const name = stripNoteExt(basename(file));
-				const rel = stripNoteExt(relative(root, file).replace(/\\/gu, '/'));
+				const rel = stripNoteExt(relative(root, file).split(sep).join('/'));
 				index.notes.push({ path: file, name, rel });
 				if (record.large) index.large += 1;
 				if (record.text.length > WIKI_MAX_UNLINKED_UNITS) index.long += 1;
-				const nameKey = wikiKey(name);
-				const winner = index.canonical.get(nameKey);
-				if (winner === undefined || file.length < winner.length || (file.length === winner.length && file < winner)) index.canonical.set(nameKey, file); // the shortest path; ties by path
-				const exact = index.byExactName.get(name);
-				if (exact === undefined || file.length < exact.length || (file.length === exact.length && file < exact)) index.byExactName.set(name, file);
 			} catch { index.unreadableFiles += 1; }
 		}
 	};
 	await Promise.all(Array.from({ length: Math.min(WIKI_READ_CONCURRENCY, mdFiles.length) }, worker));
 	index.notes.sort(wikiPathOrder);
+	index.lookup.partial = !!(index.noteLimit || index.entryLimit || index.depthLimit || index.unreadableDirs || index.unreadableFiles);
 	return index;
 }
 
@@ -3922,81 +6540,458 @@ async function getWikiIndex(runtime, { fresh = false, reread = false, root = wik
  * later does not answer from the index built BEFORE the move (it said "no note links to this one"). */
 function invalidateWikiIndex() {
 	wikiIndexState = null;
+	noteSearchEpoch += 1;
 }
 
 function wikiContentWritten(file) {
 	if (WIKI_NOTE_EXTS.includes(extensionOf(file))) invalidateWikiIndex();
 }
 
-function wikiDirectTarget(stemPath, from, index) {
-	for (const base of [from ? dirname(from) : '', index.root]) {
-		if (!base) continue;
-		for (const ext of WIKI_NOTE_EXTS) {
-			const file = join(base, stemPath + ext);
-			if (index.paths.has(file)) return file;
-		}
-	}
-	return null;
+// Shared by the Host and the client. Anchor records use 1-based source lines.
+// This recognises portable Markdown anchors. An uncertain marker remains text.
+function drAnchorIndent(whitespace, column = 0) {
+	for (const ch of whitespace) column += ch === '\t' ? 4 - column % 4 : 1;
+	return column;
 }
 
-/** Whether the wikilink `link`, written in the note `from`, points at `note` ({ path, rel, name, canonical }) —
- * Obsidian's order: next to the referring note, by its path in the library, anywhere by name or by the
- * tail of a path. A bare name reaches beyond its own folder only when no note of that name sits beside
- * the link and `note` is the one the name resolves to library-wide. */
-function wikiLinkPointsTo(link, from, index, note) {
-	const clean = String(link?.target ?? '').trim().replace(/^\.\//u, '');
-	if (!clean || /[\\\0]/u.test(clean) || clean.startsWith('/')) return false;
-	const parts = clean.split('/').map((p) => p.trim()).filter(Boolean);
-	if (!parts.length || parts.some((p) => p === '..' || p === '.')) return false;
-	const stem = wikiKey(stripNoteExt(parts[parts.length - 1]));
-	if (parts.length === 1) {
-		if (stem !== wikiKey(note.name)) return false;
-		const spelling = stripNoteExt(parts[0]);
-		const direct = wikiDirectTarget(spelling, from, index);
-		if (direct !== null) return direct === note.path;
-		if (from && dirname(from) === dirname(note.path)) return true; // beside the referring note
-		const dirKey = wikiKey(dirname(from));
-		if (from && (index.byside.has(`${dirKey}/${stem}.md`) || index.byside.has(`${dirKey}/${stem}.markdown`))) return false; // another note of that name sits beside the link
-		const exact = index.byExactName.get(spelling); // v1.0.104: note names that differ only in case
-		if (exact !== undefined) return exact === note.path;
-		return note.canonical === true;
+function drAtxHeading(line) {
+	const atx = /^ {0,3}(#{1,6})(?=[ \t]|$)/u.exec(line);
+	if (!atx) return null;
+	const start = atx[0].length;
+	let end = line.length;
+	while (end > start && (line[end - 1] === ' ' || line[end - 1] === '\t')) end--;
+	let hashes = end;
+	while (hashes > start && line[hashes - 1] === '#') hashes--;
+	if (hashes > start && (line[hashes - 1] === ' ' || line[hashes - 1] === '\t')) end = hashes;
+	return { level: atx[1].length, text: line.slice(start, end).trim() };
+}
+
+function drNoteAnchorSource(value) {
+	const lines = String(value ?? '').replace(/^\uFEFF/u, '').split(/\r\n?|\n/u);
+	const rows = lines.map((line, i) => ({ line, i, blocked: false, quote: false, indent: 0 }));
+	const setFrontMatter = () => {
+		if (!/^---[ \t]*$/u.test(lines[0] ?? '')) return;
+		let first = '';
+		for (let i = 1; i < lines.length; i++) {
+			const line = lines[i].trim();
+			if (!line) return;
+			if (line === '---') {
+				if (/^(?:["'][^"']+["']\s*:|[^\s:#][^:]*:|-\s+\S)(?:\s|$)/u.test(first)) {
+					for (let j = 0; j <= i; j++) rows[j].blocked = true;
+				}
+				return;
+			}
+			if (!first && !line.startsWith('#')) first = line;
+		}
+	};
+	setFrontMatter();
+
+	let fence = null;
+	let comment = null;
+	let paragraph = false;
+	const list = [];
+	for (const row of rows) {
+		if (row.blocked) continue;
+		const quote = /^(?: {0,3}>[ \t]?)+/u.exec(row.line);
+		row.quote = !!quote;
+		const quoteDepth = quote ? (quote[0].match(/>/gu) || []).length : 0;
+		const unquoted = quote ? row.line.slice(quote[0].length) : row.line;
+		const quoteIndent = quote ? quote[0].indexOf('>') : 0;
+		const whitespace = /^[ \t]*/u.exec(unquoted)[0];
+		row.blank = whitespace.length === unquoted.length && !quote;
+		row.indent = drAnchorIndent(whitespace);
+		const body = unquoted.slice(whitespace.length);
+
+		const ended = block => block.quoteDepth > quoteDepth ||
+			(block.inList && !row.blank && (quoteDepth > block.quoteDepth ? quoteIndent : row.indent) < block.indent);
+		if (fence && ended(fence)) fence = null;
+		if (fence) {
+			row.blocked = true;
+			const closing = /^(\x60{3,}|~{3,})[ \t]*$/u.exec(body);
+			if (closing && quoteDepth === fence.quoteDepth && row.indent <= fence.indent + 3 &&
+				closing[1][0] === fence.char && closing[1].length >= fence.length) {
+				row.closedFenceFrom = fence.start;
+				fence = null;
+			}
+			continue;
+		}
+		if (comment && ended(comment)) comment = null;
+		if (comment) {
+			row.blocked = true;
+			if (unquoted.includes('-->')) {
+				if (comment.start.commentEnd != null) comment.start.commentEnd = row.i + 1;
+				comment = null;
+			}
+			continue;
+		}
+		if (row.blank) {
+			paragraph = false;
+			continue;
+		}
+
+		const marker = /^([ \t]*)([-+*]|\d{1,9}[.)])([ \t]+|$)([\s\S]*)$/u.exec(unquoted);
+		const thematic = /^(?:-(?:[ \t]*-){2,}|\*(?:[ \t]*\*){2,}|_(?:[ \t]*_){2,})[ \t]*$/u.test(body);
+		const atx = /^(?:#{1,6})(?=[ \t]|$)/u.test(body);
+		const run = /^(\x60{3,}|~{3,})([\s\S]*)$/u.exec(body);
+		const fenceStart = run && (!run[1].startsWith('\x60') || !run[2].includes('\x60')) ? run : null;
+		const commentStart = body.startsWith('<!--');
+		const footnote = /^\[\^[^\]\s]+\]:/u.test(body);
+		// An under-indented plain line may continue a paragraph lazily. A
+		// blank or an actual block opener can end the item (or an inner item).
+		let sibling = null;
+		if (!row.quote && list.length && row.indent < list.at(-1).contentIndent) {
+			if (paragraph && !marker && !thematic && !atx && !fenceStart && !commentStart && !footnote) {
+				row.inItem = true;
+				continue;
+			}
+			while (list.length && row.indent < list.at(-1).contentIndent) sibling = list.pop();
+		}
+		if (quote) while (list.length && quoteIndent < list.at(-1).contentIndent) list.pop();
+		const owner = row.quote ? null : list.at(-1);
+		let indent = owner?.contentIndent ?? 0;
+		row.inItem = !!owner;
+		const interruptingItem = marker && (/^[-+*]$/u.test(marker[2]) || Number.parseInt(marker[2], 10) === 1) && !!marker[4];
+		const isItem = marker && row.indent - indent < 4 && !thematic && (!paragraph || sibling?.kind === marker[2].at(-1) || interruptingItem);
+		let payload = body;
+		let payloadIndent = row.indent;
+		if (isItem) {
+			const initial = row.indent + marker[2].length;
+			const padding = drAnchorIndent(marker[3], initial) - initial;
+			indent = initial + (padding > 0 && padding <= 4 && marker[4] ? padding : 1);
+			payload = marker[4];
+			payloadIndent = initial + padding;
+			if (!row.quote) {
+				row.list = marker;
+				row.listContentIndent = indent;
+				row.inItem = true;
+				list.push({ contentIndent: indent, kind: marker[2].at(-1) });
+			}
+		}
+		const relativeIndent = payloadIndent - indent;
+		const opening = isItem ? /^(\x60{3,}|~{3,})([\s\S]*)$/u.exec(payload) : fenceStart;
+		if (relativeIndent < 4 && payload.startsWith('<!--')) {
+			// Only a comment at the start of a block can hide following
+			// lines. Inline backticks, link destinations and prose can
+			// contain the same four characters.
+			const close = payload.indexOf('-->', 4);
+			if (!quoteDepth && !isItem && !owner && (close < 0 || !payload.slice(close + 3).trim())) {
+				row.commentEnd = close < 0 ? rows.length : row.i + 1;
+			}
+			if (close < 0) comment = { quoteDepth, inList: !!isItem || !!owner, indent, start: row };
+			row.blocked = true;
+			paragraph = false;
+		} else if (relativeIndent < 4 && opening && (!opening[1].startsWith('\x60') || !opening[2].includes('\x60'))) {
+			fence = { char: opening[1][0], length: opening[1].length, start: row.i, quoteDepth, inList: !!isItem || !!owner, indent };
+			row.blocked = true;
+			paragraph = false;
+		} else if (relativeIndent >= 4 && (!paragraph || isItem)) {
+			row.blocked = true;
+			paragraph = false;
+		} else {
+			paragraph = !!payload && !thematic && !atx && !/^(?:=+|-+)[ \t]*$/u.test(body);
+		}
 	}
-	const rel = wikiKey(parts.slice(0, -1).concat(stem).join('/'));
-	const noteRel = wikiKey(note.rel);
-	if (noteRel !== rel && !noteRel.endsWith(`/${rel}`)) return false;
-	return wikiResolveTarget(clean, from, index) === note.path; // a path suffix can otherwise count for multiple notes
+	return { lines, rows };
+}
+
+function drAnchorLabel(value) {
+	return String(value ?? '').trim().normalize('NFC').replace(/\s+/gu, ' ').toLowerCase();
+}
+
+function drAnchorSlug(value) {
+	return drAnchorLabel(value).replace(/[\x60~!@#$%^&*()+={}\[\]|\\:;"'<>,.?/]/gu, '')
+		.replace(/\s+/gu, '-').replace(/-+/gu, '-').replace(/^-|-$/gu, '');
+}
+
+function drNoteAnchors(markdown) {
+	const { lines, rows } = drNoteAnchorSource(markdown);
+	const headings = [];
+	const blocks = [];
+	const stack = [];
+	let paragraphStart = -1;
+	for (const row of rows) {
+		if (row.blocked || row.blank || row.quote || row.inItem) {
+			paragraphStart = -1;
+			continue;
+		}
+		const atx = drAtxHeading(row.line);
+		const setext = !atx && paragraphStart >= 0 && /^ {0,3}(=+|-+)[ \t]*$/u.exec(row.line);
+		if (!atx && !setext) {
+			if (/^\s*(?:\|.+|[-*_](?:[ \t]*[-*_]){2,}|(?:>.*)|\[\^?[^\]]+\]:.*|\^[A-Za-z0-9-]+)[ \t]*$/u.test(row.line)) {
+				paragraphStart = -1;
+			} else if (paragraphStart < 0) paragraphStart = row.i;
+			continue;
+		}
+		const start = atx ? row.i : paragraphStart;
+		const level = atx?.level ?? (setext[1][0] === '=' ? 1 : 2);
+		const text = atx ? atx.text
+			: lines.slice(start, row.i).map(s => s.trim()).join(' ');
+		paragraphStart = -1;
+		for (let n = start; n <= row.i; n++) rows[n].heading = true;
+		while (stack.length && stack.at(-1).level >= level) stack.pop().endLine = start;
+		const entry = { text, level, line: start + 1, contentLine: row.i + 2, endLine: lines.length, parents: stack.map(h => h.text).filter(Boolean), fragment: null };
+		headings.push(entry);
+		stack.push(entry);
+	}
+
+	const byName = new Map();
+	const byPath = new Map();
+	const full = h => [...h.parents, h.text].join('#');
+	for (const heading of headings) {
+		const name = drAnchorLabel(heading.text);
+		const path = drAnchorLabel(full(heading));
+		byName.set(name, (byName.get(name) || 0) + 1);
+		byPath.set(path, (byPath.get(path) || 0) + 1);
+	}
+	const canLink = s => !!s && s.length <= 512 && !/[\[\]|]/u.test(s) && !s.startsWith('^');
+	for (const h of headings) {
+		if (!h.text) continue;
+		const path = full(h);
+		const key = drAnchorLabel(path);
+		const plain = drAnchorLabel(h.text);
+		if (canLink(h.text) && !h.text.includes('#') && byName.get(plain) === 1) h.fragment = h.text;
+		else if (canLink(path) && byPath.get(key) === 1 && (!byName.has(key) || (plain === key && byName.get(key) === 1)) &&
+			[...h.parents, h.text].every(label => !label.includes('#'))) h.fragment = path;
+	}
+
+	// Track contained list items and same-type lists separately. The bounds
+	// retain continuation lines and nested items when clipping an embed.
+	let items = [];
+	let lastSolid = -1;
+	let group = null;
+	let blank = true;
+	const closeItems = (indent = -1) => {
+		while (items.length && (indent < 0 || items.at(-1).contentIndent > indent)) {
+			const item = items.pop();
+			item.end = Math.max(item.first, lastSolid);
+		}
+	};
+	for (const row of rows) {
+		if (row.blank) { blank = true; continue; }
+		if (row.list && !row.heading) {
+			closeItems(row.indent);
+			const marker = row.list[2];
+			const listKind = marker.at(-1);
+			const parent = items.at(-1) ?? null;
+			if (!parent && (!group || group.kind !== listKind)) group = { kind: listKind, first: row.i };
+			items.push({ first: row.i, end: row.i, contentIndent: row.listContentIndent, group: parent?.group ?? group });
+		} else if (row.heading || row.quote || (row.blocked && row.indent < (items[0]?.contentIndent ?? 4) && row.closedFenceFrom == null) ||
+			(blank && (!items.length || row.indent < items[0].contentIndent)) ||
+			/^ {0,3}[-*_](?:[ \t]*[-*_]){2,}[ \t]*$/u.test(row.line)) {
+			closeItems();
+			group = null;
+		}
+		if (items.length) row.item = items.at(-1);
+		lastSolid = row.i;
+		blank = false;
+	}
+	closeItems();
+
+	const plain = row => row && !row.blocked && !row.blank && !row.heading && !row.quote && !row.item &&
+		!/^ {0,3}(?:\[\^?[^\]]+\]:|\|)/u.test(row.line) && !/^ {0,3}[-*_](?:[ \t]*[-*_]){2,}[ \t]*$/u.test(row.line);
+	const plainStarts = [];
+	let run = -1;
+	for (const row of rows) {
+		if (!plain(row)) { run = -1; continue; }
+		if (run < 0) run = row.i;
+		plainStarts[row.i] = run;
+	}
+	const onlyId = /^ {0,3}\^([A-Za-z0-9-]{1,64})[ \t]*$/u;
+	const inlineId = /[ \t]\^([A-Za-z0-9-]{1,64})[ \t]*$/u;
+	const markerWithinInlineSyntax = (row, markerAt) => {
+		const prefix = row.line.slice(0, markerAt);
+		let code = 0;
+		for (const run of prefix.matchAll(/\x60+/gu)) {
+			if (prefix[run.index - 1] === '\\') continue;
+			if (code === 0) code = run[0].length;
+			else if (code === run[0].length) code = 0;
+		}
+		if (code !== 0) return true;
+		// Determine whether any candidate is still open at the marker
+		// without retrying a suffix regex at every bracket on the line.
+		let label = false, destination = false, angle = false;
+		for (let i = 0; i < prefix.length; i++) {
+			const ch = prefix[i];
+			if (ch === '[') label = true;
+			else if (ch === ']') label = false;
+			else if (ch === '(' && prefix[i - 1] === ']') destination = true;
+			else if (ch === ')') destination = false;
+			else if (ch === '<' && prefix[i + 1] !== '/') angle = true;
+			else if (ch === '>') angle = false;
+		}
+		return label || destination || angle;
+	};
+	let priorNonBlank = -1;
+	const byId = new Map();
+	for (const row of rows) {
+		if (row.blank) continue;
+		const previous = priorNonBlank;
+		priorNonBlank = row.i;
+		if (row.blocked || row.heading || row.quote) continue;
+		const standalone = onlyId.exec(row.line);
+		const marker = standalone || inlineId.exec(row.line);
+		if (!marker) continue;
+		let first, end;
+		if (standalone) {
+			if (row.item || previous < 0 || previous + 1 >= row.i || (rows[row.i + 1] && !rows[row.i + 1].blank)) continue;
+			const host = rows[previous];
+			end = previous;
+			if (host.closedFenceFrom != null) first = host.closedFenceFrom;
+			else if (host.quote && !host.blocked) {
+				first = previous;
+				while (rows[first - 1]?.quote) first--;
+			} else if (host.item) first = host.item.group.first;
+			else if (plain(host) && !onlyId.test(host.line)) first = plainStarts[previous];
+			if (first == null && /^\s*\|/u.test(host.line) && !host.blocked) {
+				let start = previous, divider = false;
+				while (rows[start] && /^\s*\|/u.test(rows[start].line) && !rows[start].blocked) {
+					if (/\|[ \t]*:?-{1,}:?[ \t]*\|/u.test(rows[start].line)) divider = true;
+					start--;
+				}
+				if (divider) first = start + 1;
+			}
+			if (first == null) continue;
+		} else {
+			if (!row.line.slice(0, marker.index).trim() || markerWithinInlineSyntax(row, marker.index)) continue;
+			if (row.item) {
+				first = row.item.first;
+				end = row.item.end;
+			} else if (plain(row) && !plain(rows[row.i + 1])) {
+				first = plainStarts[row.i];
+				end = row.i;
+			} else continue;
+		}
+		if (first == null || end == null) continue;
+		const id = marker[1];
+		const entry = { id, line: first + 1, endLine: end + 1, markerLine: row.i + 1, markerColumn: marker.index, standalone: !!standalone, ambiguous: false };
+		const earlier = byId.get(id);
+		if (earlier) { earlier.ambiguous = true; entry.ambiguous = true; }
+		else byId.set(id, entry);
+		blocks.push(entry);
+	}
+	return { headings, blocks };
+}
+
+/** Legacy headings still accept a unique slug. Never break ties by document order. */
+function drNoteAnchorMatch(anchors, fragment) {
+	const raw = String(fragment ?? '').trim();
+	if (!raw) return { status: 'missing' };
+	if (raw.startsWith('^')) {
+		const id = raw.slice(1);
+		const found = anchors.blocks.find(b => b.id === id);
+		return !found ? { status: 'missing' } : found.ambiguous ? { status: 'ambiguous' } : { status: 'ok', kind: 'block', value: found };
+	}
+	const key = drAnchorLabel(raw);
+	let found = anchors.headings.filter(h => drAnchorLabel(h.text) === key || drAnchorLabel([...h.parents, h.text].join('#')) === key);
+	if (!found.length && !key.includes('#')) {
+		const slug = drAnchorSlug(raw);
+		if (slug) found = anchors.headings.filter(h => drAnchorSlug(h.text) === slug);
+	}
+	return !found.length ? { status: 'missing' } : found.length > 1 ? { status: 'ambiguous' } : { status: 'ok', kind: 'heading', value: found[0] };
+}
+
+function drNoteAnchorExcerpt(markdown, match) {
+	if (match.status !== 'ok') return null;
+	const lines = String(markdown ?? '').replace(/^\uFEFF/u, '').split(/\r\n?|\n/u);
+	const { value } = match;
+	if (match.kind === 'heading') return lines.slice(value.contentLine - 1, value.endLine).join('\n').replace(/^\n+|\n+$/gu, '');
+	if (!value.standalone) lines[value.markerLine - 1] = lines[value.markerLine - 1].slice(0, value.markerColumn);
+	return lines.slice(value.line - 1, value.endLine).join('\n');
+}
+
+function wikiLibraryRel(root, file) {
+	if (!root || !file) return null;
+	const rel = relative(root, file);
+	return rel && !isAbsolute(rel) && !escapesRoot(rel) ? rel.split(sep).join('/') : null;
+}
+
+function wikiTargetOf(raw) {
+	const text = String(raw ?? '').trim();
+	if (!text || text.length > 512 || /[\\\0]/u.test(text) || isAbsolute(text)) return null;
+	const parts = text.replace(/^\.\//u, '').split('/').map((part) => part.trim()).filter(Boolean);
+	if (!parts.length || parts.some((part) => part === '..' || part === '.')) return null;
+	const leaf = parts.at(-1);
+	const name = stripNoteExt(leaf);
+	if (!name) return null;
+	const ext = leaf.slice(name.length);
+	return { parts, name, ext, stemPath: [...parts.slice(0, -1), name].join('/'), spelling: parts.join('/') };
+}
+
+function wikiLookup(root, files, directFiles = [], listedDirs = new Map()) {
+	const byPath = new Map();
+	const byName = new Map();
+	const add = (map, key, value) => {
+		const group = map.get(key);
+		if (group) group.push(value);
+		else map.set(key, [value]);
+	};
+	const scanned = new Set(files);
+	for (const path of new Set([...files, ...directFiles])) {
+		const rel = wikiLibraryRel(root, path);
+		if (!rel) continue;
+		const leaf = basename(path);
+		const name = stripNoteExt(leaf);
+		const note = { path, rel, name, ext: leaf.slice(name.length) };
+		add(byPath, wikiKey(stripNoteExt(path)), note);
+		if (scanned.has(path)) add(byName, wikiKey(name), note);
+	}
+	return { root, byPath, byName, listedDirs, partial: false };
+}
+
+function rankedWikiResult(matches, exactOf, spelling, ext) {
+	const eligible = ext ? matches.filter((m) => m.ext.toLowerCase() === ext.toLowerCase()) : matches;
+	if (!eligible.length) return { status: 'missing' };
+	const exact = eligible.filter((m) => exactOf(m).normalize('NFC') === spelling.normalize('NFC'));
+	const choices = exact.length ? exact : eligible;
+	return choices.length === 1 ? { status: 'ok', note: choices[0] } : { status: 'ambiguous', choices };
+}
+
+function wikiDirectCovered(lookup, dir) {
+	if (lookup.listedDirs.has(dir)) return true;
+	// If a complete ancestor listing rules out the first missing folder,
+	// no possible "beside the source" match can shadow a library path.
+	for (let child = dir; child !== lookup.root && wikiLibraryRel(lookup.root, child); ) {
+		const parent = dirname(child);
+		const listed = lookup.listedDirs.get(parent);
+		if (listed) return !listed.has(wikiKey(basename(child)));
+		child = parent;
+	}
+	return false;
+}
+
+/** One resolver for click, hover, embed, backlink attribution and the rename plan.
+ * Direct matches stay usable in a partial index if their directory was listed
+ * completely. A fallback through unscanned directories cannot prove uniqueness. */
+function wikiResolveTarget(target, fromDir, lookup) {
+	if (!target) return { status: 'invalid' };
+	if (!lookup?.root) return { status: 'incomplete' };
+	const beside = fromDir === lookup.root || wikiLibraryRel(lookup.root, fromDir) ? fromDir : '';
+	for (const base of new Set([beside, lookup.root])) {
+		if (!base) continue;
+		const stem = join(base, target.stemPath);
+		const spelling = stem + target.ext;
+		const choices = (lookup.byPath.get(wikiKey(stem)) ?? [])
+			.filter((m) => wikiLibraryRel(base, m.path)); // a differently cased sibling directory is a library candidate, never "beside this note"
+		if (lookup.partial && !wikiDirectCovered(lookup, dirname(stem))) return { status: 'incomplete' };
+		const result = rankedWikiResult(choices, (m) => target.ext ? m.path : stripNoteExt(m.path), spelling, target.ext);
+		if (result.status !== 'missing') return result;
+	}
+	if (lookup.partial) return { status: 'incomplete' };
+	const { stemPath, name, ext, parts, spelling } = target;
+	const depth = parts.length;
+	const candidates = lookup.byName.get(wikiKey(name)) ?? [];
+	const suffix = (m) => (ext ? m.rel : stripNoteExt(m.rel)).split('/').slice(-depth).join('/');
+	const matches = depth === 1 ? candidates : candidates.filter((m) => {
+		const rel = stripNoteExt(m.rel);
+		return rel.split('/').length >= depth && wikiKey(rel.split('/').slice(-depth).join('/')) === wikiKey(stemPath);
+	});
+	return rankedWikiResult(matches, suffix, spelling, ext);
 }
 
 function wikiNoteOf(index, path) {
 	const name = stripNoteExt(basename(path));
-	const rel = stripNoteExt(relative(index.root, path).replace(/\\/gu, '/'));
-	return { path, rel, name, canonical: index.canonical.get(wikiKey(name)) === path };
-}
-
-/** The absolute path a wikilink target names from the note `from`, or null (as a click resolves it). */
-function wikiResolveTarget(target, from, index) {
-	const clean = String(target ?? '').trim().replace(/^\.\//u, '');
-	if (!clean || /[\\\0]/u.test(clean) || clean.startsWith('/')) return null;
-	const parts = clean.split('/').map((p) => p.trim()).filter(Boolean);
-	if (!parts.length || parts.some((p) => p === '..' || p === '.')) return null;
-	const last = parts[parts.length - 1];
-	const stem = stripNoteExt(last);
-	const stemPath = parts.slice(0, -1).concat(stem).join('/');
-	const direct = wikiDirectTarget(stemPath, from, index);
-	if (direct !== null) return direct;
-	const relPath = wikiKey(stemPath);
-	let best = null;
-	let bestExact = false;
-	for (const { path: file, rel, name } of index.notes) {
-		const noExt = wikiKey(rel);
-		const hit = parts.length > 1 ? (noExt === relPath || noExt.endsWith(`/${relPath}`)) : wikiKey(name) === relPath;
-		if (!hit) continue;
-		// Prefer a full relative path to the same suffix, and exact spelling for a bare name.
-		const exact = parts.length > 1 ? noExt === relPath : name === stem;
-		const better = (exact && !bestExact) || (exact === bestExact && (!best || file.length < best.length || (file.length === best.length && file < best)));
-		if (better) { best = file; bestExact = exact; }
-	}
-	return best;
+	const rel = stripNoteExt(wikiLibraryRel(index.root, path) ?? '');
+	return { path, rel, name };
 }
 
 function jsonOk(res, body, status = 200) {
@@ -4026,26 +7021,30 @@ function wikiLineHash(line) {
 }
 
 function wikiMentionOf(note, record, line, column, link) {
-	let start = record.lineStarts[line];
-	if (start === 0 && record.text.charCodeAt(0) === 0xfeff) start += 1;
-	const end = record.lineStarts[line + 1] ?? record.text.length;
-	const source = record.text.slice(start, end).replace(/\r?\n$|\r$/u, '');
-	// Seek the preceding heading without repeatedly walking a long note's outline.
-	let lo = 0;
-	let hi = record.headings.length;
-	while (lo < hi) {
-		const mid = (lo + hi) >>> 1;
-		if (record.headings[mid].line <= line) lo = mid + 1;
-		else hi = mid;
+	// A dense line can contribute many matches. Hash the source line once
+	// and keep only the most recent line's display evidence per note.
+	let evidence = record.lastMentionLine;
+	if (evidence?.line !== line) {
+		let start = record.lineStarts[line];
+		if (start === 0 && record.text.charCodeAt(0) === 0xfeff) start += 1;
+		const end = record.lineStarts[line + 1] ?? record.text.length;
+		const source = record.text.slice(start, end).replace(/\r?\n$|\r$/u, '');
+		let lo = 0, hi = record.headings.length;
+		while (lo < hi) {
+			const mid = (lo + hi) >>> 1;
+			if (record.headings[mid].line <= line) lo = mid + 1;
+			else hi = mid;
+		}
+		evidence = { line, start, text: source.trim().slice(0, 240), lineHash: wikiLineHash(source), heading: record.headings[lo - 1]?.text ?? '' };
+		record.lastMentionLine = evidence;
 	}
 	return {
-		path: note.path, name: note.name, line: line + 1, column: link ? link.at - start : column,
-		heading: record.headings[lo - 1]?.text ?? '', ...(link ? { embed: link.embed, raw: link.raw } : {}),
-		text: source.trim().slice(0, 240), lineHash: wikiLineHash(source),
+		path: note.path, name: note.name, line: line + 1, column: link ? link.at - evidence.start : column,
+		heading: evidence.heading, ...(link ? { embed: link.embed, raw: link.raw } : {}),
+		text: evidence.text, lineHash: evidence.lineHash,
 	};
 }
 
-const WIKI_NON_PLAIN = new RegExp(WIKI_LINK.source + '|`+', 'gu');
 let wikiGraphemes;
 
 /** Match the folded text and translate the offset back to the original UTF-16 line. */
@@ -4065,22 +7064,35 @@ function wikiPlainTextColumn(text, nameLower) {
 }
 
 function wikiPlainMentionColumn(prose, nameLower) {
+	const ticks = prose.matchAll(/`+/gu);
+	let next = ticks.next().value;
 	let start = 0;
 	let codeRun = 0;
-	for (const match of prose.matchAll(WIKI_NON_PLAIN)) {
-		if (codeRun === 0) {
-			const at = wikiPlainTextColumn(prose.slice(start, match.index), nameLower);
-			if (at >= 0) return start + at;
+	const findBefore = end => {
+		while (next && next.index < end) {
+			if (!codeRun) {
+				const at = wikiPlainTextColumn(prose.slice(start, next.index), nameLower);
+				if (at >= 0) return start + at;
+			}
+			const length = next[0].length;
+			if (!codeRun) codeRun = length;
+			else if (codeRun === length) codeRun = 0;
+			start = next.index + length;
+			next = ticks.next().value;
 		}
-		if (match[0].startsWith('`')) {
-			if (codeRun === 0) codeRun = match[0].length;
-			else if (codeRun === match[0].length) codeRun = 0;
-		}
-		start = match.index + match[0].length;
+		if (codeRun) return -1;
+		const at = wikiPlainTextColumn(prose.slice(start, end), nameLower);
+		return at < 0 ? -1 : start + at;
+	};
+	for (const link of wikiLinksInLine(prose)) {
+		// A backtick token can begin before a wikilink. A backtick inside
+		// the wikilink token belongs to that link, as with the old lexer.
+		const at = findBefore(link.at);
+		if (at >= 0) return at;
+		start = link.at + link.raw.length;
+		while (next && next.index < start) next = ticks.next().value;
 	}
-	if (codeRun !== 0) return -1;
-	const at = wikiPlainTextColumn(prose.slice(start), nameLower);
-	return at < 0 ? -1 : start + at;
+	return findBefore(prose.length);
 }
 
 function backlinkScope(index, target, shortName = false) {
@@ -4133,7 +7145,10 @@ async function handleBacklinks(ctx, req, res, url, runtime) {
 		if ((seen += 1) % 32 === 0) await new Promise((resolve) => setImmediate(resolve));
 		if (!linksMore) {
 			for (const link of record.links) {
-				if (!wikiLinkPointsTo(link, source.path, index, note)) continue;
+				const target = wikiTargetOf(link.target);
+				if (!target || wikiKey(target.name) !== nameLower) continue;
+				const result = wikiResolveTarget(target, dirname(source.path), index.lookup);
+				if (result.status !== 'ok' || result.note.path !== note.path) continue;
 				if (links.length === WIKI_MAX_MENTIONS) { linksMore = true; break; }
 				links.push(wikiMentionOf(source, record, link.line, 0, link));
 			}
@@ -4164,87 +7179,234 @@ async function handleNotesIndex(ctx, req, res, runtime) {
 	return jsonOk(res, { ok: true, notes: listed, truncated: index.truncated || index.notes.length > listed.length });
 }
 
+async function readWikiAnchorsFile(file, root, signal) {
+	const rel = wikiLibraryRel(root, file);
+	if (!rel || !WIKI_NOTE_EXTS.includes(extensionOf(file)) ||
+		rel.split('/').some(part => part.startsWith('.') || part.toLowerCase() === 'assets')) {
+		return { code: 400, status: 'invalid', error: 'a library Markdown note is required' };
+	}
+	const info = await wikiTargetInfo(file, root);
+	const realRoot = await realpath(root).catch(() => null);
+	if (!info || !realRoot) return { code: 404, status: 'missing', error: 'note not found' };
+	if (info.size > WIKI_MAX_FILE_BYTES) return { code: 413, status: 'incomplete', error: 'note too large to inspect' };
+	const contents = await readNoteQueryFile({ diskPath: join(realRoot, rel), key: wikiFileKey(info), size: info.size }, signal);
+	if (contents.changed || contents.unreadable) return { code: 409, status: 'incomplete', error: 'note unavailable or changed' };
+	return { text: contents.text, info, rel };
+}
+
+/** GET /wiki-anchors — accepted source lines for heading and block link completion. */
+async function handleWikiAnchors(res, url, runtime, signal) {
+	const root = wikiRootOf(runtime);
+	let file = url.searchParams.get('path');
+	if (file === null) {
+		const target = wikiTargetOf(url.searchParams.get('target'));
+		if (!target) return fail(res, 400, 'invalid target');
+		const from = url.searchParams.get('from');
+		const fromDir = typeof from === 'string' && isAbsolute(from) ? normalize(from) : '';
+		const { index, result } = await resolveWikiRequest(runtime, target, fromDir);
+		if (result.status !== 'ok') return respondWikiMiss(res, index, result);
+		file = result.note.path;
+	}
+	if (!isAbsolute(file)) return fail(res, 400, 'a library Markdown note is required');
+	file = normalize(file);
+	const note = await readWikiAnchorsFile(file, root, signal);
+	if (note.error) return jsonOk(res, { ok: false, status: note.status, error: note.error }, note.code);
+	signal.throwIfAborted();
+	if (wikiRootOf(runtime) !== root) return fail(res, 409, 'notes directory changed');
+	const { headings, blocks } = drNoteAnchors(note.text);
+	const maximum = 2_000;
+	return jsonOk(res, {
+		ok: true, path: file, rel: note.rel, headings: headings.slice(0, maximum),
+		blocks: blocks.slice(0, maximum), truncated: headings.length > maximum || blocks.length > maximum,
+	});
+}
+
+const WIKI_OUTGOING_MAX = 200;
+const WIKI_RELATED_BYTES = 16 * 1024 * 1024;
+// Direct Markdown destinations, with optional angle brackets for spaces.
+const WIKI_OUTGOING_MARKDOWN = /!?\[(?:\\.|[^\[\]\\\n]){0,1024}\]\([ \t]*(<[^<>\n]{1,4096}>|(?:\\.|[^)\s]){1,4096})(?:[ \t]+["'][^'\n"]*["'])?[ \t]*\)/gu;
+
+function wikiOutgoingLinks(record, proseRows) {
+	const links = [];
+	let more = false;
+	walkProseLines(record.text, (line, start, _raw, prose, base) => {
+		if (!prose || proseRows[line]?.blocked) return;
+		const choices = [];
+		const inWikiCode = wikiInlineCodeCursor(prose);
+		for (const { at, raw, embed, target, heading } of wikiLinksInLine(prose)) {
+			if (inWikiCode(at)) continue;
+			choices.push({ raw, embed, target, fragment: heading, at: base + at, line });
+			if (choices.length > WIKI_OUTGOING_MAX) break;
+		}
+		const wikiOnly = choices.slice();
+		const inMarkdownCode = wikiInlineCodeCursor(prose);
+		let markdownCount = 0;
+		for (const m of prose.matchAll(WIKI_OUTGOING_MARKDOWN)) {
+			if (prose[m.index - 1] === '[' || inMarkdownCode(m.index)) continue;
+			const ref = m[1].replace(/^<|>$/gu, '');
+			if (/^(?:[A-Za-z][A-Za-z0-9+.-]*:|\/\/)/u.test(ref)) continue; // external links are not probed
+			if (wikiOnly.some(link => base + m.index < link.at + link.raw.length && link.at < base + m.index + m[0].length)) continue;
+			const [path, ...fragments] = ref.split('#');
+			const target = path.split('?')[0];
+			const fragment = fragments.join('#');
+			if (!target && !fragment) continue;
+			choices.push({ raw: m[0], embed: m[0].startsWith('!'), target, fragment, at: base + m.index, line, inline: true });
+			if (++markdownCount > WIKI_OUTGOING_MAX) break;
+		}
+		choices.sort((a, b) => a.at - b.at);
+		for (const item of choices) {
+			if (links.length === WIKI_OUTGOING_MAX) { more = true; return false; }
+			links.push(item);
+		}
+	}, record.lineStarts);
+	return { links, more };
+}
+
+function wikiStandardFragment(fragment, anchors) {
+	// A conventional Markdown "#section" targets the renderer slug. Preserve
+	// explicitly numbered Markdown slugs (the second matching heading is "-1").
+	if (!fragment || fragment.startsWith('^') || fragment.includes('#')) return fragment;
+	const seen = new Map();
+	for (const h of anchors.headings) {
+		if (!h.text) continue;
+		const slug = drAnchorSlug(h.text);
+		const number = seen.get(slug) ?? 0;
+		seen.set(slug, number + 1);
+		if ((number ? slug + '-' + number : slug) === fragment && number && h.fragment) return h.fragment;
+	}
+	return fragment;
+}
+
+/** GET /outgoing — bounded, read-only diagnostic results for the current note. */
+async function handleOutgoing(res, url, runtime, signal) {
+	const raw = url.searchParams.get('path') ?? '';
+	if (!isAbsolute(raw)) return fail(res, 400, 'a library Markdown note is required');
+	const file = normalize(raw);
+	const root = wikiRootOf(runtime);
+	const note = await readWikiAnchorsFile(file, root, signal);
+	if (note.error) return jsonOk(res, { ok: false, status: note.status, error: note.error }, note.code);
+	const index = await getWikiIndex(runtime, { fresh: true }).catch(() => null);
+	const text = note.text.replace(/\r\n?/gu, '\n');
+	const record = wikiRecordOf(text, false);
+	const { rows: proseRows } = drNoteAnchorSource(text);
+	const { links, more } = wikiOutgoingLinks(record, proseRows);
+	const source = { path: file, name: stripNoteExt(basename(file)) };
+	const docHash = wikiLineHash(text);
+	const details = new Map();
+	const fileChecks = new Map();
+	let remaining = WIKI_RELATED_BYTES;
+	const checkFile = async path => {
+		if (!fileChecks.has(path)) fileChecks.set(path, await wikiTargetInfo(path, root));
+		return fileChecks.get(path);
+	};
+	const lookupAnchors = async path => {
+		if (path === file) {
+			if (!details.has(file)) details.set(file, drNoteAnchors(text));
+			return details.get(file);
+		}
+		if (details.has(path)) return details.get(path);
+		const info = await checkFile(path);
+		if (!info || info.size > remaining || !WIKI_NOTE_EXTS.includes(extensionOf(path))) {
+			details.set(path, null);
+			return null;
+		}
+		remaining -= info.size;
+		const related = await readWikiAnchorsFile(path, root, signal);
+		const anchors = related.error ? null : drNoteAnchors(related.text);
+		details.set(path, anchors);
+		return anchors;
+	};
+
+	const rows = [];
+	for (const link of links) {
+		signal.throwIfAborted();
+		const row = {
+			...wikiMentionOf(source, record, link.line, 0, link), docHash,
+			target: link.target, fragment: link.fragment, status: 'missing',
+		};
+		let targetFile = link.target ? '' : file;
+		let fragment = link.fragment;
+		if (link.inline) {
+			try {
+				const decoded = decodeURIComponent(link.target.replace(/\\([()])/gu, '$1'));
+				fragment = decodeURIComponent(fragment);
+				if (decoded && !isAbsolute(decoded) && !/[\\\0]/u.test(decoded)) {
+					const candidate = join(dirname(file), decoded);
+					const rel = wikiLibraryRel(root, candidate);
+					if (rel && !rel.split('/').some(part => part.startsWith('.')) && READABLE.has(extensionOf(candidate)) &&
+						await checkFile(candidate)) targetFile = candidate;
+				}
+			} catch { /* invalid destinations are shown as missing */ }
+		} else if (link.target) {
+			const target = wikiTargetOf(link.target);
+			const result = index && !index.error ? wikiResolveTarget(target, dirname(file), index.lookup) : { status: 'incomplete' };
+			if (result.status === 'ok') {
+				if (await checkFile(result.note.path)) targetFile = result.note.path;
+				else row.status = 'incomplete';
+			} else if (result.status !== 'ambiguous' && link.embed && target) {
+				const attachment = await findWikiAttachment(link.target, file, index);
+				if (attachment) targetFile = attachment.path;
+				else row.status = result.status === 'incomplete' ? 'incomplete' : 'missing';
+			} else if (result.status === 'ambiguous' || result.status === 'incomplete') row.status = result.status;
+		}
+		if (targetFile) {
+			row.status = 'ok';
+			row.targetRel = wikiLibraryRel(root, targetFile);
+			if (fragment && WIKI_NOTE_EXTS.includes(extensionOf(targetFile))) {
+				const anchors = await lookupAnchors(targetFile);
+				const syntax = link.inline && anchors ? wikiStandardFragment(fragment, anchors) : fragment;
+				row.status = anchors ? drNoteAnchorMatch(anchors, syntax).status : 'incomplete';
+			}
+		}
+		rows.push(row);
+	}
+	if (wikiRootOf(runtime) !== root) return fail(res, 409, 'notes directory changed');
+	return jsonOk(res, { ok: true, path: file, rows, more, scope: backlinkScope(index) });
+}
+
+async function findWikiAttachment(rawTarget, fromPath, index) {
+	const ext = extensionOf(rawTarget);
+	if (!READABLE.has(ext) || WIKI_NOTE_EXTS.includes(ext) || /[\\/\0]/u.test(rawTarget)) return null;
+	const bases = new Set([fromPath ? dirname(fromPath) : '', index?.error ? '' : index?.root || '']);
+	for (const base of bases) {
+		if (!base) continue;
+		for (const dir of [base, join(base, 'assets')]) {
+			const file = join(dir, rawTarget);
+			if (await wikiTargetInfo(file, base)) return { kind: IMAGES.has(ext) ? 'image' : 'file', path: file };
+		}
+	}
+	return null;
+}
+
 /** GET /embed?target=<name or path>[&heading=<text>][&from=<the referring note>] — what `![[target]]`
  * shows (v1.0.103): the note's markdown (the section under a named heading), or the path of an image or
  * another attachment. The target resolves as a click on a link does. */
 async function handleEmbed(ctx, req, res, url, runtime) {
-	const target = String(url.searchParams.get('target') ?? '').trim();
+	const rawTarget = String(url.searchParams.get('target') ?? '').trim();
+	const target = wikiTargetOf(rawTarget);
+	if (!target) return fail(res, 400, 'invalid target');
 	const from = url.searchParams.get('from');
 	const heading = String(url.searchParams.get('heading') ?? '').trim();
-	if (!target || target.length > 512 || /[\0\\]/u.test(target) || isAbsolute(target) || target.split('/').some((p) => p === '..' || p === '.')) return fail(res, 400, 'invalid target');
-	let index = null;
-	try { index = await getWikiIndex(runtime); } catch { index = null; }
 	const fromPath = typeof from === 'string' && isAbsolute(from) ? normalize(from) : '';
-	const notePath = index && !index.error ? wikiResolveTarget(target, fromPath, index) : null;
-	if (notePath) {
-		const info = await lstat(notePath).catch(() => null);
-		if (!info || !info.isFile() || info.isSymbolicLink() || info.size > WIKI_EMBED_MAX_BYTES) return fail(res, info ? 413 : 404, info ? 'note too large to embed' : 'not found');
-		// v1.0.104: the note's folder must really be inside the library — a folder swapped for a symbolic
-		// link during the 3 s the index lives must not read outside it (lstat looks at the last name only)
-		const realDir = await realpath(dirname(notePath)).catch(() => null);
-		const realRoot = await realpath(index.root).catch(() => null);
-		if (!realDir || !realRoot || !(realDir === realRoot || realDir.startsWith(realRoot.endsWith('/') ? realRoot : `${realRoot}/`))) return fail(res, 404, 'not found');
-		const raw = await readFile(notePath, 'utf8');
+	const { index, result } = await resolveWikiRequest(runtime, target, fromPath ? dirname(fromPath) : '');
+	if (result.status === 'ambiguous') return respondWikiMiss(res, index, result);
+	if (result.status === 'ok') {
+		const { path: notePath } = result.note;
+		if (result.info.size > WIKI_EMBED_MAX_BYTES) return fail(res, 413, 'note too large to embed');
+		const raw = await readFile(notePath).then(decodeTextHost).catch(() => null);
+		if (raw === null) return respondWikiMiss(res, index, { status: 'incomplete', unreadableFiles: 1 });
 		if (!heading) return jsonOk(res, { ok: true, kind: 'note', path: notePath, markdown: raw });
-		const lines = raw.split('\n');
-		const slug = (s) => s.toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, '').trim().replace(/\s+/gu, '-');
-		const want = heading.toLowerCase();
-		let at = -1;
-		let level = 0;
-		for (let k = 0; k < lines.length && at < 0; k += 1) {
-			const m = /^(#{1,6})[ \t]+(.+)$/u.exec(lines[k].replace(/\r$/u, ''));
-			if (!m) continue;
-			const text = headingTextOf(m[2]);
-			if (text.toLowerCase() === want || slug(text) === slug(heading)) { at = k; level = m[1].length; }
+		const match = drNoteAnchorMatch(drNoteAnchors(raw), heading);
+		if (match.status !== 'ok') {
+			const ambiguous = match.status === 'ambiguous';
+			return jsonOk(res, { ok: false, status: ambiguous ? 'anchorAmbiguous' : 'anchorMissing',
+				error: ambiguous ? 'section or block is ambiguous' : 'section or block not found' }, ambiguous ? 409 : 404);
 		}
-		if (at < 0) return fail(res, 404, 'heading not found');
-		let end = lines.length;
-		for (let k = at + 1; k < lines.length; k += 1) {
-			const m = /^(#{1,6})[ \t]+/u.exec(lines[k]);
-			if (m && m[1].length <= level) { end = k; break; }
-		}
-		return jsonOk(res, { ok: true, kind: 'note', path: notePath, heading: heading, markdown: lines.slice(at + 1, end).join('\n').replace(/^\n+|\n+$/gu, '') }); // the blank lines around the section stay out
+		return jsonOk(res, { ok: true, kind: 'note', path: notePath, heading, markdown: drNoteAnchorExcerpt(raw, match) });
 	}
-	// not a note: an image or another attachment, next to the referring note or in the library's assets/
-	const ext = extensionOf(target).toLowerCase();
-	if (!READABLE.has(ext) || WIKI_NOTE_EXTS.includes(ext) || target.includes('/')) return fail(res, 404, 'not found');
-	const dirs = [];
-	if (fromPath) dirs.push(dirname(fromPath), join(dirname(fromPath), 'assets'));
-	if (index && !index.error && index.root) dirs.push(index.root, join(index.root, 'assets'));
-	for (const dir of dirs) {
-		const file = join(dir, target);
-		const info = await lstat(file).catch(() => null);
-		if (info && info.isFile() && !info.isSymbolicLink()) return jsonOk(res, { ok: true, kind: IMAGES.has(ext) ? 'image' : 'file', path: file });
-	}
-	return fail(res, 404, 'not found');
-}
-
-/** Every markdown note below `dir` (hidden entries, `assets` and symbolic links skipped). */
-async function mdNotesUnder(dir) {
-	const out = [];
-	const visit = async (at, depth) => {
-		if (depth > NOTES_SEARCH_MAX_DEPTH || out.length >= WIKI_MAX_NOTES_LISTED) return;
-		let entries;
-		try { entries = await readdir(at, { withFileTypes: true }); } catch { return; }
-		for (const entry of entries) {
-			if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue;
-			if (entry.isDirectory()) { if (entry.name !== 'assets') await visit(join(at, entry.name), depth + 1); continue; }
-			if (entry.isFile() && WIKI_NOTE_EXTS.includes(extensionOf(entry.name).toLowerCase())) out.push(join(at, entry.name));
-		}
-	};
-	await visit(dir, 1);
-	return out;
-}
-
-/** Whether `oldPath` was the note a bare `oldName` resolved to library-wide before it moved: no other
- * note of that name (the moved one at its new path included) sorts ahead of it. */
-function wikiWasCanonical(index, oldPath, oldName, newPath) {
-	const key = wikiKey(oldName);
-	for (const entry of index.notes) {
-		if (entry.path === newPath || wikiKey(entry.name) !== key) continue;
-		if (entry.path.length < oldPath.length || (entry.path.length === oldPath.length && entry.path < oldPath)) return false;
-	}
-	return true;
+	const attachment = await findWikiAttachment(rawTarget, fromPath, index);
+	if (attachment) return jsonOk(res, { ok: true, ...attachment });
+	return respondWikiMiss(res, index, result);
 }
 
 // v1.0.104: the read-modify-write of one file runs under the same per-file lock as a save of that file, so a
@@ -4260,95 +7422,162 @@ const withWikiLock = (task) => withChain(wikiLocks, 'propagate', task);
 
 /** The file's bytes replaced atomically (a temp file beside it + rename): a process killed mid-write
  * leaves the note as it was, never truncated (v1.0.104). The original permissions are kept. */
-async function writeFileAtomic(file, text, mode) {
+async function writeFileAtomic(file, text, mode, verify, { exclusive = false } = {}) {
 	const { open, rename, chmod, unlink } = await import('node:fs/promises');
-	const tmp = join(dirname(file), `.${basename(file)}.dsh-save-${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}`); // unique per attempt
+	const suffix = `.dsh-save-${process.pid}-${Date.now()}-${randomBytes(4).toString('hex')}`;
+	const base = `.${basename(file)}`;
+	const tmp = join(dirname(file), Buffer.byteLength(base + suffix) <= 255 ? base + suffix : `.note${suffix}`);
 	try {
-		const fh = await open(tmp, 'wx'); // v1.0.129: flushed to the disk before the rename — the data blocks used to reach it later than the directory entry (a power loss could leave an empty file)
+		const fh = await open(tmp, 'wx', Number.isInteger(mode) ? mode & 0o777 : undefined); // v1.0.129: flushed to the disk before the rename — the data blocks used to reach it later than the directory entry (a power loss could leave an empty file)
 		try { await fh.writeFile(text, 'utf8'); await fh.sync(); } finally { await fh.close(); }
 		if (Number.isInteger(mode)) await chmod(tmp, mode).catch(() => {});
-		await rename(tmp, file);
+		await verify?.();
+		if (exclusive) {
+			await link(tmp, file);
+			await unlink(tmp).catch(() => {});
+		} else {
+			await rename(tmp, file);
+		}
 	} catch (error) {
 		await unlink(tmp).catch(() => {});
 		throw error;
 	}
 }
 
-/** v1.0.102: after notes were renamed or moved inside the library, the wikilinks that pointed at them
- * follow — Obsidian's "automatically update internal links". A link that named the old file name takes
- * the new one; a link by path takes the new path; a bare name whose link would stop resolving after a
- * move (another note of that name now wins, or one sits beside the link) becomes a path link; a bare
- * name that still resolves is left as written. `#heading` and `|alias` stay. Only the link text is
- * swapped in the raw file, so line endings are untouched.
- * v1.0.104: every note is rewritten (the old 400-note cap silently left the rest stale); each rewrite is
- * atomic, under the file's lock, planned on what is on disk now; a note that is not UTF-8 or cannot be
- * written is left as it is and reported in `failed`; links that cannot name the new name (`#`, `|`, `[`,
- * `]`) are counted in `skipped.untypable`; notes too large to be indexed in `large`. */
-async function propagateWikiRenames(runtime, moves, { locked = false } = {}) { // locked: the caller (a rename or a move) already holds the propagation lock
-	const list = (Array.isArray(moves) ? moves : []).filter((m) => m && typeof m.from === 'string' && typeof m.to === 'string' && WIKI_NOTE_EXTS.includes(extensionOf(m.from).toLowerCase()));
-	if (!list.length) return { files: 0, links: 0 };
-	let root = '';
-	try { root = notesRootOf(runtime?.config?.get?.()).dir; } catch { root = ''; }
-	if (!root) return { files: 0, links: 0 };
-	const inside = list.filter((m) => m.from.startsWith(`${root}/`) && m.to.startsWith(`${root}/`));
-	if (!inside.length) return { files: 0, links: 0 };
-	return locked ? propagateWikiRenamesNow(runtime, inside, root) : withWikiLock(() => propagateWikiRenamesNow(runtime, inside, root));
+/** Capture names before the filesystem move, under the same lock as the move.
+ * Reconstructing old names from the new index cannot recover the earlier
+ * ranking when both the source and its target moved or the walk hit a cap. */
+async function captureWikiBeforeMove(runtime, from, to, directory = false) {
+	if (!directory && !WIKI_NOTE_EXTS.includes(extensionOf(from))) return null;
+	const root = wikiRootOf(runtime);
+	if (!wikiLibraryRel(root, from) || !wikiLibraryRel(root, to)) return null;
+	try {
+		const index = await getWikiIndex(runtime, { fresh: true, root });
+		return { root, lookup: index.lookup, error: index.error };
+	} catch { return { root, error: 'index' }; }
 }
 
-async function propagateWikiRenamesNow(runtime, inside, root) {
+/** Relocate one path in the rename, leaving other paths as they were. */
+function wikiMovedPath(path, from, to, directory) {
+	if (!directory) return path === from ? to : path;
+	const nested = wikiLibraryRel(from, path);
+	return nested ? join(to, nested) : path;
+}
+
+function wikiReplaceTarget(link, target) {
+	const start = link.embed ? 3 : 2;
+	const old = /^[^\]#|]*/u.exec(link.raw.slice(start))[0];
+	const leading = /^\s*/u.exec(old)[0];
+	const trailing = /\s*$/u.exec(old)[0];
+	return link.raw.slice(0, start) + leading + target + trailing + link.raw.slice(start + old.length);
+}
+
+/** Lock a small group in lexical order, then archive it as one transaction.
+ * The batch uses the same canonical path keys as withFileLock. It never
+ * queues another file lock once it holds the vault lock. */
+async function rewriteNotesBatch(runtime, root, files, protectedIds, plan, { reportEncoding = false } = {}) {
+  const keyed = new Map();
+  const failed = [];
+  const keys = await Promise.all(files.map(file => realpath(file).catch(() => file)));
+  for (let i = 0; i < keys.length; i++) {
+    if (keyed.has(keys[i])) {
+      failed.push(rewriteFailure(files[i], noteError(409, 'file has another path in the batch')));
+    } else {
+      keyed.set(keys[i], files[i]);
+    }
+  }
+  const sorted = [...keyed.keys()].sort();
+  // A count bound alone could group sixteen 24 MiB notes. The raw data,
+  // decoded text, replacements and pre-commit copies coexist in memory.
+  // Bound each group by input bytes as well, except for one large note.
+  const byteBudget = 8 * 1024 * 1024;
+  const sizes = await Promise.all(sorted.map(async key => {
+    const info = await moveStat(key).catch(() => null);
+    return Math.min(MAX_TEXT_BYTES, Math.max(128 * 1024, info?.size ?? 0));
+  }));
+  let completed = 0, links = 0;
+  for (let first = 0; first < sorted.length; ) {
+    let end = first + 1, bytes = sizes[first];
+    while (end < sorted.length && bytes + sizes[end] <= byteBudget) bytes += sizes[end++];
+    const run = async () => {
+      const prepared = (await Promise.all(sorted.slice(first, end).map(async (key, i) => {
+        const file = keyed.get(key);
+        try {
+          if (await realpath(file).catch(() => file) !== key) throw noteError(409, 'file changed during move');
+          const note = await readRewriteNote(file, sizes[first + i]);
+          if (!note) {
+            if (reportEncoding) failed.push({ path: file, code: 'encoding' });
+            return null;
+          }
+          return await plan(note);
+        } catch (error) {
+          failed.push(rewriteFailure(file, error));
+          return null;
+        }
+      }))).filter(Boolean);
+      const results = await commitLinkRewrites(runtime, root, prepared, protectedIds);
+      for (let i = 0; i < prepared.length; i++) {
+        if (results[i].error) failed.push(rewriteFailure(prepared[i].note.file, results[i].error));
+        else { completed++; links += prepared[i].links; }
+      }
+    };
+    const lock = at => at === end ? run() : withChain(fileLocks, sorted[at], () => lock(at + 1));
+    await lock(first);
+    first = end;
+  }
+  return { files: completed, links, failed };
+}
+
+/** Update only links proved to have resolved to the moved note before the
+ * operation. Every generated target is checked against the same resolver
+ * before it goes into the file. Heading, alias and whitespace are preserved. */
+async function propagateWikiRenames(runtime, before, from, to, directory, protectedIds) {
+	if (!before) return { files: 0, links: 0 };
+	if (before.error || before.root !== wikiRootOf(runtime)) return { files: 0, links: 0, skipped: 'index' };
+	const { root } = before;
 	let index;
-	try { index = await getWikiIndex(runtime, { fresh: true }); } catch { return { files: 0, links: 0, skipped: 'index' }; }
-	if (index.error) return { files: 0, links: 0, skipped: index.error };
-	const relOf = (path) => stripNoteExt(path.slice(root.length + 1).replace(/\\/gu, '/'));
-	// the moves by their old name and old library path (v1.0.104: every link used to walk the whole list —
-	// a folder of 600 notes among 10 000 links kept the Host busy for 400 ms)
-	const byName = new Map();
-	const byRel = new Map();
-	for (const move of inside) {
-		const key = wikiKey(stripNoteExt(basename(move.from)));
-		if (!byName.has(key)) byName.set(key, []);
-		byName.get(key).push(move);
-		byRel.set(wikiKey(relOf(move.from)), move);
+	try { index = await getWikiIndex(runtime, { fresh: true, root }); } catch { return { files: 0, links: 0, skipped: 'index' }; }
+	if (index.error) return { files: 0, links: 0, skipped: 'index' };
+	const skipped = { untypable: 0, ambiguous: 0, incomplete: 0 };
+	const possibleNames = new Set();
+	for (const group of before.lookup.byPath.values()) {
+		for (const note of group) if (wikiMovedPath(note.path, from, to, directory) !== note.path) possibleNames.add(wikiKey(note.name));
 	}
-	const skipped = { untypable: 0 };
-	/** The replacement for one link, or null when it does not name a moved note. */
+	if (!directory) possibleNames.add(wikiKey(stripNoteExt(basename(from))));
 	const planLink = (file, link) => {
-		const clean = String(link.target ?? '').trim().replace(/^\.\//u, '');
-		if (!clean || /[\\\0|]/u.test(clean) || clean.startsWith('/')) return null;
-		const parts = clean.split('/').map((p) => p.trim()).filter(Boolean);
-		if (!parts.length || parts.some((p) => p === '..' || p === '.')) return null;
-		const candidates = parts.length === 1
-			? byName.get(wikiKey(stripNoteExt(parts[0]))) ?? []
-			: (() => { const rel = wikiKey(parts.map(stripNoteExt).join('/')); return [byRel.get(rel) ?? [...byRel].find(([key]) => key.endsWith(`/${rel}`))?.[1]].filter(Boolean); })();
-		for (const move of candidates) {
-			const oldName = stripNoteExt(basename(move.from));
-			const newName = stripNoteExt(basename(move.to));
-			if (parts.length === 1) {
-				const beside = dirname(file) === dirname(move.from);
-				const stem = wikiKey(stripNoteExt(parts[0]));
-				const dirKey = wikiKey(dirname(file));
-				const taken = index.byside.has(`${dirKey}/${stem}.md`) || index.byside.has(`${dirKey}/${stem}.markdown`);
-				if (!beside && (taken || !wikiWasCanonical(index, move.from, oldName, move.to))) continue; // it pointed at another note of that name
-			}
-			if (/[[\]#|]/u.test(newName)) return 'untypable'; // cannot be written into a link
-			if (parts.length === 1) {
-				if (oldName === newName && wikiLinkPointsTo(link, file, index, wikiNoteOf(index, move.to))) return null; // a move: the bare name still resolves, leave it as written
-				return `${link.embed ? '!' : ''}[[${oldName === newName ? relOf(move.to) : newName}${link.heading ? `#${link.heading}` : ''}${link.alias ? `|${link.alias}` : ''}]]`;
-			}
-			const tail = wikiKey(relOf(move.from)) === wikiKey(parts.map(stripNoteExt).join('/')) ? relOf(move.to) : relOf(move.to).split('/').slice(-parts.length).join('/');
-			return `${link.embed ? '!' : ''}[[${tail}${link.heading ? `#${link.heading}` : ''}${link.alias ? `|${link.alias}` : ''}]]`;
+		const target = wikiTargetOf(link.target);
+		if (!target || !possibleNames.has(wikiKey(target.name))) return null;
+		const oldSource = wikiMovedPath(file, to, from, directory);
+		const previous = wikiResolveTarget(target, dirname(oldSource), before.lookup);
+		if (previous.status === 'ambiguous') {
+			if (previous.choices.some((note) => wikiMovedPath(note.path, from, to, directory) !== note.path)) skipped.ambiguous += 1;
+			return null;
 		}
+		if (previous.status === 'incomplete') { skipped.incomplete += 1; return null; }
+		if (previous.status !== 'ok') return null;
+		const wanted = wikiMovedPath(previous.note.path, from, to, directory);
+		if (wanted === previous.note.path) return null;
+		const resolves = (parsed) => wikiResolveTarget(parsed, dirname(file), index.lookup);
+		if (target.parts.length === 1 && resolves(target).note?.path === wanted) return null;
+		const rel = wikiLibraryRel(root, wanted);
+		if (!rel || /[[\]#|\\]/u.test(rel)) { skipped.untypable += 1; return null; }
+		const preferred = target.ext ? rel : stripNoteExt(rel);
+		const explicit = target.parts.length > 1 && wikiKey(target.stemPath) === wikiKey(stripNoteExt(previous.note.rel));
+		const brief = preferred.split('/').slice(-target.parts.length).join('/');
+		const variants = new Set(explicit ? [preferred, rel] : [brief, preferred, rel]);
+		let incomplete = false;
+		for (const spelling of variants) {
+			const result = resolves(wikiTargetOf(spelling));
+			if (result.note?.path === wanted) return wikiReplaceTarget(link, spelling);
+			if (result.status === 'incomplete') incomplete = true;
+		}
+		skipped[incomplete ? 'incomplete' : 'ambiguous'] += 1;
 		return null;
 	};
-	const planFile = (file, record) => {
-		const out = [];
-		for (const link of record.links) {
-			const next = planLink(file, link);
-			if (next === 'untypable') { skipped.untypable += 1; continue; }
-			if (next !== null && next !== link.raw) out.push({ at: link.at, raw: link.raw, next });
-		}
-		return out;
-	};
+	const planFile = (file, record) => record.links.flatMap((link) => {
+		const next = planLink(file, link);
+		return next !== null && next !== link.raw ? [{ at: link.at, raw: link.raw, next }] : [];
+	});
 	const edits = new Map(); // file -> [{ at, raw, next }]
 	for (const [file, record] of index.files) {
 		if (record.large) continue;
@@ -4358,101 +7587,156 @@ async function propagateWikiRenamesNow(runtime, inside, root) {
 	let files = 0;
 	let links = 0;
 	const failed = [];
-	const queue = [...edits.entries()];
-	let nextIdx = 0;
-	const worker = async () => {
-		for (;;) {
-			const entry = queue[nextIdx++];
-			if (!entry) return;
-			const [file, planned] = entry;
-			try {
-				const outcome = await withFileLock(file, async () => {
-					const info = await lstat(file).catch(() => null);
-					if (!info || !info.isFile()) return { code: 'missing' };
-					const buf = await readFile(file).catch(() => null);
-					if (buf === null) return { code: 'unreadable' };
-					let raw;
-					try { raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(buf); } catch { return { code: 'encoding' }; } // a byte that is not UTF-8 is never rewritten into U+FFFD (v1.0.104)
-					let list0 = planned;
-					if (index.files.get(file)?.text !== raw) list0 = planFile(file, wikiRecordOf(raw)); // the note changed since the index was built: plan on what is on disk now
-					let out = raw;
-					let done = 0;
-					for (const e of [...list0].sort((a, b) => b.at - a.at)) { // from the end: the earlier offsets hold
-						if (out.slice(e.at, e.at + e.raw.length) !== e.raw) continue;
-						out = out.slice(0, e.at) + e.next + out.slice(e.at + e.raw.length);
-						done += 1;
-					}
-					if (done === 0) return { done: 0 };
-					await writeFileAtomic(file, out, info.mode);
-					return { done };
-				});
-				if (outcome.done > 0) { files += 1; links += outcome.done; }
-				if (outcome.code) failed.push({ path: file, code: outcome.code });
-			} catch (error) {
-				failed.push({ path: file, code: error?.code ?? 'error' });
+	const queue = [...edits.keys()];
+	const batchSize = 64;
+	for (let at = 0; at < queue.length; at += batchSize) {
+		const batch = await rewriteNotesBatch(runtime, root, queue.slice(at, at + batchSize), protectedIds, note => {
+			const raw = note.text;
+			const planned = index.files.get(note.file)?.text === raw ? edits.get(note.file) : planFile(note.file, wikiRecordOf(raw));
+			const pieces = [];
+			let end = 0;
+			let count = 0;
+			for (const edit of planned.slice().sort((a, b) => a.at - b.at)) {
+				if (edit.at < end || raw.slice(edit.at, edit.at + edit.raw.length) !== edit.raw) continue;
+				pieces.push(raw.slice(end, edit.at), edit.next);
+				end = edit.at + edit.raw.length;
+				count += 1;
 			}
-		}
-	};
-	await Promise.all(Array.from({ length: 4 }, worker));
+			return count ? { note, next: pieces.join('') + raw.slice(end), links: count } : null;
+		}, { reportEncoding: true });
+		files += batch.files;
+		links += batch.links;
+		failed.push(...batch.failed);
+	}
 	invalidateWikiIndex(); // the links on disk just moved: an index built before the move must not answer the next /backlinks
-	return { files, links, ...(failed.length ? { failed } : {}), ...(skipped.untypable ? { skipped } : {}), ...(index.large ? { large: index.large } : {}) };
+	return { files, links, ...(failed.length ? { failed } : {}), ...(Object.values(skipped).some(Boolean) ? { skipped } : {}), ...(index.large ? { large: index.large } : {}) };
 }
 
-/** GET /resolve?target=<name or relative/path>[&from=<dir>&kind=note|image] — v1.0.94: turn a
- * wikilink target ("[[Note]]", "[[Note|alias]]", "[[folder/Note]]") into an absolute path, the
- * Obsidian way: next to the referring document first, then in the notes library by its path, then
- * anywhere in the library by name (the shortest path wins; a count reports ambiguity). Names
- * only — no absolute paths, no "..", and symbolic links are never followed; the walk reuses the
- * notes search (hidden entries and the depth / file caps), so a large library cannot stall it. */
+/** For a document opened outside the library, keep direct links to its neighbours.
+ * This only lists the requested directory, and never searches outside the library by suffix. */
+async function adjacentWikiNote(target, fromDir) {
+	const stem = join(fromDir, target.stemPath);
+	const dir = dirname(stem);
+	const entries = await readdir(dir, { withFileTypes: true }).catch((error) => error?.code === 'ENOENT' || error?.code === 'ENOTDIR' ? [] : null);
+	if (!entries || entries.length > WIKI_WALK_MAX_ENTRIES) return { status: 'incomplete', unreadableDirs: Number(!entries), entryLimit: !!entries };
+	const matches = [];
+	for (const entry of entries) {
+		if (!entry.isFile() || entry.isSymbolicLink() || !WIKI_NOTE_EXTS.includes(extensionOf(entry.name))) continue;
+		const name = stripNoteExt(entry.name);
+		if (wikiKey(name) !== wikiKey(target.name)) continue;
+		const path = join(dir, entry.name);
+		matches.push({ path, name, rel: wikiLibraryRel(fromDir, path), ext: entry.name.slice(name.length) });
+	}
+	return rankedWikiResult(matches, (m) => target.ext ? basename(m.path) : m.name, target.parts.at(-1), target.ext);
+}
+
+/** Verify paths from the index before using them. A parent swapped for a
+ * symlink during the index TTL must not turn a note into a read outside scope. */
+async function wikiTargetInfo(file, boundary) {
+	const [info, realDir, realBoundary] = await Promise.all([
+		lstat(file).catch(() => null),
+		realpath(dirname(file)).catch(() => null),
+		realpath(boundary).catch(() => null),
+	]);
+	if (!info?.isFile() || info.isSymbolicLink() || !realDir || !realBoundary) return null;
+	return realDir === realBoundary || wikiLibraryRel(realBoundary, realDir) ? info : null;
+}
+
+/** Recover the actual spelling of a library source directory on a volume
+ * that accepts case variants. A distinct directory (or a symlink) must
+ * not acquire another directory's "beside the source" priority. */
+async function wikiSourceDirectory(fromDir, lookup) {
+	const root = lookup.root;
+	const rel = wikiLibraryRel(root, fromDir);
+	if (!rel || lookup.listedDirs.has(fromDir)) return fromDir;
+	const [actual, realRoot] = await Promise.all([realpath(fromDir).catch(() => null), realpath(root).catch(() => null)]);
+	const actualRel = wikiLibraryRel(realRoot, actual);
+	if (!actualRel || rel === actualRel || wikiKey(rel) !== wikiKey(actualRel)) return fromDir;
+	const supplied = rel.split('/');
+	const actualNames = actualRel.split('/');
+	let item = root;
+	for (let i = 0; i < supplied.length; i++) {
+		item = join(item, supplied[i]);
+		if (supplied[i] !== actualNames[i] && !(await lstat(item).catch(() => null))?.isDirectory()) return fromDir;
+	}
+	return join(root, actualRel);
+}
+
+async function resolveWikiRequest(runtime, target, fromDir, retry = true, fresh = false) {
+	let index;
+	try {
+		// Alias completion must see a new, closer file even if an earlier
+		// directory walk was in flight when the user selected the candidate.
+		if (fresh && wikiIndexState?.promise) await wikiIndexState.promise.catch(() => {});
+		index = await getWikiIndex(runtime, { fresh });
+	} catch { index = null; }
+	const root = index?.root ?? wikiRootOf(runtime);
+	let result = { status: 'missing' };
+	let boundary = root;
+	if (fromDir && fromDir !== root && !wikiLibraryRel(root, fromDir)) {
+		result = await adjacentWikiNote(target, fromDir);
+		boundary = fromDir;
+	}
+	if (result.status === 'missing') {
+		result = index && !index.error
+			? wikiResolveTarget(target, await wikiSourceDirectory(fromDir, index.lookup), index.lookup)
+			: { status: 'incomplete', unreadableDirs: 1 };
+		boundary = root;
+	}
+	if (result.status !== 'ok') return { index, result };
+	const info = await wikiTargetInfo(result.note.path, boundary);
+	if (info) return { index, result: { ...result, info } };
+	invalidateWikiIndex();
+	if (retry) {
+		const current = await resolveWikiRequest(runtime, target, fromDir, false);
+		// Confirm a true miss after a file disappears. If another file took
+		// over the old name mid-request, don't send the reader to that file.
+		if (current.result.status !== 'ok' || current.result.note.path === result.note.path) return current;
+	}
+	return { index, result: { status: 'incomplete', unreadableFiles: 1 } };
+}
+
+function respondWikiMiss(res, index, result) {
+	if (result.status === 'ambiguous') {
+		const choices = [...result.choices].sort(wikiPathOrder).map(({ path, rel, name }) => ({ path, rel, name }));
+		return jsonOk(res, { ok: false, status: 'ambiguous', ambiguous: true, candidates: choices.length,
+			choices, error: 'multiple notes match the link' }, 409);
+	}
+	if (result.status === 'incomplete') {
+		const scope = backlinkScope(index);
+		scope.unreadableDirs = Math.max(scope.unreadableDirs, result.unreadableDirs ?? 0);
+		scope.unreadableFiles = Math.max(scope.unreadableFiles, result.unreadableFiles ?? 0);
+		scope.entryLimit ||= result.entryLimit === true;
+		return jsonOk(res, { ok: false, status: 'incomplete', scope, error: 'notes scan incomplete' }, 409);
+	}
+	return fail(res, result.status === 'invalid' ? 400 : 404, result.status === 'invalid' ? 'invalid target' : 'not found');
+}
+
+/** GET /resolve?target=<name or relative/path>[&from=<dir>&kind=note|image&fresh=1] */
 async function handleResolve(ctx, req, res, url, runtime) {
-  const target = String(url.searchParams.get('target') ?? '').trim();
-  const from = url.searchParams.get('from');
-  const kind = url.searchParams.get('kind') === 'image' ? 'image' : 'note';
-  if (!target || target.length > 512 || /[\0\\]/u.test(target) || isAbsolute(target)) return fail(res, 400, 'target required (a note name or a relative path)');
-  const parts = target.split('/').map((p) => p.trim()).filter((p) => p !== '');
-  if (!parts.length || parts.some((p) => p === '..' || p === '.')) return fail(res, 400, 'invalid target');
-  const exts = kind === 'image' ? ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg'] : ['.md', '.markdown'];
-  const strip = (text) => text.replace(/\.(md|markdown|png|jpe?g|gif|webp|svg)$/iu, '');
-  const rel = strip(parts.join('/'));
-  const stem = strip(parts[parts.length - 1]).toLowerCase();
-  const exists = async (file) => {
-    const info = await lstat(file).catch(() => undefined);
-    return !!info && info.isFile() && !info.isSymbolicLink();
-  };
-  let root = '';
-  try { root = notesRootOf(runtime.config.get()).dir; } catch { root = ''; }
-  const beside = typeof from === 'string' && isAbsolute(from) ? normalize(from) : '';
-  const candidates = [];
-  // 1. next to the referring document, 2. in the notes library by its path
-  for (const dir of [beside, root]) {
-    if (!dir) continue;
-    for (const ext of exts) candidates.push(join(dir, `${rel}${ext}`)); // v1.0.104: the nameless candidate probed for ANY file (a key, a config) next to any folder
-if (kind === 'image') for (const ext of exts) candidates.push(join(dir, 'assets', `${rel}${ext}`)); // the library's convention: images live in assets/
-  }
-  for (const file of candidates) {
-    if (await exists(file)) {
-      const payload = JSON.stringify({ ok: true, path: file });
-      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-      return res.end(payload);
-    }
-  }
-  // 3. anywhere in the library by name
-  if (root && kind === 'note') {
-    const walk = await walkNotesTree(root);
-    const lower = rel.toLowerCase();
-    const matches = walk.files.filter((file) => {
-      if (!exts.includes(extensionOf(file).toLowerCase())) return false;
-      const noExt = strip(file.slice(root.length + 1));
-      return noExt.toLowerCase() === lower || (parts.length === 1 && basename(noExt).toLowerCase() === stem);
-    });
-    matches.sort((a, b) => a.length - b.length || (a < b ? -1 : 1));
-    if (matches.length) {
-      const payload = JSON.stringify({ ok: true, path: matches[0], ambiguous: matches.length > 1, candidates: matches.length });
-      res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' });
-      return res.end(payload);
-    }
-  }
-  return fail(res, 404, 'not found');
+	const raw = url.searchParams.get('target');
+	const target = wikiTargetOf(raw);
+	if (!target) return fail(res, 400, 'invalid target');
+	const from = url.searchParams.get('from');
+	const fromDir = typeof from === 'string' && isAbsolute(from) ? normalize(from) : '';
+	if (url.searchParams.get('kind') === 'image') {
+		// Legacy attachment resolver, separate from the Markdown note index.
+		const exts = ['.png', '.jpg', '.jpeg', '.gif', '.webp', '.svg'];
+		const stem = target.spelling.replace(/\.(md|markdown|png|jpe?g|gif|webp|svg)$/iu, '');
+		for (const base of new Set([fromDir, wikiRootOf(runtime)])) {
+			if (!base) continue;
+			for (const folder of [base, join(base, 'assets')]) {
+				for (const ext of exts) {
+					const path = join(folder, stem + ext);
+					if (await wikiTargetInfo(path, base)) return jsonOk(res, { ok: true, path });
+				}
+			}
+		}
+		return fail(res, 404, 'not found');
+	}
+	const { index, result } = await resolveWikiRequest(runtime, target, fromDir, true, url.searchParams.get('fresh') === '1');
+	if (result.status !== 'ok') return respondWikiMiss(res, index, result);
+	return jsonOk(res, { ok: true, path: result.note.path, ambiguous: false, candidates: 1 });
 }
 
 /** GET /reveal?path=<encoded> — reveal a file or its parent directory in the OS file manager. */
@@ -4596,7 +7880,9 @@ async function handleConfig(ctx, req, res, runtime) {
       return fail(res, 400, `自定义翻译端点未被接受:${error?.message ?? String(error)}`);
     }
   }
+  const previousRoot = wikiRootOf(runtime);
   const updated = runtime.updateConfig(body);
+  if (wikiRootOf(runtime) !== previousRoot) noteSearchEpoch += 1;
   // v1.0.104: "auto-reload" flipped while event streams are open — they watched (or not) by the setting at
   // connect time and never changed; apply the new value to every live stream
   if (Object.prototype.hasOwnProperty.call(body, 'autoReloadEnabled')) {
@@ -4795,8 +8081,9 @@ function isPublicAddress(address) {
 	return typeof address === 'string' && (address.includes(':') ? isPublicIPv6(address) : isPublicIPv4(address));
 }
 
-const envProxyEnabled = () => process.execArgv.includes('--use-env-proxy')
-	|| (process.env.NODE_USE_ENV_PROXY !== undefined && process.env.NODE_USE_ENV_PROXY !== '' && process.env.NODE_USE_ENV_PROXY !== '0');
+// Older Node 22 builds accept the environment variable without enabling
+// a proxy on the HTTPS agent. Keep address pinning on those builds.
+const envProxyEnabled = () => !!httpsGlobalAgent?.options?.proxyEnv;
 
 /** Connection options for one request to a validated endpoint. Without an
  * environment proxy the connection is pinned: name resolution is replaced by

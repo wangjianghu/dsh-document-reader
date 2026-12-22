@@ -836,7 +836,7 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 		const btn = bar.querySelector('[data-selbar-action="quote"]');
 		await act(async () => { btn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
 		await act(async () => { await sleep(60); });
-		check('bridge: click quotes blockquote into composer', captured.length === 1 && captured[0].includes('> 《quote.md》') && captured[0].includes('> alpha selection target'), JSON.stringify(captured).slice(0, 120));
+		check('bridge: the composer receives plain quote text and supplies the Markdown markers', captured.length === 1 && captured[0] === '《quote.md》\nalpha selection target', JSON.stringify(captured).slice(0, 120));
 		check('bridge: selection cleared after quoting', document.getSelection().isCollapsed);
 		// bar search routes into the viewbar, bar translate opens the dialog
 		range.selectNodeContents(textNode);
@@ -854,6 +854,80 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 		await act(async () => { closeT.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
 		routeHandlers.delete('/translate');
 		sel.removeAllRanges();
+	}
+	// DR-17. A real long selection opens the same preview from the action bar
+	// and the local context menu. Full copy uses the unchanged selection.
+	const compile = pureSeam.prepareReaderQuote;
+	for (const length of [1999, 2000, 2001, 3999, 4000, 4001, 7999, 8000, 8001]) {
+		const plan = compile('来源.md', '字'.repeat(length));
+		const serialized = ('《来源.md》\n' + '字'.repeat(length)).split('\n').map(x => '> ' + x).join('\n');
+		check('DR-17 selected length ' + length + ' uses the actual quote budget',
+			plan.truncated === (serialized.length > 8000) && plan.markdown.length === Math.min(8000, serialized.length));
+	}
+	const overhead = compile('来源.md', '字').markdown.length - 1;
+	const boundary = 8000 - overhead;
+	for (const n of [boundary - 1, boundary, boundary + 1]) {
+		const plan = compile('来源.md', '字'.repeat(n));
+		check('DR-17 serialized boundary ' + (n + overhead), plan.truncated === (n > boundary) && plan.markdown.length <= 8000);
+	}
+	const multi = 'A\r\n'.repeat(3000);
+	const multiPlan = compile('中文标题.md', multi);
+	check('DR-17 one Markdown marker per line, with title in budget',
+		multiPlan.truncated && multiPlan.markdown.length <= 8000 && multiPlan.markdown.split('\n').every(l => l.startsWith('> ') && !l.startsWith('> >')));
+	const grapheme = '👩🏽‍💻';
+	const near = '字'.repeat(boundary - 1) + grapheme;
+	check('DR-17 truncation never splits a joined emoji', compile('来源.md', near).text.endsWith('字'.repeat(boundary - 1)));
+
+	const longSelection = ('长选区'.repeat(2800)) + grapheme;
+	await openFile('/tmp/quote-long.md', longSelection);
+	const content = rootEl.querySelector('.dr-content');
+	const target = content?.querySelector('article p') ?? content?.querySelector('p');
+	const selectLong = () => {
+		range.selectNodeContents(target);
+		sel.removeAllRanges();
+		sel.addRange(range);
+		document.dispatchEvent(new dom.window.Event('selectionchange'));
+	};
+	const preview = () => rootEl.querySelector('[data-doc-reader-quote-preview]');
+	const send = () => preview()?.querySelector('[data-doc-reader-quote-confirm]');
+	const copyFull = () => preview()?.querySelector('[data-doc-reader-quote-copy-full]');
+	const until = async (fn, ms = 220) => { await act(async () => { fn(); await sleep(ms); }); };
+	const press = el => el?.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true }));
+	await until(selectLong);
+	check('DR-17 toolbar still appears beyond 8000 selected characters', !!rootEl.querySelector('[data-selbar-action="quote"]'));
+	await until(() => press(rootEl.querySelector('[data-selbar-action="quote"]')), 30);
+	const expected = compile('quote-long.md', longSelection);
+	check('DR-17 preview is the exact serialized excerpt and sends nothing yet',
+		preview()?.querySelector('pre')?.textContent === expected.markdown && captured.length === 1);
+	const previousClipboard = Object.getOwnPropertyDescriptor(window.navigator, 'clipboard');
+	const restoreClipboard = () => {
+		if (previousClipboard) Object.defineProperty(window.navigator, 'clipboard', previousClipboard);
+		else delete window.navigator.clipboard;
+	};
+	try {
+		Object.defineProperty(window.navigator, 'clipboard', { configurable: true, value: { writeText: async () => { throw Error('denied'); } } });
+		await until(() => press(copyFull()), 70);
+		check('DR-17 a refused full copy shows failure without closing the preview', !!preview()?.querySelector('[role="alert"]') && captured.length === 1);
+		const clipboard = [];
+		Object.defineProperty(window.navigator, 'clipboard', { configurable: true, value: { writeText: async text => { clipboard.push(text); } } });
+		await until(() => press(copyFull()), 55);
+		check('DR-17 full copy includes every selected character including the final emoji', clipboard.length === 1 && clipboard[0] === longSelection);
+		await until(() => press(send()), 45);
+		check('DR-17 confirmation sends the previewed excerpt as one composer quote', !preview() && captured.length === 2 && captured[1] === expected.text);
+		await until(selectLong);
+		await until(() => content.dispatchEvent(new dom.window.MouseEvent('contextmenu', { bubbles:true, cancelable:true })), 40);
+		await until(() => press(Array.from(rootEl.querySelectorAll('.dr-ctxmenu button')).find(b => b.textContent === 'panel.quoteToChat')), 40);
+		check('DR-17 the local context menu shares the serializer and does not cut at 2000', preview()?.querySelector('pre')?.textContent === expected.markdown);
+		// Changing the composer binding before the user confirms cannot send the
+		// still-visible excerpt to the newly active conversation.
+		const other = [];
+		await act(async () => { bridgeRoot.render(React.createElement(Bridge, { inputActions: { insertQuote: text => { other.push(text); return true; } }, sessionId: 's2' })); });
+		await until(() => press(send()), 45);
+		check('DR-17 changing the composer while previewing falls back to copying the preview',
+			!preview() && captured.length === 2 && other.length === 0 && clipboard.at(-1) === expected.markdown);
+	} finally {
+		restoreClipboard();
+		files.delete('/tmp/quote-long.md');
 	}
 	await act(async () => { bridgeRoot.unmount(); });
 	bridgeHost.remove();
@@ -2774,7 +2848,7 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 				flashNow !== flashBefore && flashNow.includes('panel.moveDuplicate') && !flashNow.includes('target exists') && !flashNow.includes('panel.opFailed') && JSON.stringify([...treeDirs.entries()]) === treeBefore, flashNow);
 			// the suite's t() returns bare keys, so the {name} substitution itself is asserted on the wiring
 			check('notes: that message is built from the dragged entry\'s own file name',
-				/if \(e\.status === 409\) \{ onFlash\?\.\(t\('panel\.moveDuplicate'\)\.replace\('\{name\}', srcPath\.slice\(srcPath\.lastIndexOf\('\/'\) \+ 1\)\)\); return; \}/.test(source)
+				/if \(e\.status === 409 && e\.message === 'target exists'\) \{ onFlash\?\.\(t\('panel\.moveDuplicate'\)\.replace\('\{name\}', srcPath\.slice\(srcPath\.lastIndexOf\('\/'\) \+ 1\)\)\); return; \}/.test(source)
 				&& registeredLocales.zh['panel.moveDuplicate'].replace('{name}', '会议.md') === '目标文件夹里已有同名的「会议.md」,未移动', registeredLocales.zh['panel.moveDuplicate']);
 			check('notes: the duplicate-name message exists in en / zh / zh-tw with the {name} placeholder', ['en', 'zh', 'zh-tw'].every((l) => typeof registeredLocales[l]?.['panel.moveDuplicate'] === 'string' && registeredLocales[l]['panel.moveDuplicate'].includes('{name}')), ['en', 'zh', 'zh-tw'].map((l) => registeredLocales[l]?.['panel.moveDuplicate']).join(' | '));
 			routeHandlers.set('/move', moveOk);
@@ -5566,6 +5640,195 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 	localStorage.setItem('dsh-doc-reader:settings', JSON.stringify({ mdWysiwyg: false }));
 }
 
+// ---------- DR-18: save a finalized answer with a manually confirmed source ----------
+{
+	const Action = componentRefs['conversation.chat.assistant-actions'];
+	const host = document.createElement('div');
+	document.body.appendChild(host);
+	const actionRoot = createRoot(host);
+	const vault = '/tmp/dr-answer-sources';
+	const relA = '甲/原文 #100% (稿).md';
+	const relB = '乙/原文 #100% (稿).md';
+	const pathA = vault + '/' + relA;
+	const pathB = vault + '/' + relB;
+	const savedPath = vault + '/收件箱/保存的回答.md';
+	const excerpt = '这是一句明确原文 👍🏽';
+	const source = '# 第一节\n\n## 原文标题\n\n前缀 ' + excerpt + ' 尾句\n';
+	const oldRoot = localStorage.getItem('dsh-doc-reader:notes-root');
+	const oldSettings = localStorage.getItem('dsh-doc-reader:settings');
+	const oldRender = globalThis.__DR_REAL_RENDER__;
+	const previewPosts = [];
+	const savePosts = [];
+	let failFirstSave = true;
+	let deferPreview = false;
+	let releasePreview;
+	const response = (status, data) => respond(status, JSON.stringify(data));
+	const dialog = () => host.querySelector('[data-doc-reader-source-picker]');
+	const sourceButton = () => host.querySelector('[data-doc-reader-note-source-action]');
+	const confirm = () => dialog()?.querySelector('[data-doc-reader-source-save]');
+	const include = () => dialog()?.querySelector('[data-doc-reader-source-include]');
+	const press = element => act(async () => element.click());
+	const pause = () => act(async () => { await sleep(45); });
+	const pick = async rel => {
+		const option = [...dialog().querySelectorAll('[data-doc-reader-source-option]')].find(x => x.dataset.docReaderSourceOption === rel);
+		await press(option);
+		await pause();
+	};
+	const choose = async (start, end) => {
+		const area = dialog().querySelector('[data-doc-reader-source-text]');
+		await act(async () => {
+			area.focus();
+			area.setSelectionRange(start, end);
+			area.dispatchEvent(new dom.window.MouseEvent('mouseup', { bubbles: true }));
+		});
+	};
+	const renderAction = sessionId => act(async () => actionRoot.render(React.createElement(Action, { sessionId, messageId: 'shared-answer' })));
+	routeHandlers.set('/config', () => response(200, { notesDir: vault }));
+	routeHandlers.set('/note-list', () => response(200, { ok: true, library: 'catalog-one', notes: [{ rel: relA, path: pathA }, { rel: relB, path: pathB }] }));
+	routeHandlers.set('/notes/source-preview', async (_url, opts) => {
+		const body = JSON.parse(opts.body);
+		previewPosts.push(body);
+		if (deferPreview) await new Promise(resolve => { releasePreview = resolve; });
+		const data = body.rel === relA
+			? { id: 'source-a', rel: relA, title: '原文文件标题', text: source, headings: [{ offset: source.indexOf('##'), title: '原文标题' }] }
+			: { id: 'source-b', rel: relB, title: '同名笔记', text: '另一篇不同内容', headings: [] };
+		return response(200, { ok: true, ...data });
+	});
+	routeHandlers.set('/notes/save', (_url, opts) => {
+		const body = JSON.parse(opts.body);
+		savePosts.push(body);
+		if (body.citation && failFirstSave) { failFirstSave = false; return response(507, { ok: false }); }
+		return response(200, { ok: true, path: savedPath });
+	});
+	try {
+		localStorage.setItem('dsh-doc-reader:notes-root', JSON.stringify(vault));
+		localStorage.setItem('dsh-doc-reader:settings', JSON.stringify({ lang: 'auto' }));
+		await renderAction('session-A');
+		await press(sourceButton());
+		await pause();
+		check('DR-18 the optional source action presents same-name notes by relative path and requires a selection',
+			dialog()?.querySelectorAll('[data-doc-reader-source-option]').length === 2 && !!confirm()?.disabled
+				&& sourceButton()?.hasAttribute('data-action-ongoing') && savePosts.length === 0);
+		await pick(relA);
+		check('DR-18 preview uses the scoped answer and only the chosen relative path',
+			JSON.stringify(previewPosts.at(-1)) === JSON.stringify({ kind: 'answer', sessionId: 'session-A', messageId: 'shared-answer', rel: relA, library: 'catalog-one' })
+			&& dialog()?.textContent.includes('原文文件标题') && !dialog()?.textContent.includes(vault));
+		await choose(0, source.length);
+		check('DR-18 a multiline selection cannot be confirmed', !!confirm()?.disabled);
+		const offset = source.indexOf(excerpt);
+		await choose(offset, offset + excerpt.length);
+		const preview = dialog()?.querySelector('[data-doc-reader-source-preview]');
+		check('DR-18 confirmation shows the selected relative path, heading and exact excerpt',
+			preview?.textContent.includes(relA) && preview?.textContent.includes('原文标题') && preview?.textContent.includes(excerpt) && !confirm()?.disabled);
+		await openFile(pathB, '# 无关的当前文档');
+		await press(confirm());
+		await pause();
+		check('DR-18 switching the reader before save keeps the explicit source and a failure stays visible',
+			savePosts[0]?.citation?.rel === relA && dialog()?.querySelector('[role="alert"]')?.textContent === 'panel.noteSaveFailed'
+				&& sourceButton()?.getAttribute('data-saved') !== '1');
+		await press(confirm());
+		await pause();
+		check('DR-18 retry resends the identical confirmation and a successful write closes the dialog',
+			JSON.stringify(savePosts[0]) === JSON.stringify(savePosts[1]) && !dialog() && sourceButton()?.getAttribute('data-saved') === '1');
+
+		await renderAction('session-B');
+		await press(sourceButton());
+		await pause();
+		deferPreview = true;
+		await pick(relB);
+		await renderAction('session-C');
+		await act(async () => { if (releasePreview) releasePreview(); await sleep(30); });
+		check('DR-18 switching sessions clears an in-flight source preview even with the same message ID',
+			!dialog() && savePosts.length === 2 && previewPosts.at(-1)?.sessionId === 'session-B');
+		deferPreview = false;
+		await press(sourceButton());
+		await pause();
+		await pick(relA);
+		await choose(offset, offset + excerpt.length);
+		await act(async () => { dialog().dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })); });
+		check('DR-18 cancel discards the selection and writes no answer', !dialog() && savePosts.length === 2);
+		await press(sourceButton());
+		await pause();
+		await press(include());
+		await press(confirm());
+		await pause();
+		check('DR-18 turning off the source sends only the original answer request',
+			JSON.stringify(savePosts.at(-1)) === JSON.stringify({ kind: 'answer', sessionId: 'session-C', messageId: 'shared-answer' }));
+
+		if (RealMarkdownIt) {
+			globalThis.__DR_REAL_RENDER__ = true;
+			const hash = value => {
+				let n = 2166136261;
+				for (let i = 0; i < value.length; i++) n = Math.imul(n ^ value.charCodeAt(i), 16777619);
+				return n >>> 0;
+			};
+			const hit = { excerpt, line: 5, column: 3, lineHash: hash(source.split('\n')[4]), docHash: hash(source), beforeHash: hash(''), afterHash: hash('') };
+			const escapeUrl = value => encodeURIComponent(value).replace(/[!'()*]/gu, ch => '%' + ch.charCodeAt(0).toString(16).toUpperCase());
+			const href = '../' + relA.split('/').map(escapeUrl).join('/') + '#dsh-source=' + escapeUrl(JSON.stringify(hit));
+			const note = '[已确认的出处](' + href + ')\n\n> ' + excerpt + '\n\n---\n\n保存的原回答';
+			files.set(pathA, { status: 200, body: source });
+			await openFile(savedPath, note);
+			const link = () => rootEl.querySelector('.dr-md a[href*="#dsh-source="]');
+			await press(link());
+			await pause();
+			check('DR-18 clicking the rendered citation opens the right encoded filename and locates the original line',
+				rootEl.querySelector('.dr-rename-name')?.textContent === relA.split('/').at(-1)
+					&& rootEl.querySelector('.dr-md [data-dr-mention]')?.textContent.includes(excerpt), rootEl.querySelector('.dr-md')?.textContent);
+			await openFile(pathB, '# 此时主面板的文件');
+			const sideHost = document.createElement('div');
+			document.body.appendChild(sideHost);
+			const sideRoot = createRoot(sideHost);
+			const address = window.__docReaderRightTab.fileAddressFor('session-Side', savedPath);
+			await act(async () => sideRoot.render(React.createElement(componentRefs['sidebar.right.pane.tab'], {
+				contentId: address,
+				useResource: () => ({ status: 'live', value: { absolutePath: savedPath } }),
+			})));
+			await pause();
+			const sideLink = sideHost.querySelector('.dr-md a[href*="#dsh-source="]');
+			await press(sideLink);
+			await pause();
+			check('DR-18 a citation from the right sidebar preserves the exact hit through the main-panel handoff',
+				rootEl.querySelector('.dr-md [data-dr-mention]')?.textContent.includes(excerpt)
+					&& rootEl.querySelector('.dr-rename-name')?.textContent === relA.split('/').at(-1));
+			await act(async () => sideRoot.unmount());
+			sideHost.remove();
+			files.set(pathA, { status: 200, body: '插入的新段落\n\n' + source });
+			await openFile(savedPath, note);
+			await press(link());
+			await pause();
+			check('DR-18 an unchanged original line can relocate with its neighbours after an insertion',
+				rootEl.querySelector('.dr-md [data-dr-mention]')?.textContent.includes(excerpt));
+			const survivingCopy = source.replace(excerpt, '这一行已经修改') + '不同前文\n' + source.split('\n')[4] + '\n';
+			files.set(pathA, { status: 200, body: survivingCopy });
+			await openFile(savedPath, note);
+			await press(link());
+			await pause();
+			check('DR-18 returning to a changed excerpt reports a missing location and does not highlight the wrong line',
+				!!rootEl.querySelector('[data-bl-lost]') && !rootEl.querySelector('.dr-md [data-dr-mention]'),
+				rootEl.querySelector('.dr-stage')?.textContent);
+			await openFile(savedPath, note);
+			routeHandlers.set('/config', () => response(200, { notesDir: '/tmp/dr-answer-a-different-library' }));
+			await press(link());
+			await pause();
+			check('DR-18 a changed library cannot resolve a citation through its former cached root',
+				rootEl.querySelector('.dr-rename-name')?.textContent === '保存的回答.md' && rootEl.textContent.includes('panel.noteSourceUnavailable'));
+		}
+	} finally {
+		await act(async () => actionRoot.unmount());
+		host.remove();
+		routeHandlers.delete('/notes/source-preview');
+		routeHandlers.delete('/note-list');
+		routeHandlers.delete('/notes/save');
+		routeHandlers.delete('/config');
+		for (const filename of [pathA, pathB, savedPath]) files.delete(filename);
+		globalThis.__DR_REAL_RENDER__ = oldRender;
+		if (oldRoot === null) localStorage.removeItem('dsh-doc-reader:notes-root');
+		else localStorage.setItem('dsh-doc-reader:notes-root', oldRoot);
+		if (oldSettings === null) localStorage.removeItem('dsh-doc-reader:settings');
+		else localStorage.setItem('dsh-doc-reader:settings', oldSettings);
+	}
+}
+
 // ---------- note: chat "save as note" action (v1.0.76) ----------
 {
 	const Action = componentRefs['conversation.chat.assistant-actions'];
@@ -5581,7 +5844,7 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 		routeHandlers.set('/notes/save', async (url, opts) => { posted = JSON.parse(opts.body); return respond(200, JSON.stringify({ ok: true, path: notePath })); });
 		await act(async () => { actionRoot.render(React.createElement(Action, { messageId: 'm-7', sessionId: 's-3' })); });
 		const btn = host.querySelector('[data-doc-reader-note-action]');
-		check('note: renders one icon button with its own stylesheet', !!btn && btn.getAttribute('data-doc-reader-note-action') === 'idle' && btn.getAttribute('aria-label') === 'panel.saveAsNote' && host.querySelectorAll('button').length === 1 && !!host.querySelector('style'), host.innerHTML.slice(0, 120));
+		check('note: renders plain save and optional source actions with their own stylesheet', !!btn && btn.getAttribute('data-doc-reader-note-action') === 'idle' && btn.getAttribute('aria-label') === 'panel.saveAsNote' && host.querySelectorAll('button').length === 2 && !!host.querySelector('[data-doc-reader-note-source-action]') && !!host.querySelector('style'), host.innerHTML.slice(0, 120));
 		await act(async () => { btn.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
 		await act(async () => { await sleep(40); });
 		check('note: the click posts kind + session + message (the answer text is read on the Host)', JSON.stringify(posted) === JSON.stringify({ kind: 'answer', sessionId: 's-3', messageId: 'm-7' }), JSON.stringify(posted));
@@ -5597,7 +5860,7 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 		const btn2 = host.querySelector('[data-doc-reader-note-action]');
 		await act(async () => { btn2.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
 		await act(async () => { await sleep(40); });
-		check('note: a Host failure surfaces its reason on the button', host.querySelector('[data-doc-reader-note-action="failed"]')?.getAttribute('aria-label') === 'panel.noteSaveFailed: answer not found in the session log', host.querySelector('[data-doc-reader-note-action]')?.getAttribute('aria-label'));
+		check('note: a Host failure surfaces its reason on the button', host.querySelector('[data-doc-reader-note-action="failed"]')?.getAttribute('aria-label') === 'panel.noteSaveFailed · answer not found in the session log', host.querySelector('[data-doc-reader-note-action]')?.getAttribute('aria-label'));
 		await act(async () => { await sleep(3200); });
 		check('note: the button recovers to idle after a failure', host.querySelector('[data-doc-reader-note-action]')?.getAttribute('data-doc-reader-note-action') === 'idle');
 		routeHandlers.delete('/notes/save');
@@ -6137,8 +6400,19 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 	sel.addRange(range);
 	await act(async () => { rtBtn('quote').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); });
 	await act(async () => { await sleep(30); });
-	check('righttab: quote sends the selection, sourced with the file name, to the chat', quoted.length === 1 && quoted[0] === '> 《rt-book.epub》\n> epub content', JSON.stringify(quoted));
+	check('righttab: quote sends the selection, sourced with the file name, to the chat', quoted.length === 1 && quoted[0] === '《rt-book.epub》\nepub content', JSON.stringify(quoted));
 	check('righttab: quote reports the outcome and clears the selection', statusText().includes('panel.quotedToChat') && sel.toString() === '', statusText());
+	const originalChapter = chapterText.textContent;
+	chapterText.textContent = '右栏文字'.repeat(2200);
+	range.selectNodeContents(chapterText);
+	sel.addRange(range);
+	await act(async () => { rtBtn('quote').dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true })); await sleep(30); });
+	const longRightQuote = host.querySelector('[data-doc-reader-quote-preview]');
+	check('DR-17 the right sidebar previews precisely the same long excerpt',
+		longRightQuote?.querySelector('pre')?.textContent === pureSeam.prepareReaderQuote('rt-book.epub', chapterText.textContent).markdown && quoted.length === 1);
+	await act(async () => { longRightQuote?.querySelector('button').click(); });
+	check('DR-17 cancel in the sidebar inserts no quote', !host.querySelector('[data-doc-reader-quote-preview]') && quoted.length === 1);
+	chapterText.textContent = originalChapter;
 	await act(async () => { bridgeRoot.render(React.createElement('div')); });
 	bridgeHost.remove();
 	// "open in the reader panel": activate the panel, then hand it the file (same order as the tool / command cards)
@@ -6443,8 +6717,15 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 	await act(async () => { await sleep(30); });
 	await act(async () => { await five[0].run(); });
 	await act(async () => { await sleep(40); });
-	check('menus: "quote" sends the selection, sourced with the file name, to the chat', quoted2.length === 1 && quoted2[0] === '> 《ctx-menu.md》\n> ctx target words here', JSON.stringify(quoted2));
+	check('menus: "quote" sends the selection, sourced with the file name, to the chat', quoted2.length === 1 && quoted2[0] === '《ctx-menu.md》\nctx target words here', JSON.stringify(quoted2));
 	check('menus: "quote" reports the outcome in the panel status bar', rootEl.querySelector('.dr-status')?.textContent.includes('panel.quotedToChat'), rootEl.querySelector('.dr-status')?.textContent);
+	const longMenuText = '正式菜单'.repeat(3300);
+	const previewActions = await selectionMenu.resolve({ ...value, text: longMenuText }, signal);
+	await act(async () => { await previewActions.find(a => a.id === 'quote').run(); await sleep(25); });
+	const longMenuPreview = rootEl.querySelector('[data-doc-reader-quote-preview]');
+	check('DR-17 the standard context-menu contribution sends the full selection to the same preview',
+		longMenuPreview?.querySelector('pre')?.textContent === pureSeam.prepareReaderQuote('ctx-menu.md', longMenuText).markdown && quoted2.length === 1);
+	await act(async () => { longMenuPreview?.querySelector('button').click(); });
 	await act(async () => { bRoot.render(React.createElement('div')); });
 	bHost.remove();
 	// "copy": the clipboard, and a note in the status bar (v2.0.2: the note comes when the clipboard has answered)
@@ -9466,9 +9747,16 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 	// ---------- X. v1.0.95: the insert menu — date, time, divider, code block, table, task, quote, link, callout ----------
 	{
 		const pad2 = (n) => String(n).padStart(2, '0');
-		const now = new Date();
-		const DATE = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
-		const TIME = `${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
+		// Capture both sides of the actual click. Opening earlier scenes
+		// can cross a minute boundary or local midnight.
+		const insertedAt = (id, now) => id === 'date'
+			? `a${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}bc`
+			: `a${pad2(now.getHours())}:${pad2(now.getMinutes())}bc`;
+		const pickClock = async id => {
+			const before = new Date();
+			await pick(id);
+			return [before, new Date()].map(now => insertedAt(id, now));
+		};
 		const menu = () => rootEl.querySelector('[data-doc-reader-insert-menu]');
 		const pick = async (id) => { await clickBtn(rootEl.querySelector(`[data-doc-reader-insert-item="${id}"]`)); await act(async () => { await sleep(40); }); };
 		const openMenu = async () => { await clickBtn(rootEl.querySelector('[data-doc-reader-insert]')); await act(async () => { await sleep(20); }); };
@@ -9491,12 +9779,12 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 		check('X-insert: Escape closes it', !menu());
 		await leaveEdit();
 		await ready(1);
-		await pick('date');
-		check('X-insert: the date goes in at the caret and the menu closes', (await saveNow()) === `a${DATE}bc` && !menu(), JSON.stringify(await saveNow()));
+		const dates = await pickClock('date'), savedDate = await saveNow();
+		check('X-insert: the date goes in at the caret and the menu closes', dates.includes(savedDate) && !menu(), JSON.stringify({ dates, savedDate }));
 		await leaveEdit();
 		await ready(1);
-		await pick('time');
-		check('X-insert: the time', (await saveNow()) === `a${TIME}bc`, JSON.stringify(await saveNow()));
+		const times = await pickClock('time'), savedTime = await saveNow();
+		check('X-insert: the time', times.includes(savedTime), JSON.stringify({ times, savedTime }));
 		await leaveEdit();
 		await ready(1);
 		await pick('divider');
@@ -9537,8 +9825,8 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 		// the source editor
 		await ready(1, 'abc', false);
 		check('X-insert: the source editor has the button too', !!menu());
-		await pick('date');
-		check('X-insert: the source editor inserts at the caret', src().value === `a${DATE}bc`, JSON.stringify(src().value));
+		const sourceDates = await pickClock('date');
+		check('X-insert: the source editor inserts at the caret', sourceDates.includes(src().value), JSON.stringify(src().value));
 		await leaveEdit();
 		await ready(1, 'abc', false);
 		await pick('divider');
@@ -9852,6 +10140,9 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 	// ---------- AC. v1.0.102: `[[` autocomplete in both editors ----------
 	{
 		const root0 = '/tmp/acnotes';
+		// The prior backlink scene intentionally used a different library.
+		// Mounting the panel refreshes storage from /config.
+		routeHandlers.set('/config', async () => respond(200, JSON.stringify({ notesDir: root0 })));
 		localStorage.setItem('dsh-doc-reader:notes-root', JSON.stringify(root0));
 		const notesList = [
 			{ path: `${root0}/Alpha.md`, name: 'Alpha', rel: 'Alpha' },
@@ -9862,7 +10153,7 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 		];
 		let acCalls = 0;
 		let acMode = 'ok'; // ok | fail
-		routeHandlers.set('/wiki-notes', async () => { acCalls += 1; return acMode === 'fail' ? respond(502, JSON.stringify({ error: '笔记索引失败:x' })) : respond(200, JSON.stringify({ ok: true, notes: notesList })); });
+		routeHandlers.set('/wiki-notes', async (url) => { if (!url.includes('?fields=1')) acCalls += 1; return acMode === 'fail' ? respond(502, JSON.stringify({ error: '笔记索引失败:x' })) : respond(200, JSON.stringify({ ok: true, notes: notesList })); });
 		const popup = () => rootEl.querySelector('[data-doc-reader-wiki-ac]');
 		const itemEls = () => [...rootEl.querySelectorAll('[data-doc-reader-wiki-ac-item]')];
 		const items = () => itemEls().map((i) => i.getAttribute('data-doc-reader-wiki-ac-item'));
@@ -9958,6 +10249,10 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 		check('AC: with no notes library nothing opens and nothing is fetched', !popup() && acCalls === beforeNone);
 		await leaveEdit();
 		routeHandlers.set('/config', async () => respond(200, JSON.stringify({ notesDir: '/tmp/blnotes' }))); // back to what the backlinks scenes left
+		await scene('x', false);
+		await type(src(), '[[');
+		check('AC: a response containing candidates from a different library is ignored', !popup() && acCalls > beforeNone);
+		await leaveEdit();
 		check('AC: the label exists in en / zh / zh-tw', ['en', 'zh', 'zh-tw'].every((l) => registeredLocales[l]?.['panel.wikiAc']));
 		routeHandlers.delete('/wiki-notes');
 	}
@@ -10733,12 +11028,16 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 		});
 		files.set(`${root0}/模板/会议记录.md`, { status: 200, body: '# {{title}}\n\n日期：{{date}}\n时间：{{time}}\n\n- 议题\n' });
 		const pad2 = (n) => String(n).padStart(2, '0');
-		const now = new Date();
-		const DATE = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
-		const TIME = `${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
-		// v1.0.115: the checks below run a few hundred ms after this line — across a minute boundary the inserted {{time}} is one minute later (seen in a full run at 11:45:09); accept either
-		const TIME_NEXT = `${pad2((now.getHours() + (now.getMinutes() === 59 ? 1 : 0)) % 24)}:${pad2((now.getMinutes() + 1) % 60)}`;
-		const docWithTime = (v) => [TIME, TIME_NEXT].some((tm) => v === `start here\n\n# qw\n\n日期：${DATE}\n时间：${tm}\n\n- 议题\n`);
+		const applyTemplate = async () => {
+			const before = new Date();
+			await clickBtn(rootEl.querySelector('[data-doc-reader-template-item]'));
+			await act(async () => { await sleep(80); });
+			return [before, new Date()].map(now => {
+				const date = `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
+				const time = `${pad2(now.getHours())}:${pad2(now.getMinutes())}`;
+				return `start here\n\n# qw\n\n日期：${date}\n时间：${time}\n\n- 议题\n`;
+			});
+		};
 		const menu = () => rootEl.querySelector('[data-doc-reader-insert-menu]');
 		const items = () => [...rootEl.querySelectorAll('[data-doc-reader-insert-item]')].map((b) => b.getAttribute('data-doc-reader-insert-item'));
 		const tplItems = () => [...rootEl.querySelectorAll('[data-doc-reader-template-item]')].map((b) => b.textContent);
@@ -10759,9 +11058,8 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 		check('AL-template: the way back returns to the items', items().length === 10 && !rootEl.querySelector('[data-doc-reader-template-list]'));
 		await clickBtn(rootEl.querySelector('[data-doc-reader-insert-item="template"]'));
 		await act(async () => { await sleep(60); });
-		await clickBtn(rootEl.querySelector('[data-doc-reader-template-item]'));
-		await act(async () => { await sleep(80); });
-		check('AL-template: picking one inserts the template at the caret — {{title}} is the note\'s name, {{date}} / {{time}} now, blank lines around it as block content', docWithTime(src().value) && !menu(), JSON.stringify(src().value));
+		const expectedTemplates = await applyTemplate();
+		check('AL-template: picking one inserts the template at the caret — {{title}} is the note\'s name, {{date}} / {{time}} now, blank lines around it as block content', expectedTemplates.includes(src().value) && !menu(), JSON.stringify(src().value));
 		check('AL-template: … the caret sits at the end of what was inserted, and the draft is dirty', src().selectionStart === src().value.length && btnByTitle('panel.save')?.disabled === false, `${src().selectionStart}/${src().value.length}`);
 		await leaveEdit();
 		// no folder set: no item; an empty folder says so; a failed listing says to set the folder
@@ -10796,9 +11094,8 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 		await openMenu();
 		await clickBtn(rootEl.querySelector('[data-doc-reader-insert-item="template"]'));
 		await act(async () => { await sleep(60); });
-		await clickBtn(rootEl.querySelector('[data-doc-reader-template-item]'));
-		await act(async () => { await sleep(80); });
-		check('AL-template (WYSIWYG): the template goes in at the caret of the active row, the caret at the end of what it holds', docWithTime(await saveNow()) && !!area() && area().selectionStart === area().value.length && !menu(), JSON.stringify([await saveNow(), area()?.value]));
+		const expectedRows = await applyTemplate(), savedRow = await saveNow();
+		check('AL-template (WYSIWYG): the template goes in at the caret of the active row, the caret at the end of what it holds', expectedRows.includes(savedRow) && !!area() && area().selectionStart === area().value.length && !menu(), JSON.stringify([savedRow, area()?.value]));
 		await leaveEdit();
 		check('AL-template: the labels exist in en / zh / zh-tw', ['en', 'zh', 'zh-tw'].every((l) => ['panel.insertTemplate', 'panel.templateListTitle', 'panel.templateNone', 'panel.templateBack', 'panel.templateNeedFolder'].every((k) => registeredLocales[l]?.[k])));
 		localStorage.removeItem('dsh-doc-reader:notes-root');
@@ -11136,7 +11433,14 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 	{
 		const src = fs.readFileSync(new URL('../client.js', import.meta.url), 'utf8');
 		check('AT-trail: a blank line right after a list item is a top-level row (the v1.0.119 join into the list group is gone); its item record carries afterList and commits through spliceAfterList', !/trailsList|lastTopList/u.test(src) && /const afterList = !!\(s\.group === -1 && s\.unit === 'para' && segs\[i - 1\] && segs\[i - 1\]\.unit === 'item' && segs\[i - 1\]\.group !== -1 && segs\[i - 1\]\.end === s\.start\);/u.test(src) && /commit: \(next\) => \(afterList && next !== '' \? spliceAfterList\(i, next\) : splice\(i, next \+ nl\)\)/u.test(src) && /const spliceAfterList = \(i, next\) => \{/u.test(src) && /onChange\(valueRef\.current\.slice\(0, s\.start\) \+ '\\n' \+ next \+ valueRef\.current\.slice\(s\.end\)\);/u.test(src));
-		check('AT-struct: an empty bullet after an open list is not a setext line — the structural verdict skips "-"/"- " when a list item precedes it in the block', /const itemLineBefore = \(k\) => lines\.slice\(0, k\)\.some\(\(pl\) => \/\^ \{0,3\}\(\?:\[-\*\+\]\|\\d\{1,9\}\[\.\)\]\)\(\?:\[ \\t\]\|\$\)\/\.test\(pl\) && !WW_THEMATIC_RE\.test\(pl\)\);/u.test(src) && /const structuralHit = lines\.some\(\(l, k\) => WW_STRUCTURAL_RE\.test\(l\) && !\(\/\^\\s\{0,3\}-\\s\*\$\/\.test\(l\) && itemLineBefore\(k\)\)\);/u.test(src));
+		const openList = 'para\n- task\n-\n- \n';
+		const parts = pureSeam.splitMdUnits(openList);
+		const underlined = pureSeam.splitMdUnits('para\n- \n');
+		check('AT-struct: bare and spaced empty bullets stay in an open list while a lone dash underlines a paragraph',
+			parts.map(p => p.unit).join() === 'para,item,item,item' &&
+			parts.slice(1).every(p => p.group === parts[1].group) &&
+			parts.map(p => openList.slice(p.start, p.end)).join('') === openList &&
+			underlined.length === 1 && underlined[0].unit === 'plain', JSON.stringify({ parts, underlined }));
 		const topRow = () => { const a = area(); return !!a && !a.closest('ul') && !a.closest('ol'); }; // the active row is not inside any list
 		const contLine = (k) => [...document.querySelectorAll('article.dr-ww li[data-ww-unit] .dr-ww-line')][k];
 		// the reader's first report: Enter at the end of the item's last line, then type
@@ -13003,6 +13307,1978 @@ check('md: title bar shows filename', rootEl.querySelector('.dr-rename-name')?.t
 	if (settingsBefore === null) localStorage.removeItem('dsh-doc-reader:settings'); else localStorage.setItem('dsh-doc-reader:settings', settingsBefore);
 	localStorage.removeItem('dsh-doc-reader:session');
 	for (const k of Object.keys(localStorage)) if (k.startsWith('dsh-doc-reader:draft:')) localStorage.removeItem(k);
+}
+
+// ---------- DR-42–46: library links, search and navigation ----------
+async function withLibraryScene(key, notesRoot, run) {
+	const priorRoutes = new Map(routeHandlers);
+	const priorFiles = new Map(files);
+	const priorStorage = Object.entries(localStorage);
+	const priorRender = globalThis.__DR_REAL_RENDER__;
+	const query = (selector) => rootEl.querySelector(selector);
+	const settle = (ms = 0) => act(async () => { await sleep(ms); });
+	const click = (el, extra = {}) => act(async () => {
+		el?.dispatchEvent(new dom.window.MouseEvent('click', { bubbles: true, cancelable: true, ...extra }));
+	});
+	const keydown = (el, key, extra = {}) => act(async () => {
+		el?.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...extra }));
+	});
+	const setValue = (el, value) => act(async () => {
+		if (!el) return;
+		const select = el.tagName === 'SELECT';
+		const proto = select ? dom.window.HTMLSelectElement.prototype : el.tagName === 'TEXTAREA'
+			? dom.window.HTMLTextAreaElement.prototype : dom.window.HTMLInputElement.prototype;
+		Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
+		el.dispatchEvent(new dom.window.Event(select ? 'change' : 'input', { bubbles: true }));
+	});
+	const stage = (rel, body) => {
+		const path = `${notesRoot}/${rel}`;
+		files.set(path, { status: 200, body });
+		return path;
+	};
+	const reply = (status, data) => respond(status, JSON.stringify(data));
+	try {
+		localStorage.clear(); // private jsdom storage, isolated from earlier test scenes
+		localStorage.setItem('dsh-doc-reader:notes-root', JSON.stringify(notesRoot));
+		localStorage.setItem('dsh-doc-reader:settings', JSON.stringify({ mdWysiwyg: false, autosave: false }));
+		routeHandlers.set('/config', () => reply(200, { notesDir: notesRoot }));
+		routeHandlers.set('/backlinks', () => reply(200, { ok: true, links: [], unlinked: [] }));
+		globalThis.__DR_REAL_RENDER__ = true;
+		await act(async () => { root.render(React.createElement(Panel, { key })); });
+		await run({ query, settle, click, keydown, setValue, stage, reply, notesRoot });
+	} finally {
+		await act(async () => { root.render(React.createElement('div')); });
+		routeHandlers.clear();
+		for (const [suffix, handler] of priorRoutes) routeHandlers.set(suffix, handler);
+		files.clear();
+		for (const [path, file] of priorFiles) files.set(path, file);
+		localStorage.clear();
+		for (const [name, value] of priorStorage) localStorage.setItem(name, value);
+		globalThis.__DR_REAL_RENDER__ = priorRender;
+	}
+}
+
+// DR-42.4: the click must use the agreed resolution status and preserve the referring note.
+await withLibraryScene('dr42-wiki', '/tmp/dr42-vault', async ({ query, settle, click, keydown, stage, reply }) => {
+	const sourcePath = stage('日志/记录.md', '# 记录\n\n[[Plan#要点]] · [[范围未知]] · [[旧版歧义]] · [[晚到]]\n\n![[Plan]]');
+	const otherPath = stage('别篇.md', '# 别篇');
+	const paths = [stage('A/Plan.md', '# 方案甲\n\n## 要点\n\n甲的内容'), stage('项目资料/Plan.md', '# 方案乙\n\n## 要点\n\n乙的内容')];
+	const choices = ['A/Plan.md', '项目资料/Plan.md'].map((rel, i) => ({ path: paths[i], rel, name: 'Plan' }));
+	const ambiguous = () => reply(409, { status: 'ambiguous', ambiguous: true, candidates: 2, choices });
+	routeHandlers.set('/embed?', ambiguous);
+	const pending = [];
+	const headProbes = [];
+	const writes = [];
+	routeHandlers.set('/file/', (url, opts) => {
+		if (opts.method === 'HEAD') headProbes.push(decodeURIComponent(url.split('/file/')[1] ?? ''));
+		return null;
+	});
+	for (const endpoint of ['/save', '/create']) routeHandlers.set(endpoint, (url, opts) => {
+		if (opts.method === 'POST') writes.push(url);
+		return reply(200, { ok: true });
+	});
+	routeHandlers.set('/resolve?', (url) => {
+		const target = new URL(url, 'http://localhost').searchParams.get('target');
+		switch (target) {
+			case 'Plan': return ambiguous();
+			case '范围未知': return reply(409, { status: 'incomplete', scope: { noteLimit: true } });
+			case '旧版歧义': return reply(200, { ok: true, ambiguous: true, candidates: 2, path: paths[0] });
+			case '晚到': return new Promise((resolve) => pending.push(resolve));
+			default: return reply(404, { error: 'not found' });
+		}
+	});
+	const link = (target) => query(`article a[data-dr-wiki-target="${target}"]`);
+	const dialog = () => document.querySelector('[data-dr-wiki-choices]');
+	const buttons = () => [...(dialog()?.querySelectorAll('button[data-dr-wiki-choice]') ?? [])];
+	const path = () => query('.dr-path')?.value;
+	const note = () => query('article.dr-md')?.textContent;
+	const status = () => query('.dr-status-msg')?.textContent ?? '';
+	await typeIntoPath(sourcePath);
+	await act(async () => { link('Plan')?.dispatchEvent(new dom.window.MouseEvent('mouseover', { bubbles: true })); });
+	await settle(480);
+	check('DR-42: a hover preview reports ambiguity and the embed remains unresolved',
+		document.querySelector('[data-doc-reader-preview]')?.textContent.includes('panel.wikiAmbiguous')
+		&& !!query('.dr-wiki-embed[data-dr-wiki-target="Plan"]') && !query('.dr-embed [data-dr-open-path]'));
+	await keydown(rootEl, 'Escape');
+	await act(async () => { link('Plan')?.focus(); });
+	await click(link('Plan'));
+	await settle(40);
+	check('DR-42: ambiguous resolution shows both relative paths and does not probe a candidate',
+		path() === sourcePath && buttons().length === 2 && choices.every((c) => buttons().some((b) => b.dataset.drWikiChoice === c.path && b.textContent.includes(c.rel)))
+		&& buttons()[0] === document.activeElement && !paths.some((p) => headProbes.includes(p)), JSON.stringify({ choices: buttons().map((b) => b.textContent), headProbes }));
+	await keydown(dialog()?.contains(document.activeElement) ? document.activeElement : (dialog() ?? rootEl), 'Escape');
+	await settle(20);
+	check('DR-42: Escape dismisses the choices and leaves the source unchanged',
+		!dialog() && path() === sourcePath && note()?.includes('Plan#要点') && writes.length === 0 && document.activeElement === link('Plan'));
+	await click(link('Plan'));
+	await settle(30);
+	const scrollBefore = dom.window.Element.prototype.scrollIntoView;
+	let headingReached = false;
+	try {
+		dom.window.Element.prototype.scrollIntoView = function () {
+			if (this.matches('h2') && this.textContent === '要点') headingReached = true;
+		};
+		await click(buttons().find((b) => b.dataset.drWikiChoice === paths[1]));
+		await settle(140);
+	} finally {
+		dom.window.Element.prototype.scrollIntoView = scrollBefore;
+	}
+	check('DR-42: choosing the second same-named note opens its heading and makes no writes',
+		!dialog() && path() === paths[1] && note()?.includes('乙的内容') && !headProbes.includes(paths[0]) && writes.length === 0 && headingReached,
+		JSON.stringify({ path: path(), headProbes, writes, headingReached }));
+	await typeIntoPath(sourcePath);
+	await click(link('范围未知'));
+	await settle(35);
+	check('DR-42: an incomplete search gives a scope warning instead of a missing-note prompt',
+		path() === sourcePath && !dialog() && status().includes('panel.wikiIncomplete') && !status().includes('panel.wikiNotFound') && writes.length === 0,
+		status());
+	await click(link('旧版歧义'));
+	await settle(35);
+	check('DR-42: a legacy ambiguous 200 without choices does not follow its provisional path',
+		path() === sourcePath && !dialog() && !headProbes.includes(paths[0]) && status().includes('panel.wikiAmbiguous'), status());
+	await click(link('晚到'));
+	const awaitingChoices = pending.length === 1;
+	await typeIntoPath(otherPath);
+	await act(async () => { pending.shift()?.(ambiguous()); });
+	await settle(40);
+	check('DR-42: a late ambiguous answer cannot open a chooser over another note',
+		awaitingChoices && path() === otherPath && note()?.includes('别篇') && !dialog() && pending.length === 0);
+	await typeIntoPath(sourcePath);
+	await click(link('晚到'));
+	const awaitingNote = pending.length === 1;
+	await typeIntoPath(otherPath);
+	await act(async () => { pending.shift()?.(reply(200, { ok: true, path: paths[0] })); });
+	await settle(40);
+	check('DR-42: a late successful answer cannot replace the current note',
+		awaitingNote && path() === otherPath && !headProbes.includes(paths[0]) && pending.length === 0 && writes.length === 0);
+	check('DR-42: all three supported languages include the new resolution messages',
+		['en', 'zh', 'zh-tw'].every((l) => registeredLocales[l]?.['panel.wikiIncomplete'] && registeredLocales[l]?.['panel.wikiAmbiguous']));
+});
+
+function noteListFixture(notesRoot, relativePaths) {
+	return relativePaths.map((rel) => ({
+		path: `${notesRoot}/${rel}`, rel, name: rel.slice(rel.lastIndexOf('/') + 1).replace(/\.(?:markdown|md)$/iu, ''),
+	}));
+}
+
+function hitFixture(notesRoot, rel, line, source, needle, snippet = source) {
+	let lineHash = 0x811c9dc5;
+	for (let n = 0; n < source.length; n += 1) lineHash = Math.imul(lineHash ^ source.charCodeAt(n), 0x01000193);
+	return { ...noteListFixture(notesRoot, [rel])[0], line, text: source.trim().slice(0, 240),
+		lineHash: lineHash >>> 0, column: source.indexOf(needle), snippet };
+}
+
+function libraryFindDriver({ query, settle, click, setValue }) {
+	const field = () => query('input[data-dr-find]');
+	const active = () => query('.dr-find[data-active="true"]');
+	const rows = () => [...(active()?.querySelectorAll('button[data-dr-find-row]') ?? [])];
+	const focus = async () => {
+		await act(async () => { field()?.focus(); });
+		// A successful keyboard open may leave the collapsed input focused.
+		if (!active()) await click(field());
+		await settle(30);
+	};
+	const mode = async (name) => {
+		await click(query(`button[data-dr-find-mode="${name}"]`));
+		await settle(30);
+	};
+	const input = async (term) => {
+		await setValue(field(), term);
+		await settle(245); // 180ms debounce plus a React commit
+	};
+	const chosen = () => {
+		const id = field()?.getAttribute('aria-activedescendant');
+		return id ? document.getElementById(id) : null;
+	};
+	return { field, active, rows, focus, mode, input, chosen,
+		row: (path, line) => rows().find((r) => r.dataset.drFindRow === path && (line === undefined || Number(r.dataset.line) === line)),
+		dir: () => query('select[data-dr-find-dir]'),
+		more: () => query('button[data-dr-find-more]'),
+		retry: () => query('[data-dr-find-retry]'),
+		status: () => query('.dr-find-status')?.textContent ?? '',
+	};
+}
+
+// Finder filters, folder boundaries and ranking through the mounted reader.
+await withLibraryScene('dr58-find-boundaries', '/tmp/dr58-find-boundaries-vault', async (scene) => {
+	const { notesRoot, query, settle, click, setValue, stage, reply } = scene;
+	const find = libraryFindDriver(scene);
+	const notes = noteListFixture(notesRoot, ['上一份.md', '当前.md', '项目/方案复盘 周期.md', '项目/后续/周期材料.md', '项目归档/周期存档.md', '年度安排.md']);
+	for (const note of notes) stage(note.rel, '# ' + note.name);
+	const [priorNote, current, byName, nested, sibling, byAlias] = notes;
+	const rich = [
+		priorNote, current,
+		{ ...byName, aliases: ['旧版方案'], tags: ['release'], status: 'Done', date: '2026-04-21' },
+		{ ...nested, aliases: ['方案草稿'], tags: ['release'], status: 'done', date: '2026-04-21' },
+		{ ...sibling, tags: ['release'], status: 'Open', date: '2026-04-21' },
+		{ ...byAlias, aliases: ['方案'] },
+	];
+	const facets = { tags: ['release'], statuses: ['Done', 'Open'], dates: ['2026-04-21'], partial: false };
+	const pending = Promise.withResolvers();
+	let fieldRequests = 0;
+	routeHandlers.set('/note-list', (url) => {
+		const fields = new URL(url, 'http://localhost').searchParams.has('fields');
+		if (fields && ++fieldRequests === 1) return pending.promise;
+		return reply(200, { ok: true, root: notesRoot, notes: fields ? rich : notes, scope: {}, scanned: notes.length,
+			truncated: false, ...(fields ? { fields: facets } : {}) });
+	});
+	const resultPaths = () => find.rows().map(row => row.dataset.drFindRow);
+	const shows = (...expected) => JSON.stringify(resultPaths().sort()) === JSON.stringify(expected.map(note => note.path).sort());
+	const filter = name => query(`[data-dr-find-filter="${name}"]`);
+	const keys = ['tag', 'status', 'dateFrom', 'dateTo'];
+	const clear = () => query('[data-dr-find-clear]');
+	await typeIntoPath(priorNote.path);
+	await typeIntoPath(current.path);
+	await find.focus();
+	check('DR-44: empty name search shows exactly the recently opened notes in recency order',
+		find.field()?.value === '' && resultPaths().join() === [current.path, priorNote.path].join(), resultPaths());
+
+	await click(query('[data-dr-find-filters]'));
+	const loading = keys.every(key => filter(key)?.disabled === true)
+		&& query('#dr-find-fields small')?.textContent === 'panel.loading' && fieldRequests === 1;
+	await act(async () => { pending.resolve(reply(503, { error: 'test metadata unavailable' })); });
+	check('DR-58: field controls stay disabled while metadata loads and when it is unavailable',
+		loading && keys.every(key => filter(key)?.disabled === true)
+		&& query('#dr-find-fields small')?.textContent === 'panel.findFieldsUnavailable',
+		JSON.stringify({ loading, disabled: keys.map(key => filter(key)?.disabled), notice: query('#dr-find-fields small')?.textContent }));
+	await click(query('[data-dr-find-refresh]'));
+	await settle();
+	check('DR-58: retrying metadata enables the field controls when their options are ready',
+		fieldRequests === 2 && keys.every(key => filter(key)?.disabled === false)
+		&& [...(filter('status')?.options ?? [])].some(option => option.value === 'Done') && !clear());
+
+	await find.input('周期');
+	await setValue(find.dir(), '项目');
+	const chosenDirectory = shows(byName, nested);
+	await setValue(find.dir(), '/');
+	await setValue(query('.dr-find form input'), '项目/');
+	await click(query('.dr-find form button[type="submit"]'));
+	check('DR-44: a chosen or typed folder includes descendants within its path boundary',
+		chosenDirectory && find.dir()?.value === '项目' && shows(byName, nested), resultPaths());
+	await setValue(find.dir(), '');
+	await setValue(filter('status'), 'Done');
+	check('DR-58: one status selection finds both case spellings and excludes another status',
+		filter('status')?.value === 'Done' && shows(byName, nested), resultPaths());
+
+	await setValue(filter('status'), '');
+	await find.input('方案');
+	check('DR-58: an exact alias outranks a filename prefix, which outranks a weaker alias match',
+		resultPaths().join() === [byAlias.path, byName.path, nested.path].join()
+		&& find.row(byAlias.path)?.querySelector('.dr-find-alias')?.textContent.endsWith('方案')
+		&& find.row(byName.path)?.querySelector('.dr-find-file')?.textContent === byName.name
+		&& !find.row(byName.path)?.querySelector('.dr-find-alias')
+		&& find.row(nested.path)?.querySelector('.dr-find-alias')?.textContent.endsWith('方案草稿'),
+		find.rows().map(row => row.textContent).join(' / '));
+
+	await find.input('周期');
+	await setValue(filter('tag'), 'release');
+	await setValue(filter('status'), 'Open');
+	await setValue(filter('dateFrom'), '2026-04-20');
+	await setValue(filter('dateTo'), '2026-04-21');
+	const filtersApplied = keys.every(key => !!filter(key)?.value) && shows(sibling);
+	const clearButton = clear();
+	await click(clearButton);
+	check('DR-58: clear filters empties all four controls and restores the results for the same query',
+		filtersApplied && clearButton?.textContent === 'panel.findClearFilters' && !clear()
+		&& keys.every(key => filter(key)?.value === '') && find.field()?.value === '周期' && shows(byName, nested, sibling),
+		JSON.stringify({ filters: keys.map(key => filter(key)?.value), results: resultPaths() }));
+});
+
+// Navigation keeps a bounded history and restores positions within one note.
+await withLibraryScene('dr46-navigation-limit', '/tmp/dr46-navigation-limit-vault', async ({ query, click, keydown, setValue, stage }) => {
+	const titles = Array.from({ length: 62 }, (_, i) => '笔记 ' + (i + 1));
+	const paths = titles.map((title, i) => stage(`note-${i + 1}.md`, '# ' + title));
+	const title = () => query('article.dr-md h1')?.textContent;
+	const nav = direction => query(`button[data-dr-nav="${direction}"]`);
+	const opened = [];
+	for (const path of paths) {
+		await setValue(query('.dr-path'), path);
+		await keydown(query('.dr-path'), 'Enter');
+		opened.push(title());
+	}
+	const visited = [];
+	while (nav('back')?.disabled === false && visited.length < paths.length) {
+		await click(nav('back'));
+		visited.push(title());
+	}
+	check('DR-46: 62 opens retain the latest 60 back destinations in reverse visit order',
+		opened.join() === titles.join() && visited.join() === titles.slice(1, -1).reverse().join()
+		&& nav('back')?.disabled === true && nav('forward')?.disabled === false,
+		JSON.stringify({ opened: opened.filter(Boolean).length, visited: visited.length, oldest: visited.at(-1), backDisabled: nav('back')?.disabled }));
+});
+
+await withLibraryScene('dr46-late-missing-back', '/tmp/dr46-late-missing-back-vault', async ({ query, click, stage, reply }) => {
+	const first = stage('第一篇.md', '# 第一篇');
+	const second = stage('第二篇.md', '# 第二篇');
+	const latest = stage('新页面.md', '# 新页面');
+	const response = Promise.withResolvers();
+	const back = () => query('button[data-dr-nav="back"]');
+	const path = () => query('.dr-path')?.value;
+	let waiting = true;
+	let staleSignal;
+	await typeIntoPath(first);
+	await typeIntoPath(second);
+	routeHandlers.set('/file/', (url, opts) => {
+		if (waiting && opts.method === 'HEAD' && decodeURIComponent(url.split('/file/')[1] ?? '') === first) {
+			waiting = false;
+			staleSignal = opts.signal;
+			return response.promise; // deliver the old response even when the client aborts it
+		}
+		return null;
+	});
+	await click(back());
+	await typeIntoPath(latest);
+	await act(async () => { response.resolve(reply(404, { error: 'stale missing note' })); });
+	const current = path();
+	const message = query('.dr-status-msg')?.textContent ?? '';
+	const canGoBack = back()?.disabled === false;
+	await click(back());
+	const afterBack = path();
+	await click(back());
+	check('DR-46: a late missing HEAD for a superseded Back leaves the new page and both return points intact',
+		staleSignal?.aborted === true && current === latest && canGoBack && !message.includes('panel.navMissing')
+		&& afterBack === second && path() === first && back()?.disabled === true,
+		JSON.stringify({ current, message, canGoBack, afterBack, last: path() }));
+});
+
+await withLibraryScene('dr46-same-note-anchor', '/tmp/dr46-same-note-anchor-vault', async ({ query, settle, click, stage, reply }) => {
+	const other = stage('前一篇.md', '# 前一篇');
+	const current = stage('当前.md', '# 当前\n\n[[当前.md#目标章节]]\n\n## 目标章节\n\n正文');
+	const reading = () => query('.dr-stage .dr-scroll');
+	const path = () => query('.dr-path')?.value;
+	const back = () => query('button[data-dr-nav="back"]');
+	routeHandlers.set('/resolve?', (url) => new URL(url, 'http://localhost').searchParams.get('target') === '当前.md'
+		? reply(200, { ok: true, path: current }) : reply(404, {}));
+	await typeIntoPath(other);
+	await typeIntoPath(current);
+	await act(async () => {
+		if (reading()) {
+			reading().scrollTop = 121;
+			reading().dispatchEvent(new dom.window.Event('scroll'));
+		}
+	});
+	const scrollBefore = dom.window.Element.prototype.scrollIntoView;
+	let reachedHeading = false;
+	try {
+		dom.window.Element.prototype.scrollIntoView = function (...args) {
+			if (this.matches('article.dr-md h2') && this.textContent === '目标章节') reachedHeading = true;
+			return scrollBefore.call(this, ...args);
+		};
+		await click(query('article a[data-dr-wiki-heading="目标章节"]'));
+		await settle(90);
+	} finally { dom.window.Element.prototype.scrollIntoView = scrollBefore; }
+	const stayedOnNote = path() === current;
+	await click(back());
+	await settle(70);
+	check('DR-46: Back from a same-note heading restores its prior reading position',
+		reachedHeading && stayedOnNote && path() === current && reading()?.scrollTop === 121 && back()?.disabled === false,
+		JSON.stringify({ reachedHeading, stayedOnNote, path: path(), scroll: reading()?.scrollTop }));
+});
+
+await withLibraryScene('dr46-same-note-hit', '/tmp/dr46-same-note-hit-vault', async (scene) => {
+	const { notesRoot, query, settle, click, stage, reply } = scene;
+	const find = libraryFindDriver(scene);
+	const other = stage('前一篇.md', '# 前一篇');
+	const rel = '当前.md';
+	const term = '进度标记';
+	const first = '第一条进度标记';
+	const second = '第二条进度标记';
+	const current = stage(rel, `# 当前\n\n${first}\n\n## 详情\n\n${second}`);
+	const cursors = [];
+	routeHandlers.set('/note-list', () => reply(200, { ok: true, root: notesRoot, notes: noteListFixture(notesRoot, ['前一篇.md', rel]), scope: {} }));
+	routeHandlers.set('/note-search?', (url) => {
+		const params = new URL(url, 'http://localhost').searchParams;
+		if (params.get('q') !== term) return reply(400, { error: 'unexpected query' });
+		const cursor = params.get('cursor');
+		cursors.push(cursor);
+		const row = cursor ? hitFixture(notesRoot, rel, 7, second, term) : hitFixture(notesRoot, rel, 3, first, term);
+		return reply(200, { ok: true, root: notesRoot, rows: [row], matched: cursor ? 2 : 1, scanned: 1, scope: {},
+			nextCursor: cursor ? null : 'page-two' });
+	});
+	const reading = () => query('.dr-stage .dr-scroll');
+	const list = () => query('#dr-find-list');
+	const path = () => query('.dr-path')?.value;
+	await typeIntoPath(other);
+	await typeIntoPath(current);
+	await find.focus();
+	await find.mode('body');
+	await find.input(term);
+	await click(find.more());
+	await settle();
+	await act(async () => {
+		if (reading()) {
+			reading().scrollTop = 186;
+			reading().dispatchEvent(new dom.window.Event('scroll'));
+		}
+		if (list()) list().scrollTop = 57;
+	});
+	await click(find.row(current, 7));
+	await settle(70);
+	const jumped = path() === current && !find.active()
+		&& query('article [data-dr-mention]')?.closest('p')?.textContent === second;
+	await click(query('button[data-dr-nav="back"]'));
+	await settle(245);
+	check('DR-46: Back from a same-note search hit restores both pages, the selected hit and both scroll positions',
+		jumped && path() === current && reading()?.scrollTop === 186 && find.active() && find.field()?.value === term
+		&& find.rows().map(row => row.dataset.line).join() === '3,7' && find.chosen() === find.row(current, 7)
+		&& list()?.scrollTop === 57 && document.activeElement === find.field()
+		&& cursors.length === 4 && cursors.join() === ',page-two,,page-two',
+		JSON.stringify({ jumped, path: path(), reading: reading()?.scrollTop, list: list()?.scrollTop, cursors, selected: find.chosen()?.dataset.line }));
+});
+
+await withLibraryScene('dr44-quick-open', '/tmp/dr44-vault', async (scene) => {
+	const { notesRoot, query, settle, click, keydown, stage, reply } = scene;
+	const start = stage('刚读过.md', '# 正在编辑\n\n保留选区');
+	const memo = stage('项目资料/会议纪要.md', '# 从未打开过\n\n评审记录');
+	const firstPlan = stage('A/方案.md', '# 目录 A');
+	const secondPlan = stage('项目资料/方案.md', '# 项目资料目录');
+	const followup = stage('项目资料/方案复盘.md', '# 后续');
+	const notes = noteListFixture(notesRoot, ['项目资料/方案复盘.md', 'A/方案.md', '项目资料/会议纪要.md', '项目资料/方案.md', '刚读过.md']);
+	let listCalls = 0;
+	routeHandlers.set('/note-list', () => {
+		listCalls += 1;
+		return reply(200, { ok: true, root: notesRoot, notes, scope: {}, scanned: notes.length, truncated: false });
+	});
+	const find = libraryFindDriver(scene);
+	const path = () => query('.dr-path')?.value;
+	await typeIntoPath(start);
+	await click(btnByTitle('panel.editDocument'));
+	await settle(25);
+	const editor = query('textarea.dr-editor');
+	await act(async () => {
+		editor?.focus();
+		editor?.setSelectionRange(3, 6);
+	});
+	check('DR-44: the idle reader and its file tree do not request the note list', !!find.field() && listCalls === 0 && !find.active());
+	await find.focus();
+	check('DR-44: selecting the search field fetches the library once and empty input puts the recent note first',
+		listCalls === 1 && find.rows()[0]?.dataset.drFindRow === start && document.activeElement === find.field(),
+		JSON.stringify({ listCalls, rows: find.rows().map((r) => r.textContent) }));
+	await find.input('会纪');
+	check('DR-44: a Chinese fuzzy query finds a note that has never been opened',
+		find.row(memo)?.textContent.includes('项目资料/会议纪要.md') && !find.row(start), find.rows().map((r) => r.textContent).join(' / '));
+	await keydown(find.field(), 'Escape');
+	await settle(20);
+	check('DR-44: Escape closes the search and restores the original edit selection and focus',
+		!find.active() && path() === start && !!editor && document.activeElement === editor && editor.selectionStart === 3 && editor.selectionEnd === 6,
+		JSON.stringify({ path: path(), focus: document.activeElement?.className, selection: [editor?.selectionStart, editor?.selectionEnd] }));
+	await find.focus();
+	await find.input('项目资料/会议');
+	check('DR-44: a name query can match the full relative path', !!find.row(memo) && find.rows().length === 1);
+	await find.input('方案');
+	const rows = find.rows();
+	check('DR-44: exact names rank ahead of a longer match and identical names show their directories',
+		rows.length === 3 && rows[2] === find.row(followup)
+		&& find.row(firstPlan)?.textContent.includes('A/方案.md') && find.row(secondPlan)?.textContent.includes('项目资料/方案.md'),
+		rows.map((r) => r.textContent).join(' / '));
+	await keydown(find.field(), 'Enter', { isComposing: true });
+	await settle(35);
+	check('DR-44: confirming Chinese input does not open a note', path() === start && !!find.active());
+	const initialSelection = find.chosen();
+	await keydown(find.field(), 'ArrowDown');
+	const nextSelection = find.chosen();
+	check('DR-44: arrow keys change the accessible result selection without leaving the input',
+		!!nextSelection && nextSelection !== initialSelection && document.activeElement === find.field());
+	const expected = nextSelection?.dataset.drFindRow;
+	await keydown(find.field(), 'Enter');
+	await settle(60);
+	check('DR-44: Enter opens the highlighted candidate and closes the search',
+		!!expected && path() === expected && !find.active(), JSON.stringify({ expected, path: path() }));
+});
+
+await withLibraryScene('dr45-content-search', '/tmp/dr45-vault', async (scene) => {
+	const { notesRoot, query, settle, click, setValue, stage, reply } = scene;
+	const find = libraryFindDriver(scene);
+	const intro = stage('入口.md', '# 搜索测试入口');
+	const relA = '项目资料/评审原件.md';
+	const relB = '项目资料/另一次评审.md';
+	const relDup = '项目资料/重复.md';
+	const relGone = '项目资料/已删除.md';
+	const phrase = '延期两周';
+	const lineA = '审阅确认延期两周，与供应商协调。';
+	const lineB = '第二批命中延期两周。不应替换第一批。';
+	const pathA = stage(relA, '# 原件\n\n第 3 行后来变化\n\n' + lineA);
+	const pathB = stage(relB, '# 另一次评审\n\n' + lineB + '\n\n仍然延期两周。');
+	const duplicate = '完全相同的重复原句';
+	const pathDup = stage(relDup, '# 记录\n\n原位置不再匹配\n\n' + duplicate + '\n\n' + duplicate);
+	const pathGone = stage(relGone, '# 记录\n\n要找的消失原句');
+	const notes = noteListFixture(notesRoot, ['入口.md', relA, relB, relDup, relGone]);
+	const rowsA = [hitFixture(notesRoot, relA, 3, lineA, phrase, '确认延期两周，与供应商协调')];
+	const rowsB = [hitFixture(notesRoot, relB, 3, lineB, phrase), hitFixture(notesRoot, relB, 5, '仍然延期两周。', phrase)];
+	const page = (rows, changes = {}) => reply(200, { ok: true, root: notesRoot, rows, scope: {},
+		scanned: 4, truncated: false, nextCursor: null, matched: rows.length, ...changes });
+	const requests = [];
+	let oldReply;
+	let retryOk = false;
+	let expiredOnce = false;
+	routeHandlers.set('/note-list', () => reply(200, { ok: true, root: notesRoot, notes, scope: {}, scanned: notes.length, truncated: false }));
+	routeHandlers.set('/note-search', (url, opts) => {
+		const params = new URL(url, 'http://localhost').searchParams;
+		const req = { q: params.get('q'), dir: params.get('dir'), cursor: params.get('cursor'), signal: opts.signal };
+		requests.push(req);
+		switch (req.q) {
+			case '过时查询': return new Promise((resolve) => { oldReply = resolve; }); // intentionally ignores abort
+			case phrase: return req.cursor === '批次 2' ? page(rowsB, { matched: 3 }) : page(rowsA, { nextCursor: '批次 2', matched: 3 });
+			case '确实不存在': return page([]);
+			case '受扫描限制': return page([], { scope: { noteLimit: true, unreadableDirs: 1 }, truncated: true, scanned: 2000 });
+			case '后续才命中': return req.cursor ? page([hitFixture(notesRoot, relB, 3, lineB, phrase)]) : page([], { nextCursor: '继续找' });
+			case '重试':
+				if (!retryOk) return reply(503, { error: 'temporarily unavailable' });
+				return page([]);
+			case '过期查询':
+				if (req.cursor === '已过期') {
+					expiredOnce = true;
+					return reply(409, { status: 'stale', rows: rowsB });
+				}
+				return expiredOnce ? page(rowsB) : page(rowsA, { nextCursor: '已过期' });
+			case '重复原句': return page([hitFixture(notesRoot, relDup, 3, duplicate, req.q)]);
+			case '消失原句': return page([hitFixture(notesRoot, relGone, 3, '要找的消失原句', req.q)]);
+			default: return page([]);
+		}
+	});
+	const path = () => query('.dr-path')?.value;
+	await typeIntoPath(intro);
+	await find.focus();
+	check('DR-45: filename mode does not query note bodies', requests.length === 0 && !!query('[data-dr-find-mode="body"]'));
+	await find.mode('body');
+	await setValue(find.dir(), '项目资料');
+	await find.input('   ');
+	check('DR-45: a whitespace-only body query stays idle and shows the query hint',
+		requests.length === 0 && find.rows().length === 0 && find.status().includes('panel.findBodyHint'), find.status());
+	await find.input('过时查询');
+	await find.input(phrase);
+	const stale = requests.find((r) => r.q === '过时查询');
+	const latest = requests.find((r) => r.q === phrase);
+	const earlierRequestSettled = typeof oldReply === 'function';
+	await act(async () => { oldReply?.(page(rowsB)); });
+	await settle(40);
+	check('DR-45: the latest exact phrase and relative folder win over a response delivered after abort',
+		earlierRequestSettled && !!stale?.signal?.aborted && latest?.dir === '项目资料'
+		&& find.rows().length === 1 && find.row(pathA, 3)?.textContent.includes(rowsA[0].snippet),
+		JSON.stringify({ requests: requests.map((r) => [r.q, r.dir, r.cursor, r.signal?.aborted]), rows: find.rows().map((r) => r.textContent) }));
+	await click(find.more());
+	await settle(55);
+	check('DR-45: loading the next page appends distinct file and line matches and retains the query',
+		requests.at(-1)?.cursor === '批次 2' && find.rows().length === 3 && !!find.row(pathA, 3) && !!find.row(pathB, 3) && !!find.row(pathB, 5)
+		&& !find.more() && find.field()?.value === phrase && find.dir()?.value === '项目资料',
+		find.rows().map((r) => [r.dataset.drFindRow, r.dataset.line]).join(' / '));
+	await find.input('确实不存在');
+	check('DR-45: a complete search with no hits shows the empty state', find.rows().length === 0 && find.status().includes('panel.findNone'), find.status());
+	await find.input('受扫描限制');
+	check('DR-45: a limited search with no hits reports the coverage reason',
+		find.rows().length === 0 && find.status().includes('panel.findLimitedEmpty') && find.status().includes('panel.bl_noteLimit')
+		&& !find.status().includes('panel.findNone'), find.status());
+	await find.input('后续才命中');
+	check('DR-45: an empty batch with a continuation cursor still offers the next page', find.rows().length === 0 && !!find.more() && !find.status().includes('panel.findNone'), find.status());
+	await click(find.more());
+	await settle(55);
+	check('DR-45: the continuation from an empty batch can reach a match', !!find.row(pathB, 3) && requests.at(-1)?.cursor === '继续找');
+	await find.input('重试');
+	check('DR-45: a service failure is distinct from empty results and offers retry',
+		find.status().includes('panel.findFailed') && !find.status().includes('panel.findNone') && !!find.retry(), find.status());
+	retryOk = true;
+	await click(find.retry());
+	await settle(245);
+	check('DR-45: retry of a failed query reloads the first page successfully',
+		requests.at(-1)?.q === '重试' && !requests.at(-1)?.cursor && find.status().includes('panel.findNone'), find.status());
+	await find.input('过期查询');
+	await click(find.more());
+	await settle(45);
+	check('DR-45: an expired cursor never appends the stale page and offers a fresh search',
+		expiredOnce && !find.row(pathB, 3) && find.status().includes('panel.findExpired') && !!find.retry(), find.status());
+	await click(find.retry());
+	await settle(245);
+	check('DR-45: after expiry, retry starts at the first page and replaces the old snapshot',
+		requests.at(-1)?.q === '过期查询' && !requests.at(-1)?.cursor && !!find.row(pathB, 3) && !find.row(pathA, 3));
+	await find.input(phrase);
+	const proto = dom.window.Element.prototype;
+	const oldScroll = proto.scrollIntoView;
+	let hitScrolled = false;
+	try {
+		proto.scrollIntoView = function () {
+			if (this.closest('article.dr-md') && this.hasAttribute('data-dr-mention')) hitScrolled = true;
+		};
+		await click(find.row(pathA, 3));
+		await settle(90);
+	} finally {
+		proto.scrollIntoView = oldScroll;
+	}
+	const mark = () => query('article [data-dr-mention]');
+	check('DR-45: clicking a hit finds the unchanged line at its new unique position and scrolls to it',
+		path() === pathA && !!mark()?.closest('p')?.textContent.includes(lineA) && hitScrolled && !find.active(),
+		JSON.stringify({ path: path(), mark: mark()?.outerHTML, hitScrolled }));
+	await find.focus();
+	await find.mode('body');
+	await find.input('重复原句');
+	await click(find.row(pathDup, 3));
+	await settle(80);
+	check('DR-45: an outdated match with duplicate candidate lines opens the note without marking a guessed line',
+		path() === pathDup && !mark() && (!!query('[data-bl-lost]') || rootEl.textContent.includes('panel.findChanged')),
+		JSON.stringify({ path: path(), mark: mark()?.outerHTML }));
+	await find.focus();
+	await find.mode('body');
+	await find.input('消失原句');
+	const deletedHit = find.row(pathGone, 3);
+	files.delete(pathGone);
+	await click(deletedHit);
+	await settle(75);
+	check('DR-45: a removed file leaves the current note and the failed hit visible',
+		!!deletedHit && path() === pathDup && !!find.row(pathGone, 3) && find.status().includes('panel.findOpenError'), find.status());
+});
+
+await withLibraryScene('dr46-browse-and-return', '/tmp/dr46-vault', async (scene) => {
+	const { notesRoot, query, settle, click, keydown, setValue, stage, reply } = scene;
+	const find = libraryFindDriver(scene);
+	const original = '# 使用说明\n\n原始内容';
+	const unsaved = original + '\n\n未保存草稿';
+	const externallyChanged = original + '\n\n另一应用的修改';
+	const guide = stage('入口说明.md', original);
+	const phrase = '延期两周';
+	const aText = '评审决定延期两周。';
+	const a = stage('项目/A.md', '# 笔记 A\n\n' + aText + '\n\n[[B]] · [[已移除]]');
+	const b = stage('项目/B.md', '# 笔记 B\n\n[[C]]\n\n从 B 引入 [[A]]。');
+	const c = stage('项目/C.md', '# 笔记 C');
+	const d = stage('项目/D.md', '# 笔记 D');
+	const anotherText = '另一条延期两周的记录。';
+	const another = stage('项目/更多记录.md', '# 记录\n\n' + anotherText);
+	const noteList = noteListFixture(notesRoot, ['入口说明.md', '项目/A.md', '项目/B.md', '项目/C.md', '项目/D.md', '项目/更多记录.md']);
+	const backlinkRows = Array.from({ length: 50 }, (_, i) => ({ path: `${notesRoot}/测试${i}.md`, name: '测试 ' + i, line: 1, text: '[[A]]', raw: '[[A]]' }));
+	backlinkRows.push({ ...hitFixture(notesRoot, '项目/B.md', 5, '从 B 引入 [[A]]。', '[[A]]'), raw: '[[A]]' });
+	const searches = [];
+	const saveBodies = [];
+	routeHandlers.set('/backlinks', (url) => reply(200, {
+		ok: true, links: new URL(url, 'http://localhost').searchParams.get('path') === a ? backlinkRows : [], unlinked: [],
+	}));
+	routeHandlers.set('/note-list', () => reply(200, { ok: true, root: notesRoot, notes: noteList, scope: {}, scanned: noteList.length, truncated: false }));
+	routeHandlers.set('/note-search', (url) => {
+		const params = new URL(url, 'http://localhost').searchParams;
+		const cursor = params.get('cursor');
+		searches.push({ q: params.get('q'), dir: params.get('dir'), cursor });
+		return reply(200, { ok: true, root: notesRoot, rows: cursor
+			? [hitFixture(notesRoot, '项目/A.md', 3, aText, phrase)]
+			: [hitFixture(notesRoot, '项目/更多记录.md', 3, anotherText, phrase)],
+		scope: {}, scanned: 5, truncated: false, nextCursor: cursor ? null : 'second', matched: 2 });
+	});
+	routeHandlers.set('/resolve?', (url) => {
+		const target = new URL(url, 'http://localhost').searchParams.get('target');
+		return reply(200, { ok: true, path: `${notesRoot}/项目/${target}.md` });
+	});
+	routeHandlers.set('/save', (_url, opts) => {
+		const payload = JSON.parse(opts.body ?? '{}');
+		saveBodies.push(payload);
+		const disk = files.get(payload.path);
+		if (!disk || payload.baseContent !== disk.body) return reply(409, { error: 'file changed on disk' });
+		files.set(payload.path, { status: 200, body: payload.content });
+		return reply(200, { ok: true });
+	});
+	const path = () => query('.dr-path')?.value;
+	const navButton = (direction) => query(`button[data-dr-nav="${direction}"]`);
+	const travel = async (direction, delay = 75) => {
+		const button = navButton(direction);
+		if (!button?.disabled) await click(button);
+		await settle(delay);
+	};
+	const link = (target) => query(`article a[data-dr-wiki-target="${target}"]`);
+	const view = () => query('.dr-stage .dr-scroll');
+	const scroll = (node, top) => act(async () => {
+		if (!node) return;
+		node.scrollTop = top;
+		node.dispatchEvent(new dom.window.Event('scroll'));
+	});
+	const rightbarBefore = rightbarCalls.length;
+	await typeIntoPath(guide);
+	await click(btnByTitle('panel.editDocument'));
+	await setValue(query('textarea.dr-editor'), unsaved);
+	await settle(25);
+	check('DR-46: an initial document has no back or forward history and its edited contents are unsaved',
+		navButton('back')?.disabled === true && navButton('forward')?.disabled === true
+		&& query('textarea.dr-editor')?.value === unsaved && saveBodies.length === 0);
+	await find.focus();
+	await find.mode('body');
+	await setValue(find.dir(), '项目');
+	await find.input(phrase);
+	await click(find.more());
+	await settle(55);
+	await scroll(query('#dr-find-list'), 83);
+	await click(find.row(a, 3));
+	await settle(75);
+	check('DR-46: opening a result from the second page closes the finder and creates one return point',
+		path() === a && !find.active() && navButton('back')?.disabled === false && navButton('forward')?.disabled === true && saveBodies.length === 0);
+	await scroll(view(), 307);
+	await click(link('已移除')); // resolution succeeds, but the file HEAD fails
+	await settle(55);
+	check('DR-46: a failed open leaves the current note and scroll position in place', path() === a && view()?.scrollTop === 307);
+	await click(link('B'));
+	await settle(65);
+	const reachedB = path() === b;
+	await scroll(view(), 126);
+	await click(link('C'));
+	await settle(65);
+	check('DR-46: wiki navigation reaches two other notes in succession', reachedB && path() === c && navButton('back')?.disabled === false);
+	await travel('back');
+	check('DR-46: the first step back restores note B and its reading position', path() === b && view()?.scrollTop === 126,
+		JSON.stringify({ path: path(), scroll: view()?.scrollTop }));
+	await travel('back');
+	check('DR-46: the second step back restores note A at its last reading position after a search hit',
+		path() === a && view()?.scrollTop === 307 && !find.active(), JSON.stringify({ path: path(), scroll: view()?.scrollTop }));
+	files.set(guide, { status: 200, body: externallyChanged });
+	await travel('back', 290);
+	check('DR-46: the failed open consumes no entry and going back restores the query, second page and selected row',
+		path() === guide && find.active() && find.field()?.value === phrase && find.dir()?.value === '项目' && find.rows().length === 2
+		&& !!find.row(another, 3) && find.chosen() === find.row(a, 3) && !!find.chosen() && document.activeElement === find.field()
+		&& query('#dr-find-list')?.scrollTop === 83,
+		JSON.stringify({ path: path(), mode: find.field()?.value, dir: find.dir()?.value, selected: find.chosen()?.dataset.drFindRow,
+			rows: find.rows().map((r) => r.dataset.drFindRow), scroll: query('#dr-find-list')?.scrollTop, searches }));
+	await keydown(find.field(), 'Escape');
+	if (!query('textarea.dr-editor')) await click(btnByTitle('panel.editDocument'));
+	await settle(45);
+	check('DR-46: returning restores the unsaved draft and exposes the concurrent disk change without writing',
+		query('textarea.dr-editor')?.value === unsaved && !!query('.dr-external') && files.get(guide)?.body === externallyChanged && saveBodies.length === 0);
+	await click(btnByTitle('panel.save'));
+	await settle(55);
+	check('DR-46: a save after history restore still checks the draft’s original baseline',
+		saveBodies.length === 1 && saveBodies[0]?.baseContent === original && files.get(guide)?.body === externallyChanged
+		&& query('textarea.dr-editor')?.value === unsaved && !!query('.dr-external'),
+		JSON.stringify({ saveBodies, disk: files.get(guide)?.body }));
+	await travel('forward');
+	check('DR-46: forward restores the note opened from the result', path() === a && navButton('forward')?.disabled === false);
+	await typeIntoPath(d);
+	check('DR-46: opening a new note after stepping back clears the old forward branch',
+		path() === d && navButton('forward')?.disabled === true && rightbarCalls.length === rightbarBefore);
+	await travel('back');
+	const moreBacklinks = () => query('[data-bl-more="links"]');
+	await click(moreBacklinks());
+	await settle(40);
+	const backlink = () => query('[data-bl-row="links-50"]');
+	await click(backlink());
+	await settle(80);
+	check('DR-46: opening the second batch of backlinks still provides the dedicated return button',
+		path() === b && !!query('[data-bl-return]'));
+	await travel('back');
+	check('DR-46: toolbar Back also restores the backlink expansion and the selected backlink’s focus',
+		path() === a && !!backlink() && document.activeElement === backlink());
+});
+
+await withLibraryScene('dr46-changing-paths', '/tmp/dr46-paths-vault', async (scene) => {
+	const { notesRoot, query, settle, click, keydown, setValue, stage, reply } = scene;
+	const a = stage('原名.md', '# 原名');
+	const b = stage('相邻.md', '# 相邻');
+	const gone = stage('将删除.md', '# 将删除');
+	const d = stage('新页面.md', '# 新页面');
+	const slow = stage('晚到页面.md', '# 晚到页面');
+	const moved = `${notesRoot}/新名字.md`;
+	let pendingProbe = null;
+	routeHandlers.set('/file/', (url, opts) => {
+		if (opts.method !== 'HEAD' || decodeURIComponent(url.split('/file/')[1] ?? '') !== slow) return null;
+		return new Promise((release) => { pendingProbe = { release, signal: opts.signal }; });
+	});
+	let renameRequest;
+	routeHandlers.set('/rename', (_url, opts) => {
+		renameRequest = JSON.parse(opts.body ?? '{}');
+		if (renameRequest.path !== a || renameRequest.name !== '新名字') return reply(400, { error: 'unexpected rename' });
+		files.delete(a);
+		files.set(moved, { status: 200, body: '# 原名' });
+		return reply(200, { ok: true, path: moved });
+	});
+	const path = () => query('.dr-path')?.value;
+	const nav = (which) => query(`button[data-dr-nav="${which}"]`);
+	const travel = async (which) => {
+		if (!nav(which)?.disabled) await click(nav(which));
+		await settle(70);
+	};
+	await typeIntoPath(a);
+	await typeIntoPath(b);
+	await travel('back');
+	const reachedBack = path() === a;
+	await click(query('.dr-rename-btn'));
+	await setValue(query('.dr-rename-input'), '新名字');
+	await keydown(query('.dr-rename-input'), 'Enter');
+	await settle(80);
+	const renamedCurrent = path() === moved;
+	await travel('forward');
+	const reachedForward = path() === b;
+	await travel('back');
+	check('DR-46: rename changes the history path and keeps the existing forward branch',
+		reachedBack && renamedCurrent && reachedForward && path() === moved && renameRequest?.name === '新名字',
+		JSON.stringify({ reachedBack, renamedCurrent, reachedForward, path: path(), renameRequest }));
+	await typeIntoPath(gone);
+	await typeIntoPath(d);
+	files.delete(gone);
+	await travel('back');
+	check('DR-46: a deleted history entry is skipped with a clear status and without opening its name again',
+		path() === moved && query('.dr-status-msg')?.textContent.includes('panel.navMissing'), query('.dr-status-msg')?.textContent);
+	await typeIntoPath(slow);
+	const probeWasPending = !!pendingProbe;
+	await typeIntoPath(b);
+	await act(async () => { pendingProbe?.release(reply(200, {})); });
+	await settle(60);
+	check('DR-46: a delayed HEAD response cannot overtake a newer open', probeWasPending && !!pendingProbe?.signal?.aborted && path() === b);
+	await travel('back');
+	check('DR-46: an aborted open adds no history entry', path() === moved, path());
+});
+
+check('DR-44–46: search and navigation states have labels in English and both Chinese languages',
+	['en', 'zh', 'zh-tw'].every((l) => ['findNotes', 'findName', 'findBody', 'findBodyHint', 'findNone', 'findLimitedEmpty',
+		'findExpired', 'findFailed', 'findChanged', 'findOpenError', 'navBack', 'navForward', 'navMissing']
+		.every((key) => typeof registeredLocales[l]?.[`panel.${key}`] === 'string' && registeredLocales[l][`panel.${key}`].trim())));
+
+// DR-43: inspect historical versions without mutating an open draft.
+await withLibraryScene('history', '/tmp/history-notes', async ({query, click, setValue, settle, stage, reply, notesRoot}) => {
+	const f = stage('A/周报.md', '已保存的内容');
+	const entries = ['A/周报.md', 'A/周报.md', 'B/周报.md'].map((rel,i) =>
+		({ id:'id'+i, rel, at:1700001000000 - i*60000, reason:['save','agent','delete'][i], bytes:22, deleted:i===2 }));
+	const action = id => query('[data-version-action="'+id+'"]');
+	const posted = [];
+	let cancelRead;
+	routeHandlers.set('/history', (url, opts) => {
+		const u = new URL(url, 'http://localhost');
+		if (u.pathname.endsWith('/restore')) {
+			const b = JSON.parse(opts.body); posted.push(b);
+			return b.mode === 'restore' ? reply(409,{ error:'stale' }) : reply(200,{ok:true,path:notesRoot+'/A/恢复副本.md',missing:[]});
+		}
+		if (u.pathname.endsWith('/read')) {
+			const id = u.searchParams.get('id');
+			const entry = entries.find(e => e.id===id);
+			const result = reply(200,{ok:true,entry,path:notesRoot+'/'+entry.rel,text:'历史正文 '+id,
+				current:{exists:!entry.deleted,version:'v1',text:'已保存的内容'},missing:['A/assets/缺失.png']});
+			if (id==='id1' && !cancelRead) return new Promise(resolve => { cancelRead=()=>resolve(result); });
+			return result;
+		}
+		return reply(200,{ok:true,entries:u.searchParams.has('path') ? entries.slice(0,2) : entries});
+	});
+	await typeIntoPath(f);
+	const show = async () => { await click(query('[data-open-versions]')); await settle(35); };
+	await show();
+	check('DR-43: current note scoped by directory, missing assets visible', query('[data-version-text]')?.textContent==='历史正文 id0'
+		&& !query('[data-version-entry="id2"]') && query('.dr-history')?.textContent.includes('缺失.png'));
+	await setValue(query('[data-version-compare]'),'disk');
+	check('DR-43: show diff against the current disk', query('[data-version-diff]')?.textContent.includes('已保存的内容') && !!query('.dr-h-add'));
+	await click(query('[data-version-entry="id1"]')); await click(query('[data-version-entry="id0"]'));
+	await act(async () => { cancelRead?.(); }); await settle(20);
+	check('DR-43: delayed preview cannot replace a newer selection', query('[data-version-text]')?.textContent==='历史正文 id0');
+	await setValue(query('[data-version-compare]'),'id1'); await settle(20);
+	check('DR-43: compare two historical versions', query('[data-version-diff]')?.textContent.includes('历史正文 id1'));
+	await click(action('restore')); await click(action('cancel'));
+	check('DR-43: cancel has no side effects', posted.length===0);
+	await click(action('restore')); await click(action('confirm'));
+	check('DR-43: a restore rechecks the version and surfaces a conflict', posted.length===1 && posted[0].expectedVersion==='v1' && posted[0].id==='id0'
+		&& query('.dr-history')?.textContent.includes('panel.histChanged') && !action('open'));
+	await setValue(query('[data-version-scope]'),'deleted'); await settle(20);
+	check('DR-43: deleted history is accessible from a different note', !!query('[data-version-entry="id2"]') && !query('[data-version-entry="id0"]'));
+	await click(action('close')); await click(btnByTitle('panel.editDocument')); await settle(65);
+	const editor = query('.dr-editor');
+	await setValue(editor, '保留这份未保存的草稿');
+	await show();
+	check('DR-43: do not offer to overwrite a dirty draft', !!action('restore')?.disabled && query('.dr-history')?.textContent.includes('panel.histDirty'));
+	await click(action('new')); await settle(30);
+	check('DR-43: save a copy without switching away or losing draft', posted.length===2 && posted[1].mode==='copy' &&
+		!!action('open') && editor.value==='保留这份未保存的草稿' && query('.dr-path').value===f);
+	await click(action('close'));
+	routeHandlers.set('/save', () => reply(200,{ok:true,history:{saved:false,error:'ENOSPC'}}));
+	await click(btnByTitle('panel.save')); await settle(30);
+	check('DR-43: a saved note with failed backup is not reported as full success or a failed save',
+		query('.dr-status-msg')?.textContent.includes('panel.histWarning') && btnByTitle('panel.save')?.disabled);
+});
+
+
+// DR-51.3: use the production move model. Check exact Markdown, not rendered labels.
+if (RealMarkdownIt) {
+	const md = new RealMarkdownIt({ html: false, linkify: false, typographer: false, breaks: true });
+	const { wwMoveModel, splitMdUnits, wwMovePlan, drBlockLinkPlan, drAnchorCollision } = pureSeam;
+	const modelOf = text => wwMoveModel(text, splitMdUnits(text), md);
+	const rel = '甲/周报.md';
+	for (const s of ['段落正文', '第一行\n第二行', '> 一条摘录', '~~~js\nx++\n~~~', '|甲|乙|\n|---|---|\n|1|2|', '- 事项一\n- 事项二']) {
+		const model = modelOf(s + '\n\n后文\n');
+		const plan = model && drBlockLinkPlan(model, model.blocks[0], rel);
+		const id = plan?.link.match(/#\^(dr-[0-9a-f]{12})\]\]$/u)?.[1];
+		const expected = s + (s.startsWith('段') || s.startsWith('第') ? ' ^' : '\n\n^') + id;
+		check('DR-51: ID attached to '+s.split('\n')[0].slice(0,5), !!id && plan.text === expected + '\n\n后文\n', JSON.stringify(plan));
+		if (!id) continue;
+		const next = modelOf(plan.text);
+		const existing = next && drBlockLinkPlan(next, next.blocks[0], rel);
+		check('DR-51: existing ID copies without edits '+s.split('\n')[0].slice(0,5), existing?.link === plan.link && !existing.text);
+		const moved = next && wwMovePlan(next, next.blocks[0], 2);
+		check('DR-51: marker travels with '+s.split('\n')[0].slice(0,5), moved?.text === '后文\n\n' + expected + '\n', JSON.stringify(moved));
+	}
+	const list = modelOf('- 甲 ^alpha\n- 乙\n- 丙\n');
+	const first = list?.items.find(Boolean);
+	check('DR-51: item keeps existing ID when moved', first?.anchor?.id === 'alpha' && wwMovePlan(list, first, 2)?.text === '- 乙\n- 甲 ^alpha\n- 丙\n');
+	const second = first?.siblings[1];
+	check('DR-51: item link generated only on chosen row', !!second && /^- 甲 \^alpha\n- 乙 \^dr-[0-9a-f]{12}\n- 丙\n$/u.test(drBlockLinkPlan(list, second, rel)?.text));
+	const orig = '目标 ^x\n\n';
+	check('DR-51: no pasted duplicate', drAnchorCollision(orig, orig.length, orig.length, '副本 ^x'));
+	check('DR-51: replacing selected text stays legal', !drAnchorCollision(orig, 0, orig.length, '副本 ^x'));
+	check('DR-51: code is ignored', !drAnchorCollision(orig, orig.length, orig.length, '~~~md\n副本 ^x\n~~~'));
+	check('DR-51: source shortcuts cannot reassign a standalone marker',
+		!pureSeam.drSameBlockTargets('甲\n\n^x\n\n乙', '甲\n\n乙\n\n^x') &&
+		pureSeam.drSameBlockTargets('甲\n\n^x\n\n乙', '乙\n\n甲\n\n^x'));
+	const dup = modelOf(orig+'重复 ^x');
+	check('DR-51: ambiguous link is refused', !!dup && !drBlockLinkPlan(dup, dup.blocks[0], rel));
+}
+
+
+// The anchors are compiled into both bundles. The source lexer and
+// fragment rules must stay identical after stripping factory indentation.
+{
+	const marker = '// Shared by the Host and the client. Anchor records use 1-based source lines.';
+	const host = fs.readFileSync(new URL('../index.js', import.meta.url), 'utf8');
+	const slice = (code, after) => code.slice(code.indexOf(marker), code.indexOf(after)).trim();
+	check('DR-49: Host and client ship the same source anchor rules',
+		slice(source, '/** Source line numbers are one-based').replace(/^\t\t/gm, '').trim()
+		=== slice(host, 'function wikiLibraryRel'));
+
+	const doc = [
+		'# Parent', 'paragraph `<!--`', '[URL](<!--)', '', '- item', '', '  ## nested', '',
+		'> ```md', '> <!--', '> # fenced', '> ```', '', '<!--', '# hidden', '-->', '',
+		'#', '', 'empty-title content', '', '### Name\u2028A\u2029B ###', '',
+		'Paragraph [link](index.md) ^accepted',
+	].join('\n');
+	const { drNoteAnchors, drSectionRanges, extractDraftOutline } = window.__drPure;
+	const { headings, blocks } = drNoteAnchors(doc);
+	const sections = drSectionRanges(doc, headings);
+	const markdown = new RealMarkdownIt({ html: true });
+	const rendered = markdown.parse(doc, {});
+	const actual = rendered.flatMap((t, i) => t.type === 'heading_open' && t.level === 0
+		? [[t.map[0] + 1, Number(t.tag[1]), rendered[i + 1].content]] : []);
+	check('DR-49: shared top-level source ranges agree with Markdown on inline examples, containers and Unicode',
+		JSON.stringify(headings.map(h => [h.line, h.level, h.text])) === JSON.stringify(actual),
+		JSON.stringify([headings, actual]));
+	check('DR-54: an empty heading is a boundary, keeps its children and never becomes a wiki fragment',
+		sections[0]?.endLine === 17 && sections[1]?.text === '' && sections[1]?.fragment === null
+		&& sections[2]?.parentKey === sections[1]?.key && blocks.map(b => b.id).join() === 'accepted',
+		JSON.stringify(sections));
+	const large = '# One\u2028Two\u2029Three\n#\n' + 'x'.repeat(4 * 1024 * 1024);
+	check('DR-49: the large-draft outline keeps Unicode and empty heading lines',
+		JSON.stringify(extractDraftOutline(large).map(h => h.text)) === JSON.stringify(['One\u2028Two\u2029Three', '']));
+	const prolonged = large + 'x'.repeat(4 * 1024 * 1024);
+	const afterLongLine = prolonged + '\r\n  ## 📝 Note\r### End\n' + '# Extra\n'.repeat(310);
+	const tail = extractDraftOutline(afterLongLine);
+	check('R5 CP-4: the outline resumes after an 8 MiB line, keeps CRLF and CR offsets and stops at 300',
+		tail.length === 300 && tail[2]?.text === '📝 Note' && tail[2]?.lineOffset === prolonged.length + 2 &&
+		tail[3]?.lineOffset === afterLongLine.indexOf('### End') && tail[3]?.id === 'ln-' + tail[3]?.lineOffset &&
+		afterLongLine.slice(tail[299]?.lineOffset).startsWith('# Extra\n'));
+
+	const delimiters = [['[', ']'], ['[[', ']]'], ['<', '>'], ['](', ')'], ['`', '`']];
+	const examples = delimiters.flatMap(([open, close], i) => [
+		'Example ' + (open === '`' ? '`code' : open.repeat(3000)) + ' ^unfinished' + i,
+		'Example ' + (open === '`' ? '`code' : open.repeat(3000)) + close + ' ^finished' + i,
+	]);
+	check('DR-51: brackets left open preserve an inline marker as text and closed constructs allow it',
+		drNoteAnchors(examples.join('\n\n')).blocks.map(b => b.id).join() === 'finished0,finished1,finished2,finished3,finished4');
+}
+
+// DR-49/50/51: source anchors and diagnostics under the real Markdown renderer.
+await withLibraryScene('dr49-dr50-dr51-anchors', '/tmp/dr-anchors-vault', async scene => {
+	const { notesRoot, query, settle, click, keydown, setValue, stage, reply } = scene;
+	const target = '# 甲组\n\n## 复盘\n\n![[其他笔记]]\n\n# 乙组\n\n## 复盘\n\n乙内容。 ^evidence\n\n另一个块 ^dup\n\n重复标识 ^dup\n';
+	const ref = stage('项目/评审.md', target);
+	const original = '# 起点\n\n[[项目/评审.md#乙组#复盘]]\n\n[[项目/评审.md#复盘]]\n\n[[项目/评审.md#^evidence]]\n\n[[项目/评审.md#^absent]]\n\n![[项目/评审.md#^evidence]]\n';
+	const sourcePath = stage('记录.md', original);
+	const parse = window.__drPure.drNoteAnchors;
+	const targetData = parse(target);
+	let anchorRequests = 0;
+	let writes = 0;
+	let clipboard = '';
+	const previousClipboard = Object.getOwnPropertyDescriptor(dom.window.navigator, 'clipboard');
+	Object.defineProperty(dom.window.navigator, 'clipboard', { configurable: true, value: { writeText: async text => { clipboard = text; } } });
+	routeHandlers.set('/resolve', (url) => {
+		const target = new URL(url, 'http://localhost').searchParams.get('target');
+		return target === '项目/评审.md' ? reply(200, { ok: true, path: ref }) : reply(404, { ok: false });
+	});
+	routeHandlers.set('/wiki-anchors?', () => {
+		anchorRequests++;
+		return reply(200, { ok: true, path: ref, rel: '项目/评审.md', ...targetData });
+	});
+	routeHandlers.set('/embed?', url => {
+		const params = new URL(url, 'http://localhost').searchParams;
+		if (params.get('target') === '其他笔记') return reply(200, { ok: true, kind: 'note', path: notesRoot + '/其他笔记.md',
+			markdown: '嵌入的开头\n\n段二\n\n段三\n\n段四\n\n## 嵌入标题\n\n嵌入正文 ^other\n' });
+		const heading = params.get('heading');
+		return heading === '^evidence' ? reply(200, { ok: true, kind: 'note', path: ref, markdown: '乙内容。' }) : reply(404, { ok: false });
+	});
+	routeHandlers.set('/save', (_url, opts) => {
+		if (opts.method === 'POST') writes++;
+		return reply(200, { ok: true });
+	});
+	const current = () => query('.dr-path')?.value;
+	const targetButton = (fragment) => [...rootEl.querySelectorAll('.dr-md a[data-dr-wiki-heading]')].find(a => a.dataset.drWikiHeading === fragment);
+	const browserBack = async () => { await click(query('[data-dr-nav="back"]')); await settle(130); };
+	const scrolls = [];
+	const oldScroll = dom.window.Element.prototype.scrollIntoView;
+	dom.window.Element.prototype.scrollIntoView = function() {
+		scrolls.push({ headline: this.getAttribute('data-dr-heading-line'), block: this.getAttribute('data-dr-block-line'), text: this.textContent });
+	};
+	try {
+		const draft = '# 当前\n\n## 当场标题\n\n正文草稿';
+		const doc = stage('草稿.md', '# 保存的旧标题\n\n原稿');
+		await typeIntoPath(doc);
+		await click(rootEl.querySelector('button[aria-label="panel.editDocument"]'));
+		await settle(80);
+		const editBox = () => query('textarea.dr-editor');
+		const typeLink = async value => { await setValue(editBox(), value); await settle(130); };
+		await typeLink(draft + '\n\n[[#当场');
+		const localChoice = query('[data-doc-reader-wiki-ac-item="#当场标题"]');
+		check('DR-49 local heading completion reflects the unsaved draft without a Host lookup',
+			localChoice?.textContent.includes('当前') && anchorRequests === 0, localChoice?.outerHTML);
+		await keydown(editBox(), 'Enter');
+		check('DR-49 local heading completion inserts one link with the usual editor transaction',
+			editBox()?.value.endsWith('[[#当场标题]]') && !query('[data-doc-reader-wiki-ac]'), editBox()?.value);
+		await typeLink(draft + '\n\n[[项目/评审.md#复');
+		const candidates = [...rootEl.querySelectorAll('[data-doc-reader-wiki-ac-item]')];
+		check('DR-49 cross-note titles list the parent sections for matching title text',
+			anchorRequests === 1 && candidates.length === 2 && candidates[0].textContent.includes('甲组') && candidates[1].textContent.includes('乙组'),
+			candidates.map(el => el.outerHTML).join('\n'));
+		await keydown(editBox(), 'ArrowDown');
+		await keydown(editBox(), 'Enter');
+		check('DR-49 keyboard completion inserts the selected qualified title',
+			editBox()?.value.endsWith('[[项目/评审.md#乙组#复盘]]'), editBox()?.value);
+
+		await typeIntoPath(sourcePath);
+		await click(targetButton('乙组#复盘'));
+		await settle(140);
+		check('DR-49 qualified title opens the right section rather than the first namesake',
+			current() === ref && scrolls.some(s => s.headline === '9' && s.text === '复盘'), JSON.stringify(scrolls.slice(-3)));
+		scrolls.length = 0;
+		await click(query('.dr-outline-row:has(button[data-dr-copy-heading="9"]) .dr-outline-target'));
+		check('DR-49 outline navigation ignores an embedded heading at the same source line',
+			query('.dr-embed h2')?.textContent === '嵌入标题' && scrolls.some(s => s.text === '复盘') &&
+			!scrolls.some(s => s.text === '嵌入标题'), JSON.stringify(scrolls.slice(-3)));
+		const headingButton = query('button[data-dr-copy-heading="9"]');
+		await click(headingButton);
+		check('DR-49 outline copies a qualified title link and performs no write',
+			clipboard === '[[项目/评审.md#乙组#复盘]]' && writes === 0, clipboard);
+		await browserBack();
+		scrolls.length = 0;
+		await click(targetButton('复盘'));
+		await settle(140);
+		check('DR-49 a repeated unqualified title reports ambiguity without selecting a section',
+			current() === ref && query('[data-dr-anchor-issue="ambiguous"]') && !scrolls.some(s => s.headline), JSON.stringify(scrolls));
+		await browserBack();
+		scrolls.length = 0;
+		await click(targetButton('^evidence'));
+		await settle(140);
+		check('DR-51 a block reference is resolved to the block, with the trailing ID excluded from display',
+			current() === ref && scrolls.some(s => s.block === '11' && s.text === '乙内容。') &&
+			!query('article.dr-md')?.textContent.includes('^evidence'), JSON.stringify(scrolls.slice(-4)));
+		const blockButton = query('[data-dr-copy-block="evidence"]');
+		await click(blockButton);
+		check('DR-51 reads and copies a block link without modifying the note',
+			clipboard === '[[项目/评审.md#^evidence]]' && writes === 0 && files.get(ref)?.body === target, clipboard);
+		check('DR-51 duplicate block IDs cannot be copied as a definite link',
+			[...rootEl.querySelectorAll('[data-dr-copy-block="dup"]')].every(el => el.disabled) &&
+			rootEl.querySelectorAll('[data-dr-copy-block="dup"]').length === 2);
+		await browserBack();
+		await click(targetButton('^absent'));
+		await settle(140);
+		check('DR-51 a missing block offers search rather than falling back to an unrelated line',
+			current() === ref && query('[data-dr-anchor-issue="missing"] button'), query('[data-dr-anchor-issue]')?.textContent);
+		await browserBack();
+		const embed = query('article .dr-embed-title[data-dr-open-anchor="^evidence"]');
+		check('DR-51 a block embed displays just the excerpt and retains its anchored title',
+			!!embed && embed.parentElement.querySelector('.dr-embed-body').textContent.trim() === '乙内容。', embed?.parentElement?.outerHTML);
+		scrolls.length = 0;
+		await click(embed);
+		await settle(140);
+		check('DR-51 opening an embed title navigates to the referenced block',
+			current() === ref && scrolls.some(s => s.block === '11'), JSON.stringify(scrolls));
+		await browserBack();
+
+		let requests = 0;
+		const line = '[[项目/评审.md#^absent]]';
+		routeHandlers.set('/outgoing?', () => {
+			requests++;
+			return reply(200, { ok: true, path: sourcePath, rows: [
+				{ path: sourcePath, line: 3, column: 0, raw: '[[项目/评审.md#乙组#复盘]]', text: '[[项目/评审.md#乙组#复盘]]', status: 'ok' },
+				{ path: sourcePath, line: 9, column: 0, raw: line, text: line, status: 'missing' },
+			] });
+		});
+		check('DR-50 the outgoing index is requested only when its section is opened', requests === 0);
+		await click(query('[data-dr-outgoing-toggle]'));
+		await settle(80);
+		const outgoing = query('[data-dr-outgoing-row="9"]');
+		check('DR-50 the sidebar shows status and provides a direct link to the referring line',
+			requests === 1 && outgoing?.dataset.drOutgoingStatus === 'missing' && outgoing.textContent.includes('L9'), outgoing?.outerHTML);
+		scrolls.length = 0;
+		await click(outgoing);
+		await settle(160);
+		check('DR-50 clicking a diagnostic highlights the original link and performs no write',
+			current() === sourcePath && query('article [data-dr-mention]')?.textContent.includes('^absent') &&
+			writes === 0 && files.get(sourcePath)?.body === original, query('article [data-dr-mention]')?.outerHTML);
+		// The shared position record detects all repeat IDs and fence markers.
+		const blockIndex = parse('一段内容 ^inline\n\n> 引用\n\n^quote\n\n```\n代码 ^not-a-block\n```\n\n后来 ^inline\n');
+		check('DR-51 block indexing recognises a standalone quote, rejects fenced code and records both duplicate locations',
+			blockIndex.blocks.some(b => b.id === 'quote' && b.line === 3 && b.standalone) &&
+			blockIndex.blocks.filter(b => b.id === 'inline' && b.ambiguous).length === 2 &&
+			!blockIndex.blocks.some(b => b.id === 'not-a-block'), JSON.stringify(blockIndex));
+	} finally {
+		dom.window.Element.prototype.scrollIntoView = oldScroll;
+		if (previousClipboard) Object.defineProperty(dom.window.navigator, 'clipboard', previousClipboard);
+		else delete dom.window.navigator.clipboard;
+	}
+});
+
+// DR-54 folding is local view state. Navigation, native editor history and
+// the source used to build a quote must remain separate.
+await withLibraryScene('dr54-folding', '/tmp/dr54-notes', async ({ query, stage, reply, settle, click, setValue, keydown }) => {
+	const options = { mdWysiwyg: true, autosave: false };
+	localStorage.setItem('dsh-doc-reader:settings', JSON.stringify(options));
+	await act(async () => window.dispatchEvent(new dom.window.CustomEvent('dsh-doc-reader:settings', { detail: options })));
+	const original = '# 目录\n\n[[索引]]\n\n## 进度\n\n- 父项\n  - 子项\n    - 目标原文 ^spot\n\n### 明细\n\n单独内容\n\n## 进度\n\n另一条记录\n\n~~~md\n# 忽略示例\n~~~\n';
+	const note = stage('计划.md', original);
+	const ref = stage('索引.md', '[[计划#^spot]]');
+	let writes = 0;
+	routeHandlers.set('/resolve', url => reply(200, { ok: true, path: new URL(url, 'http://localhost').searchParams.get('target') === '索引' ? ref : note }));
+	routeHandlers.set('/save', () => { writes++; return reply(500, {}); });
+	const fold = line => query('[data-dr-fold-heading="' + line + '"]');
+	const list = line => query('[data-dr-fold-list="' + line + '"]');
+	const collapsed = button => button?.getAttribute('aria-expanded') === 'false';
+	const hidden = el => !!el?.closest('[data-dr-fold-hidden], [data-dr-list-closed]');
+	const jump = async () => { await click(query('article a.dr-wiki')); await settle(155); };
+	await typeIntoPath(note);
+	await settle(40);
+	check('DR-54 only real heading boundaries have a reading control', !!fold(1) && !!fold(5) && !!fold(11) && !!fold(15) && !fold(20));
+	await click(list(8)); await click(list(7)); await click(fold(5));
+	check('DR-54 a parent section hides nested headings and lists, not its namesake', hidden(fold(11)) && hidden(list(7)) && !hidden(fold(15)));
+	await click(fold(5)); await click(list(7));
+	check('DR-54 expanding a parent preserves a child list fold', collapsed(list(8)) && !hidden(list(8)) && hidden(query('[data-dr-block-line="9"]')));
+	await setValue(query('[data-dr-fold-level]'), '2');
+	check('DR-54 fold by level keeps sibling headings visible', collapsed(fold(5)) && collapsed(fold(15)) && !hidden(fold(15)));
+	await click(query('.dr-outline-target[title="明细"]'));
+	check('DR-54 outline reveals the requested section and leaves the unrelated one folded', !collapsed(fold(5)) && collapsed(fold(15)));
+	await click(list(7)); await click(fold(5));
+	const search = query('.dr-viewbar input[type=search]');
+	await setValue(search, '目标原文'); await keydown(search, 'Enter'); await settle(80);
+	check('DR-54 current search expands both section and list ancestors', !!query('mark.active') && !hidden(query('mark.active')) && collapsed(fold(15)));
+	await setValue(search, ''); await keydown(search, 'Enter');
+	await click(fold(5)); await jump();
+	await click(query('[data-dr-nav="back"]')); await settle(130);
+	check('DR-54 Back restores collapsed state and link focus', collapsed(fold(5)) && collapsed(fold(15)) && document.activeElement === query('article a.dr-wiki'));
+	await jump(); await jump();
+	check('DR-54 block jump reveals the referenced section, preserving adjacent folds', !collapsed(fold(5)) && collapsed(fold(15)) && !hidden(query('[data-dr-block-line="9"]')));
+	await click(query('[data-dr-fold-all]')); await click(btnByTitle('panel.editDocument')); await settle(375);
+	check('DR-54 the code sample stays inside a single code block in the editor', query('article.dr-ww pre code')?.textContent.includes('# 忽略示例') && !query('[data-dr-fold-heading="20"]'));
+	await click(list(7)); await click(fold(5));
+	check('DR-54 folded edit rows are removed from the virtual height model', !query('article.dr-ww')?.textContent.includes('目标原文') && collapsed(fold(5)) && !!btnByTitle('panel.save')?.disabled);
+	await click(fold(5));
+	check('DR-54 child groups keep their own visibility when re-mounted', !!query('article.dr-ww li[data-dr-list-closed]') && collapsed(list(7)));
+	await click(fold(5));
+	const editSearch = query('.dr-viewbar input[type=search]');
+	await setValue(editSearch, '目标原文'); await keydown(editSearch, 'Enter'); await settle(140);
+	check('DR-54 search enters the correct visible editor without mutating the draft',
+		query('textarea.dr-ww-edit')?.value.includes('目标原文') && !collapsed(fold(5)) && !collapsed(list(7)) && btnByTitle('panel.save')?.disabled);
+	check('DR-54 folding and navigation make zero file writes', !writes && files.get(note)?.body === original);
+});
+
+
+await withLibraryScene('source-heading-boundaries', '/tmp/dr-heading-notes', async ({ query, settle, click, stage }) => {
+	const text = [
+		'# First section', 'Inline `<!--` example', '', '- List item', '', '  ## Nested heading',
+		'', '#', '', 'Empty heading body', '', '## New child\u2028and\u2029text', '', 'Child body',
+	].join('\n');
+	const note = stage('boundary.md', text);
+	const titleButtons = () => [...rootEl.querySelectorAll('.dr-outline-target')].map(el => el.textContent);
+	const fold = line => query('[data-dr-fold-heading="' + line + '"]');
+	const wanted = ['First section', '#', 'New child\u2028and\u2029text'];
+	await typeIntoPath(note);
+	await settle(40);
+	check('DR-54: reading outline and folding use the same section boundaries, including the empty heading',
+		JSON.stringify(titleButtons()) === JSON.stringify(wanted) && !!fold(1) && !fold(6) && !!fold(8) && !!fold(12),
+		JSON.stringify(titleButtons()));
+	await click(fold(1));
+	check('DR-54: folding the preceding section hides its list and leaves the empty heading visible',
+		query('article li')?.closest('[data-dr-fold-hidden]') && !fold(8)?.closest('[data-dr-fold-hidden]'));
+	await click(btnByTitle('panel.editDocument'));
+	await settle(350);
+	check('DR-54: editing shows the same named and empty section rows without changing the note',
+		JSON.stringify(titleButtons()) === JSON.stringify(wanted) && files.get(note)?.body === text, JSON.stringify(titleButtons()));
+});
+
+// DR-39: section identity and movement use source ranges, regardless of
+// duplicate titles, inline anchors or headings that occur inside a code fence.
+if (RealMarkdownIt) {
+	const pure = window.__drPure;
+	const md = new RealMarkdownIt({ html: false, breaks: true });
+	const first = '## 评审\r\n开头 ^alpha\r\n\r\n### 结论\r\n\r\n~~~md\r\n## 不是标题\r\n~~~\r\n';
+	const second = '## 评审\r\n后一个 ^beta';
+	const prefix = '# 工程\r\n\r\n';
+	const original = prefix + first + '\r\n' + second;
+	const sections = pure.extractDraftOutline(original);
+	check('DR-39 outline ranges exclude fences and distinguish duplicate siblings', sections.length === 4 &&
+		sections[1].line === 3 && sections[1].endLine === 11 && sections[3].line === 12 &&
+		sections[1].key !== sections[3].key && sections[2].parentKey === sections[1].key);
+	const out = pure.drSectionMovePlan(original, sections, sections[1].id, sections[3].id, 'after', md, original.indexOf('开头'), 2);
+	const expected = prefix + second + '\r\n\r\n' + first.trimEnd();
+	check('DR-39 reorder moves children, fences, IDs and preserves CRLF and missing final newline',
+		out?.text === expected && out.text.slice(out.caret, out.caret + out.len) === '开头' && out.lineMap[2] === 5, JSON.stringify(out));
+	check('DR-39 cannot move across parents or into its own subtree',
+		pure.drSectionMovePlan(original, sections, sections[1].id, sections[2].id, 'before', md) === null &&
+		pure.drSectionMovePlan(original, sections, sections[1].id, sections[1].id, 'after', md) === null);
+	const linked = '[第二节](#评审-1)\n\n' + original.replaceAll('\r\n', '\n');
+	const linkedOutline = pure.extractDraftOutline(linked);
+	check('DR-39 refuses moves that would silently retarget a positional Markdown heading link',
+		pure.drSectionMovePlan(linked, linkedOutline, linkedOutline[1].id, linkedOutline[3].id, 'after', md) === null);
+}
+
+await withLibraryScene('dr39-wysiwyg-outline', '/tmp/section-vault', async ({ query, settle, click, keydown, stage, reply }) => {
+	const options = { mdWysiwyg: true, autosave: false };
+	localStorage.setItem('dsh-doc-reader:settings', JSON.stringify(options));
+	await act(async () => window.dispatchEvent(new dom.window.CustomEvent('dsh-doc-reader:settings', { detail: options })));
+	const first = '## 评审\n\n第一段[^note] ^first\n\n### 小结\n\n~~~md\n## 围栏示例\n~~~\n\n[^note]: 脚注原文\n\n| 表头 |\n| --- |\n| 细节 |';
+	const second = '## 评审\n\n第二段 ^second\n\n### 来源\n\n正文';
+	const prefix = '# 总览\n\n';
+	const suffix = '\n\n# 附录\n\n未移动的内容\n';
+	const original = prefix + first + '\n\n' + second + suffix;
+	const expected = prefix + second + '\n\n' + first + suffix;
+	const path = stage('章节.md', original);
+	const grip = (line) => query('[data-dr-section-grip="' + line + '"]');
+	const row = (line) => query('[data-dr-section-row="' + line + '"]');
+	const holds = [];
+	routeHandlers.set('/save', (_url, opts) => {
+		const body = JSON.parse(opts.body);
+		holds.push(body);
+		files.set(body.path, { status: 200, body: body.content });
+		return reply(200, { ok: true });
+	});
+	await typeIntoPath(path);
+	check('DR-39 reading mode has no move control', !query('[data-dr-section-grip]'));
+	await click(btnByTitle('panel.editDocument'));
+	await settle(350);
+	const outline = pureSeam.extractDraftOutline(original);
+	const a = outline[1], b = outline[3];
+	await click(grip(a.line));
+	await settle();
+	check('DR-39 preview includes subsection, fenced body, footnote and table',
+		query('.dr-section-sample')?.textContent.trimEnd() === first && row(outline[2].line)?.dataset.drSectionPicked === '1' &&
+		query('[data-dr-section-highlight]') !== null && holds.length === 0);
+	await keydown(grip(a.line), 'Escape');
+	await settle();
+	check('DR-39 Escape cancels the highlight and leaves the draft clean',
+		!query('[data-dr-section-preview]') && !query('[data-dr-section-highlight]') && btnByTitle('panel.save').disabled);
+	const foldedAt = line => query('[data-dr-fold-heading="' + line + '"]')?.getAttribute('aria-expanded') === 'false';
+	await click(query('[data-dr-fold-heading="' + a.line + '"]'));
+	await settle();
+	check('DR-39 identical titles retain separate folds before drag', foldedAt(a.line) && !foldedAt(b.line));
+	const transfer = { effectAllowed: '', dropEffect: '', setData() {} };
+	const dispatch = (node, type, y) => act(async () => {
+		const event = new dom.window.MouseEvent(type, { bubbles: true, cancelable: true, clientY: y });
+		Object.defineProperty(event, 'dataTransfer', { value: transfer });
+		node?.dispatchEvent(event);
+	});
+	await dispatch(grip(a.line), 'dragstart', 0);
+	await dispatch(row(outline[2].line), 'dragover', 1);
+	check('DR-39 cannot drop a parent over its own subsection', transfer.dropEffect === 'none' && !query('[data-dr-section-landing]'));
+	await dispatch(row(b.line), 'dragover', 1);
+	check('DR-39 landing after a sibling marks the end of its outline subtree',
+		query('[data-dr-section-landing="after"]') === row(outline[4].line) && transfer.dropEffect === 'move');
+	await dispatch(row(b.line), 'drop', 1);
+	await settle(65);
+	check('DR-39 drop updates only the draft and leaves focus in the editor', holds.length === 0 &&
+		query('.dr-ww-edit') === document.activeElement && !btnByTitle('panel.save').disabled);
+	const movedHeading = pureSeam.extractDraftOutline(expected)[3];
+	check('DR-39 moving a folded section keeps its fold on the same content', foldedAt(movedHeading.line) && !foldedAt(a.line));
+	await keydown(query('.dr-ww-edit'), 'z', { metaKey: true });
+	await settle(330);
+	check('DR-39 undo remaps the folded duplicate as well', foldedAt(a.line) && !foldedAt(b.line));
+	check('DR-39 one undo returns the exact original draft', btnByTitle('panel.save').disabled);
+	await keydown(query('.dr-ww-edit') ?? document.body, 'z', { metaKey: true, shiftKey: true });
+	await settle();
+	check('DR-39 redo moves the same fold without adding a separate step', foldedAt(movedHeading.line));
+	await click(btnByTitle('panel.save'));
+	await settle(75);
+	check('DR-39 redo and save keep every source byte including footnote and table',
+		holds.length === 1 && holds[0].content === expected && holds[0].baseContent === original, JSON.stringify(holds[0]));
+	await click(btnByTitle('panel.exitEdit'));
+	await settle();
+	await typeIntoPath(path);
+	const ranges = pureSeam.extractDraftOutline(expected);
+	check('DR-39 reading after save shows both stable block IDs and reordered subsections',
+		query('[data-dr-block-line="' + (ranges[1].line + 2) + '"]')?.textContent.includes('第二段') &&
+		query('[data-dr-heading-line="' + ranges[2].line + '"]')?.textContent === '来源' &&
+		query('[data-dr-heading-line="' + ranges[4].line + '"]')?.textContent === '小结');
+});
+
+await withLibraryScene('dr39-source-outline', '/tmp/section-source-vault', async ({ query, settle, click, setValue, stage, reply }) => {
+	const original = '## 第一\n\n段落甲\n\n## 第二\n\n段落乙';
+	const path = stage('双节.md', original);
+	let saves = 0;
+	routeHandlers.set('/save', () => { saves++; return reply(200, { ok: true }); });
+	await typeIntoPath(path);
+	await click(btnByTitle('panel.editDocument'));
+	await settle(350);
+	const area = query('textarea.dr-editor');
+	const grip = () => query('[data-dr-section-grip="1"]');
+	await click(grip());
+	area.setSelectionRange(original.indexOf('段落甲'), original.indexOf('段落甲') + 3);
+	await click(query('[data-dr-section-step="1"]'));
+	await settle(60);
+	check('DR-39 source keyboard action moves the same range and the selected text follows',
+		area.value === '## 第二\n\n段落乙\n\n## 第一\n\n段落甲' &&
+		area.value.slice(area.selectionStart, area.selectionEnd) === '段落甲' && saves === 0, area.value);
+	await click(grip());
+	const pending = query('[data-dr-section-step="1"]');
+	await setValue(area, area.value + ' 新输入');
+	await click(pending);
+	await settle(70);
+	check('DR-39 a stale outline action preserves text typed after the preview',
+		area.value === '## 第二\n\n段落乙\n\n## 第一\n\n段落甲 新输入' && saves === 0);
+});
+
+// DR-58 properties/aliases and DR-60 tasks use the real finder and navigation.
+await withLibraryScene('dr58-dr60-finder', '/tmp/dr58-dr60-vault', async (scene) => {
+	const { notesRoot, query, settle, click, keydown, setValue, stage, reply } = scene;
+	const find = libraryFindDriver(scene);
+	const intro = stage('入口.md', '# 入口');
+	const relA = '项目资料/评审原件.md', relB = '其他/方案.md';
+	const source = '# 进度\n\n- [ ] 准备材料\n  - [ ] 同文子项\n  - [ ] 同文子项\n\n本次原句。\n';
+	const a = stage(relA, source), b = stage(relB, '# 另一份笔记');
+	const notes = noteListFixture(notesRoot, ['入口.md', relA, relB]);
+	const rich = [
+		{ ...notes[0], aliases: [], tags: [], status: null, date: null },
+		{ ...notes[1], aliases: ['进度依据'], tags: ['研究/审核'], status: '进行中', date: '2026-12-21' },
+		{ ...notes[2], aliases: ['进度依据'], tags: ['研究/审核'], status: '已完成', date: '2026-12-23' },
+	];
+	const facets = { tags: ['研究/审核'], statuses: ['进行中', '已完成'], dates: ['2026-12-21', '2026-12-23'], partial: false };
+	let pendingFields;
+	let fieldsCalls = 0;
+	let saves = 0;
+	const catalog = (withFields) => reply(200, { ok: true, root: notesRoot, notes: withFields ? rich : notes,
+		...(withFields ? { fields: facets } : {}), scope: {}, scanned: notes.length, truncated: false });
+	routeHandlers.set('/note-list', (url) => {
+		const withFields = new URL(url, 'http://localhost').searchParams.has('fields');
+		if (!withFields) return catalog(false);
+		if (++fieldsCalls === 1) return new Promise(resolve => { pendingFields = resolve; });
+		return catalog(true);
+	});
+	const page = (rows, extra = {}) => reply(200, {
+		ok: true, root: notesRoot, rows, scanned: 1, matched: rows.length, scope: {}, truncated: false, nextCursor: null, ...extra,
+	});
+	const bodyQueries = [], taskQueries = [];
+	routeHandlers.set('/note-search?', (url) => {
+		bodyQueries.push(Object.fromEntries(new URL(url, 'http://localhost').searchParams));
+		return page([hitFixture(notesRoot, relA, 7, '本次原句。', '原句')]);
+	});
+	const taskRow = line => {
+		const fullLine = files.get(a).body.split('\n')[line - 1];
+		const excerpt = fullLine.includes('[x]') ? '[x]' : '[ ]';
+		return { ...hitFixture(notesRoot, relA, line, fullLine, excerpt), excerpt, label: '同文子项',
+			checked: excerpt === '[x]', depth: 1, parentLine: 3, parentText: '准备材料' };
+	};
+	routeHandlers.set('/note-tasks?', (url) => {
+		const params = Object.fromEntries(new URL(url, 'http://localhost').searchParams);
+		taskQueries.push(params);
+		const rows = [taskRow(4), taskRow(5)].filter(row => params.done === 'all' || row.checked === (params.done === 'done'));
+		return page(rows);
+	});
+	routeHandlers.set('/save', (_url, opts) => {
+		if (opts.method === 'POST') {
+			saves++;
+			const { path, content } = JSON.parse(opts.body);
+			files.set(path, { status: 200, body: content });
+		}
+		return reply(200, { ok: true });
+	});
+
+	await typeIntoPath(intro);
+	await find.focus();
+	check('DR-58 the idle name finder loads only the quick catalog', fieldsCalls === 0);
+	await find.input('评审');
+	check('DR-58 a delayed metadata scan does not hide immediate name results', !!pendingFields && find.rows().length === 1 && !!find.row(a));
+	await find.input('进度依据');
+	await act(async () => { pendingFields(catalog(true)); });
+	await settle(40);
+	check('DR-58 the same alias offers both notes with their real relative paths',
+		find.rows().length === 2 && !!find.row(a)?.textContent.includes(relA) && !!find.row(b)?.textContent.includes(relB)
+		&& find.row(a)?.textContent.includes('进度依据'), find.rows().map(row => row.textContent));
+	await find.input('');
+	await click(query('[data-dr-find-filters]'));
+	const filter = (field, value) => setValue(query('[data-dr-find-filter="' + field + '"]'), value);
+	await setValue(find.dir(), '项目资料');
+	await filter('tag', '研究/审核');
+	await filter('status', '进行中');
+	await filter('dateFrom', '2026-12-20');
+	await filter('dateTo', '2026-12-21');
+	check('DR-58 folder, tag, status and date narrow names even without a search term', find.rows().length === 1 && !!find.row(a), find.rows().map(row => row.textContent));
+
+	await find.mode('body');
+	await find.input('原句');
+	check('DR-58 content search sends the selected filters with the exact phrase',
+		JSON.stringify(bodyQueries.at(-1)) === JSON.stringify({ dir: '项目资料', q: '原句', tag: '研究/审核', status: '进行中',
+			dateFrom: '2026-12-20', dateTo: '2026-12-21' }), bodyQueries);
+	const bodyCalls = bodyQueries.length;
+	await filter('dateTo', '2026-12-19');
+	await settle(230);
+	check('DR-58 a reversed date range is explained before any content request',
+		bodyQueries.length === bodyCalls && find.status().includes('panel.findDateOrder'), find.status());
+	await filter('dateTo', '2026-12-21');
+
+	await find.mode('tasks');
+	await settle(230);
+	const taskState = () => query('[data-dr-find-task-state]');
+	check('DR-60 tasks start open, honor the same filters and show source paths and parent rows',
+		find.field().readOnly && taskState()?.value === 'open' && taskQueries.at(-1)?.done === 'open'
+		&& taskQueries.at(-1)?.dir === '项目资料' && taskQueries.at(-1)?.tag === '研究/审核'
+		&& find.rows().length === 2 && find.row(a, 4)?.textContent.includes(relA)
+		&& find.row(a, 5)?.textContent.includes('准备材料') && find.row(a, 5)?.dataset.taskState === 'open', find.rows().map(row => row.textContent));
+	await click(find.row(a, 5));
+	await settle(170);
+	const hit = query('article.dr-md [data-dr-mention]');
+	check('DR-60 the second identical task opens the original note at the selected line without writing',
+		query('.dr-path')?.value === a && !find.active() && !!hit?.textContent.includes('同文子项')
+		&& hit.closest('li')?.previousElementSibling?.textContent.includes('同文子项') && saves === 0, hit?.outerHTML);
+	await click(btnByTitle('panel.editDocument'));
+	await settle(50);
+	const editor = query('textarea.dr-editor');
+	check('DR-60 entering edit mode keeps the caret on that same source checkbox', editor?.selectionStart === source.lastIndexOf('[ ]'), editor?.selectionStart);
+	await keydown(editor, '9', { metaKey: true, shiftKey: true, code: 'Digit9' });
+	await settle(35);
+	check('DR-60 the existing task shortcut changes only the second checklist item in the draft',
+		editor?.value === source.replace(/\[ \]( 同文子项\n\n)/u, '[x]$1') && saves === 0, editor?.value);
+	await click(btnByTitle('panel.save'));
+	await settle(75);
+	const taskCalls = taskQueries.length;
+	await click(query('[data-dr-nav="back"]'));
+	await settle(330);
+	check('DR-60 back reloads the filtered open list and removes the checked task',
+		find.active() && taskState()?.value === 'open' && taskQueries.length > taskCalls
+		&& query('[data-dr-find-filter="tag"]')?.value === '研究/审核'
+		&& find.rows().length === 1 && !!find.row(a, 4) && !find.row(a, 5)
+		&& document.activeElement === find.field() && saves === 1, find.rows().map(row => row.textContent));
+	await setValue(taskState(), 'done');
+	await settle(235);
+	check('DR-60 completed view shows the completed duplicate and keeps distinct line identity',
+		find.rows().length === 1 && find.row(a, 5)?.dataset.taskState === 'done' && !find.row(a, 4));
+	await setValue(taskState(), 'all');
+	await settle(230);
+	check('DR-60 all view keeps both rows, while actions in the finder never modify files', find.rows().length === 2 && saves === 1);
+});
+
+await withLibraryScene('dr58-alias-wiki', '/tmp/dr58-wiki-vault', async (scene) => {
+	const { query, settle, click, keydown, setValue, stage, reply, notesRoot } = scene;
+	const intro = stage('入口.md', '# 测试');
+	const relA = '甲/方案', relB = '乙/记录';
+	stage(relA + '.md', '# A'); stage(relB + '.markdown', '# B');
+	const notes = [
+		{ path: notesRoot + '/' + relA + '.md', rel: relA, name: '方案' },
+		{ path: notesRoot + '/' + relB + '.markdown', rel: relB, name: '记录' },
+	];
+	let getFields;
+	let shadowed = false;
+	const resolves = [];
+	routeHandlers.set('/resolve?', url => {
+		const params = Object.fromEntries(new URL(url, 'http://localhost').searchParams);
+		resolves.push(params);
+		return reply(200, { ok: true, path: notesRoot + '/' + (shadowed ? '同目录遮蔽文件.md' : params.target) });
+	});
+	let alias = '发布依据';
+	let calls = 0;
+	const catalog = withFields => reply(200, { ok: true, root: notesRoot, notes: withFields ? notes.map(n => ({ ...n, aliases: [alias] })) : notes, ...(withFields ? { fields: { partial: false } } : {}) });
+	routeHandlers.set('/wiki-notes', url => {
+		if (!url.includes('fields=1')) return catalog(false);
+		if (++calls === 1) return new Promise(resolve => { getFields = resolve; });
+		return catalog(true);
+	});
+	await typeIntoPath(intro);
+	await click(btnByTitle('panel.editDocument'));
+	await settle(40);
+	const editor = () => query('textarea.dr-editor');
+	const type = async value => {
+		await act(async () => { editor()?.focus(); });
+		await setValue(editor(), value);
+		editor().setSelectionRange(value.length, value.length);
+		await act(async () => { editor().dispatchEvent(new dom.window.KeyboardEvent('keyup', { key: 'a', bubbles: true })); });
+		await settle(70);
+	};
+	const items = () => [...rootEl.querySelectorAll('[data-doc-reader-wiki-ac-item]')];
+	await type('看 [[方案');
+	check('DR-58 direct-name wiki suggestions appear before alias indexing finishes', !!getFields && items().length === 1 && items()[0].dataset.docReaderWikiAcItem === relA);
+	await type('看 [[发布依据');
+	await act(async () => { getFields(catalog(true)); });
+	await settle(65);
+	check('DR-58 wiki completion lists two shared aliases with their actual paths',
+		items().length === 2 && items().every(n => n.textContent.includes(alias) && !!n.querySelector('[data-doc-reader-wiki-alias]'))
+		&& items().map(n => n.dataset.docReaderWikiAcItem).sort().join('|') === [relA, relB].sort().join('|'), items().map(n => n.textContent));
+	const first = items()[0]?.dataset.docReaderWikiAcItem;
+	await keydown(editor(), 'ArrowDown');
+	await keydown(editor(), 'Enter');
+	await settle(40);
+	const expected = first === relA ? relB + '.markdown' : relA + '.md';
+	check('DR-58 choosing an alias inserts a verified real relative wikilink',
+		editor()?.value === '看 [[' + expected + ']]' && resolves.at(-1)?.target === expected && resolves.at(-1)?.fresh === '1', editor()?.value);
+	alias = '修订依据';
+	await act(async () => { window.dispatchEvent(new dom.window.CustomEvent('dsh-doc-reader:fs-change', { detail: { dir: notesRoot } })); });
+	await type('看 [[发布依据');
+	check('DR-58 after library invalidation, old aliases no longer complete and the updated index is queried', items().length === 0 && calls === 2);
+	await type('看 [[修订依据');
+	check('DR-58 updated aliases complete without rewriting a file', items().length === 2 && items()[0].textContent.includes('修订依据'));
+	shadowed = true;
+	await keydown(editor(), 'Enter');
+	await settle(45);
+	check('DR-58 a shadowed alias cannot write an accidentally redirected wikilink',
+		editor()?.value === '看 [[修订依据' && !!query('[data-doc-reader-wiki-alias-status="conflict"]') && items().length === 2
+		&& [relA + '.md', relB + '.markdown'].includes(resolves.at(-1)?.target) && resolves.at(-1)?.fresh === '1');
+	await keydown(editor(), 'Escape');
+	await settle(30);
+	check('DR-58 Esc dismisses a blocked alias choice without altering the draft', items().length === 0 && editor()?.value === '看 [[修订依据');
+});
+
+// ---------- R5: editing, storage and recovery contracts ----------
+{
+	const count = pureSeam.drCountWords;
+	const line = 'x'.repeat(8 * 1024 * 1024);
+	const result = count('甲\u2028' + line + '\n1.23 乙');
+	check('R5: a multi-megabyte Unicode document with a single long word has an exact bounded word count',
+		result.words === 4 && result.chars === line.length + 6, result);
+	const cases = [['3.14', 1], ['字英', 2], ['a..b', 2], ['a_b.c', 1], ['𐐀.𐐂', 1], ['甲𠮷乙', 3], ['_📝a', 2], ['.x.2.', 1]];
+	check('R5: decimals, separate words, CJK and surrogate pairs on either side of a counting boundary',
+		cases.every(([sample, words]) => Array.from(sample).every((_, i) => {
+			const text = '#'.repeat(32768 - i - 1) + sample;
+			const measured = count(text);
+			return measured.words === words && measured.chars === text.length;
+		})));
+}
+
+await withLibraryScene('r5-long-source', '/tmp/r5-long-source', async ({ stage, query, settle, click, keydown, setValue }) => {
+	const note = '# First\n' + 'a'.repeat(270000) + '\n## Last\nTarget';
+	await typeIntoPath(stage('长行.md', note));
+	await click(btnByTitle('panel.editDocument')); await settle(360);
+	const area = query('.dr-editor');
+	const focused = [];
+	area.addEventListener('focus', () => focused.push([area.selectionStart, area.selectionEnd]));
+	area.setSelectionRange(0, 0);
+	await click(query('.dr-outline-target[title="Last"]'));
+	const at = note.indexOf('## Last');
+	check('R5: jumping beyond the measurement limit selects the wrapped heading before giving the textarea focus',
+		focused.at(-1)?.[0] === at && document.activeElement === area && area.selectionStart === at);
+	const field = query('.dr-viewbar input[type=search]');
+	await setValue(field, 'Target'); await keydown(field, 'Enter'); await settle(60);
+	check('R5: source search reveals the actual range after a long wrapped line without editing the document',
+		focused.at(-1)?.[0] === note.indexOf('Target') && focused.at(-1)?.[1] === note.length &&
+		area.value.slice(area.selectionStart, area.selectionEnd) === 'Target' && btnByTitle('panel.save').disabled);
+});
+
+{
+	const { splitMdUnits, drNoteAnchors, extractDraftOutline, drSectionMovePlan } = pureSeam;
+	const dense = splitMdUnits('p12345678\n\n'.repeat(45000));
+	check('R5 CP-1: every short paragraph and its separator retain their source offsets',
+		dense.length === 45000 && dense.every((r, i) => r.unit === 'para' && r.start === 11 * i && r.end === r.start + 10));
+	const compact = splitMdUnits('# A\nbody\n'.repeat(32000));
+	check('R5 CP-1: compact headings and paragraphs remain in order across all 64,000 units',
+		compact.length === 64000 && compact.every((r, i) => r.start === Math.floor(i / 2) * 9 + (i % 2 ? 4 : 0) &&
+			r.end === r.start + (i % 2 ? 5 : 4) && r.unit === (i % 2 ? 'para' : 'plain')));
+	const empty = splitMdUnits('qq\n- task\n' + '-\n'.repeat(20000));
+	check('R5 CP-1: repeated empty items after an interrupting bullet do not become Setext headings',
+		empty.length === 20002 && empty.slice(1).every(row => row.unit === 'item'));
+	const comment = '<!-- Note\n\n# Example <img src=x>\n-->\n';
+	const note = comment + 'Visible\n===\ntext';
+	const segments = splitMdUnits(note);
+	check('R5 P1-4: a standalone comment is one literal unit even around a blank or an apparent heading',
+		segments.length === 2 && note.slice(segments[0].start, segments[0].end) === comment &&
+		segments[1].start === comment.length && drNoteAnchors(note).headings[0]?.line === 5);
+	const section = '# A\r\ntext\r\n\r\n# B\r\nend';
+	const outline = extractDraftOutline(section);
+	const move = len => drSectionMovePlan(section, outline, outline[0].id, outline[1].id, 'after',
+		new RealMarkdownIt(), section.indexOf('text'), len);
+	const inner = move(4), split = move(6);
+	check('R5 DR-39: keep a selection within the section, collapse one spanning its former separator',
+		inner?.len === 4 && inner.text.slice(inner.caret, inner.caret + inner.len) === 'text' &&
+		split?.text === inner.text && split.caret === inner.caret && split.len === 0);
+	const separator = len => drSectionMovePlan(section, outline, outline[0].id, outline[1].id, 'after',
+		new RealMarkdownIt(), section.indexOf('\r\n\r\n'), len);
+	const gap = separator(4), caret = separator(0);
+	check('R5 DR-39: selected separator bytes keep their slot, a collapsed end-of-line caret follows its section',
+		gap?.len === 4 && gap.caret === gap.text.indexOf('\r\n\r\n') &&
+		gap.text.slice(gap.caret, gap.caret + gap.len) === '\r\n\r\n' && caret?.caret === caret.text.length);
+}
+
+await withLibraryScene('r5-anchor-render', '/tmp/r5-anchor-render', async ({ stage, query, settle }) => {
+	const src = '<!-- Note\n# Example <img src=x>\n-->\nVisible\n===\nbody\n\n- List\n[^n]: footnote\n  #\ntext\n\n[^m]: second\n  ## Child\nend';
+	await typeIntoPath(stage('边界.md', src));
+	await settle(60);
+	const article = query('article.dr-md');
+	const headings = [...article.querySelectorAll('h1,h2')];
+	check('R5 P1-4: comment text stays escaped and cannot steal the following Setext title or its anchor',
+		!article.querySelector('img') && article.textContent.includes('# Example <img src=x>') &&
+		headings[0]?.textContent === 'Visible' && headings[0]?.dataset.drHeadingLine === '4');
+	check('R5 TX-3/4: a footnote interrupts a lazy list and stops before a bare or indented heading',
+		headings.map(h => h.dataset.drHeadingLine).join() === '4,10,14' &&
+		pureSeam.drNoteAnchors(src).headings.map(h => h.line).join() === '4,10,14' &&
+		[...article.querySelectorAll('.dr-fn-def')].every(el => !el.textContent.includes('#')) &&
+		article.querySelectorAll('.dr-fn-def').length === 2);
+});
+
+{
+	const { drTaskPlan, drLinkPlan, readerLineHash, mentionLine, drFoldFrame, drSectionRanges, drLiveFoldFrame, drClosedSections, wwFoldRows } = pureSeam;
+	const fence = '- [ ] before\n\n~~~md\n- [ ] code\n\n~~~\n\n- [X] after';
+	const last = '- [ ] previous\n';
+	const atEnd = drTaskPlan(last, last.length, last.length);
+	check('R5 TX-2: a caret on the final empty line creates a new task without checking the preceding item',
+		atEnd?.text === last + '- [ ] ' && atEnd.selStart === atEnd.text.length && atEnd.selEnd === atEnd.selStart);
+	check('R5 TX-2: a selection through the last LF only checks the preceding item',
+		drTaskPlan(last, 0, last.length)?.text === '- [x] previous\n');
+	const plan = drTaskPlan(fence, 0, fence.length);
+	check('R5 P1-6: a selection may cross both delimiters, blank lines and uppercase tasks',
+		plan?.text === '- [x] before\n\n~~~md\n- [ ] code\n\n~~~\n\n- [ ] after', plan?.text);
+	for (const source of ['~~~\n- [ ] sample\n~~~', '\x60\x60\x60js\n\nlet task;\n\x60\x60\x60', '  ~~~~\n~~~\n- [ ] sample',
+		'alpha | beta\n--- | ---\nx | y', '|a|b|\n|:-|--:|\n|a|b|', '---\ntags: [x]\n\nnested:\n  - [ ] example\n---',
+		'    - [ ] sample', '\t- [X] sample', '    indented text', '-     [ ] sample']) {
+		let offset = 0;
+		const untouched = source.split('\n').every(line => {
+			const result = drTaskPlan(source, offset, offset);
+			offset += line.length + 1;
+			return result == null;
+		});
+		check('R5 TX-2: every structural line is protected ' + JSON.stringify(source.slice(0, 18)), untouched && !drTaskPlan(source, 0, source.length));
+	}
+	const embedded = '- [ ] parent\n\n      - [ ] example\n\n      - [x] second\n\n  - [ ] child';
+	check('R5 TX-1: cascading a parent reaches actual children only',
+		drTaskPlan(embedded, 0, 0)?.text === '- [x] parent\n\n      - [ ] example\n\n      - [x] second\n\n  - [x] child');
+	const mixed = 'one\n\n    code\n    - [x] sample\n\ntwo';
+	const changed = drTaskPlan(mixed, 0, mixed.length);
+	check('R5 TX-2: selecting indented code keeps its bytes and follows all inserted markers',
+		changed?.text === '- [ ] one\n\n    code\n    - [x] sample\n\n- [ ] two' && changed.selEnd === changed.text.length);
+	for (const url of ['https://example.test/a(b','https://example.test/a)','https://example.test/a(b)c']) {
+		const link = drLinkPlan('前段后', 1, 2, url);
+		const text = '前' + link.text + '后';
+		check('R5 CS-7: only the inserted address is selected ' + url, text.slice(link.selStart, link.selEnd) === url, link);
+	}
+	const body = 'intro\n\n- [ ] twin\n\n- [ ] twin\n\nend';
+	const task = { line: 5, column: 2, excerpt: '[ ]', lineHash: readerLineHash('- [ ] twin'),
+		beforeHash: readerLineHash(''), afterHash: readerLineHash(''), docHash: readerLineHash(body) };
+	check('R5 CS-5: an unchanged duplicate keeps its original line, but the document hash disallows that shortcut after edits',
+		mentionLine(body, task) === 4 && mentionLine(body + '!', task) === -1);
+	check('R5 CS-5: multiple matching excerpts and their identical neighbours never select the last copy',
+		mentionLine('preface\n' + body, task) === -1);
+	const folded = '## Empty\n \n## One\n\nfirst\n\n## Two\n\nsecond\n';
+	const frame = drFoldFrame(folded, drSectionRanges(folded));
+	check('R5 CP-3: whitespace-only sections have no fold control', frame.sections.length === 2 && !frame.byLine.has(1));
+	const after = folded.replace('first', 'first longer');
+	const live = drLiveFoldFrame(frame, after, { start: after.indexOf('first'), unit: 'para' });
+	const later = frame.byLine.get(7);
+	check('R5 CP-2: a plain edit reuses the heading index with adjusted offsets',
+		live.byLine === frame.byLine && live.byStart.get(after.indexOf('## Two'))?.key === later.key &&
+		drClosedSections(live, new Set([later.key]))[0]?.end === after.length);
+	const heading = folded.replace('first', '# changed');
+	check('R5 CP-3: structural edits rebuild fold boundaries immediately',
+		drLiveFoldFrame(frame, heading, { start: folded.indexOf('first'), unit: 'para' }).byStart.has(heading.indexOf('# changed')));
+	const row = { k: 'g', g: { items: [{ flat: 3, start: later.from, end: later.end }] } };
+	const hidden = new Set([later.key]);
+	check('R5 CP-2: a focus jump cannot unmount its active row before reveal',
+		wwFoldRows([row], frame, hidden, 3, folded)[0] === row && wwFoldRows([row], frame, hidden, -1, folded).length === 0);
+}
+
+await withLibraryScene('r5-tasks', '/tmp/r5-tasks', async ({ stage, query, click, setValue, keydown, settle }) => {
+	const text = 'plain\n\n\x60\x60\x60md\n- [ ] example\n\x60\x60\x60\n\n- [ ] real';
+	await typeIntoPath(stage('来源.md', text));
+	await click(btnByTitle('panel.editDocument')); await settle(40);
+	const edit = query('.dr-editor');
+	edit.setSelectionRange(text.indexOf('example'), text.indexOf('example'));
+	await click(query('[data-doc-reader-task-toggle]'));
+	check('R5 P1-6: toolbar inside fenced code leaves the editor clean', edit.value === text && btnByTitle('panel.save').disabled);
+	edit.setSelectionRange(text.indexOf('example'), text.length);
+	await keydown(edit, '9', { metaKey: true, shiftKey: true, code: 'Digit9' });
+	check('R5 P1-6: source shortcut escapes a fence only for the selected prose', edit.value === text.replace('[ ] real', '[x] real'), edit.value);
+	await setValue(edit, text);
+	edit.setSelectionRange(0, text.indexOf('example') + 2);
+	await keydown(edit, '9', { metaKey: true, shiftKey: true, code: 'Digit9' });
+	check('R5 P1-6: selecting into the opening fence does not break it', edit.value === '- [ ] ' + text);
+	await setValue(edit, '- [ ] 计划\n');
+	edit.setSelectionRange(edit.value.length, edit.value.length);
+	await keydown(edit, '9', { metaKey: true, shiftKey: true, code: 'Digit9' });
+	check('R5 TX-2: the shortcut uses the real empty row at EOF', edit.value === '- [ ] 计划\n- [ ] ' && edit.selectionStart === edit.value.length);
+	await setValue(edit, '选中文本');
+	edit.setSelectionRange(0, edit.value.length);
+	const url = 'https://example.test/path)';
+	const event = new dom.window.Event('paste', { bubbles: true, cancelable: true });
+	Object.defineProperty(event, 'clipboardData', { value: { files: [], getData: kind => kind === 'text/plain' ? url : '' } });
+	await act(async () => edit.dispatchEvent(event)); await settle(25);
+	check('R5 CS-7: a real source paste skips both angle brackets', edit.value.slice(edit.selectionStart, edit.selectionEnd) === url, edit.value);
+});
+
+await withLibraryScene('r5-fold', '/tmp/r5-fold', async ({ stage, query, click, settle }) => {
+	const options = { mdWysiwyg: true, autosave: false };
+	localStorage.setItem('dsh-doc-reader:settings', JSON.stringify(options));
+	await act(async () => window.dispatchEvent(new dom.window.CustomEvent('dsh-doc-reader:settings', { detail: options })));
+	const source = '### First\n\nAlpha\n\n# Last\n\nOmega\n';
+	await typeIntoPath(stage('折叠.md', source));
+	await click(btnByTitle('panel.editDocument')); await settle(360);
+	const fold = () => query('article [data-dr-fold-heading="1"]');
+	const level = query('[data-dr-fold-level]');
+	check('R5 fold menu: levels are sorted even when the deeper heading comes first',
+		[...level.options].map(o => o.value).join(',') === ',1,3');
+	await click(query('article [data-ww-unit="1"]')); await settle(50);
+	const active = query('.dr-ww-edit');
+	await act(async () => active.dispatchEvent(new dom.window.Event('compositionstart', { bubbles: true })));
+	await click(fold()); await settle(10);
+	check('R5 fold menu: a composing input stays visible', query('.dr-ww-edit') === active && fold()?.getAttribute('aria-expanded') === 'true');
+	await act(async () => active.dispatchEvent(new dom.window.Event('compositionend', { bubbles: true })));
+	await click(fold()); await settle(30);
+	check('R5 fold menu: closing the active section leaves no hidden input',
+		!query('.dr-ww-edit') && fold()?.getAttribute('aria-expanded') === 'false' && !query('article').textContent.includes('Alpha'));
+});
+
+await withLibraryScene('r5-pagination', '/tmp/r5-pagination', async ({ stage, query, setValue, settle }) => {
+	const body = Array.from({ length: 604 }, (_, n) => '# Topic ' + n + '\n\nText').join('\n\n');
+	await typeIntoPath(stage('长大纲.md', body));
+	await settle(100);
+	const rows = () => rootEl.querySelectorAll('aside .dr-outline-target');
+	const pages = query('[data-dr-outline-page]');
+	check('R5 CP-4: a long reading outline renders one bounded page', pages?.options.length === 3 && rows().length === 300);
+	await setValue(pages, '2'); await settle(20);
+	check('R5 CP-4: final headings remain reachable with the original line numbers',
+		rows().length === 4 && rows()[3]?.title === 'Topic 603' && !!query('button[data-dr-copy-heading="2413"]'));
+});
+
+
+await withLibraryScene('r5-save', '/tmp/r5-saves', async ({ stage, query, click, setValue, settle, reply }) => {
+	const path = stage('草稿.md', 'initial\r\n');
+	const next = stage('无关.md', 'other');
+	const edit = () => query('.dr-editor');
+	const save = () => click(btnByTitle('panel.save'));
+	const status = () => query('.dr-status-msg')?.textContent;
+	const posted = [];
+	const timer = pureSeam.DR_SAVE_TIMEOUT_MS;
+	const deadline = timer.value;
+	const originalConfirm = dom.window.confirm;
+	try {
+		await typeIntoPath(path);
+		await click(btnByTitle('panel.editDocument')); await settle(20);
+		await setValue(edit(), 'first\n');
+		for (const output of ['', 'not JSON', '{}', '{"ok":false}', '{"ok":1}']) {
+			routeHandlers.set('/save', (_, opts) => { posted.push(JSON.parse(opts.body)); return respond(200, output); });
+			await save(); await settle();
+			check('R5 CS-4: no success or baseline advance on HTTP 200 ' + JSON.stringify(output),
+				!btnByTitle('panel.save')?.disabled && status()?.includes('panel.saveFailed') &&
+				edit().value === 'first\n' && posted.at(-1).baseContent === 'initial\r\n', status());
+		}
+		timer.value = 60;
+		let readSignal;
+		routeHandlers.set('/file/', (_, opts) => { readSignal = opts.signal; return new Promise(() => {}); });
+		routeHandlers.set('/save', () => reply(409, { error: 'changed' }));
+		await save(); await settle(150);
+		check('R5 CS-1: verification can time out even if fetch ignores abort, preserving the conflict and draft',
+			readSignal?.aborted && !!query('.dr-external') && !btnByTitle('panel.save')?.disabled && edit().value === 'first\n');
+		routeHandlers.delete('/file/');
+		timer.value = deadline;
+		let finish;
+		routeHandlers.set('/save', (_, opts) => new Promise(resolve => {
+			const post = JSON.parse(opts.body); posted.push(post);
+			finish = () => { files.get(post.path).body = post.content; resolve(reply(200, { ok: true })); };
+		}));
+		await save();
+		await setValue(edit(), 'second\n');
+		await typeIntoPath(next);
+		const unchanged = status();
+		await act(async () => { finish(); await sleep(40); });
+		const savedDraft = JSON.parse(localStorage.getItem('dsh-doc-reader:draft:' + path));
+		check('R5 CS-3: a late acknowledgement updates exactly the outgoing editor’s draft and never posts success to the next note',
+			query('.dr-path').value === next && status() === unchanged &&
+			savedDraft?.base === 'first\n' && savedDraft.text === 'second\n' && files.get(path).body === 'first\r\n', savedDraft);
+		await typeIntoPath(path);
+		await click(btnByTitle('panel.editDocument')); await settle(50);
+		check('R5 CS-3: reopening sees newer text against the acknowledged CRLF base, with no false conflict',
+			edit()?.value === 'second\n' && !query('.dr-external'), status());
+		await save();
+		await act(async () => { finish(); await sleep(50); });
+		check('R5 CS-3: the next real write compares against the saved revision and preserves disk line endings',
+			posted.at(-1)?.baseContent === 'first\r\n' && files.get(path).body === 'second\r\n' && !localStorage.getItem('dsh-doc-reader:draft:' + path));
+	} finally {
+		timer.value = deadline;
+		dom.window.confirm = originalConfirm;
+	}
+});
+
+{
+	const previous = globalThis.EventSource;
+	let listener;
+	globalThis.EventSource = class {
+		constructor() { listener = this; }
+		close() {}
+	};
+	try {
+		await withLibraryScene('r5-reload', '/tmp/r5-reload', async ({ stage, query, click, setValue, settle, reply }) => {
+			const path = stage('保存.md', 'initial');
+			await typeIntoPath(path);
+			let release;
+			routeHandlers.set('/save', (_, opts) => new Promise(resolve => {
+				const posted = JSON.parse(opts.body);
+				release = () => { files.get(path).body = posted.content; resolve(reply(200, { ok: true })); };
+			}));
+			const start = async value => {
+				await click(btnByTitle('panel.editDocument')); await settle(30);
+				await setValue(query('.dr-editor'), value);
+				await click(btnByTitle('panel.save'));
+				await act(async () => listener.onmessage({ data: JSON.stringify({ type: 'change', path }) }));
+				await click([...rootEl.querySelectorAll('.dr-external button')].find(b => b.textContent === 'panel.reloadNow'));
+			};
+			await start('committed');
+			check('R5 CS-2: reload does not discard or read the pre-save text', query('.dr-editor')?.value === 'committed' && files.get(path).body === 'initial');
+			await act(async () => { release(); await sleep(30); });
+			await settle(70);
+			check('R5 CS-2: a queued reload reads the committed file, with no stale success',
+				query('article.dr-md')?.textContent.includes('committed') && files.get(path).body === 'committed' && !query('.dr-editor'));
+			await start('saved later');
+			await setValue(query('.dr-editor'), 'newer still');
+			await act(async () => { release(); await sleep(40); });
+			check('R5 CS-2: typing after requesting reload cancels it and keeps the newer draft dirty',
+				query('.dr-editor')?.value === 'newer still' && !btnByTitle('panel.save')?.disabled && files.get(path).body === 'saved later');
+		});
+	} finally {
+		if (previous === undefined) delete globalThis.EventSource;
+		else globalThis.EventSource = previous;
+	}
+}
+
+await withLibraryScene('r5-history', '/tmp/r5-history', async ({ query, click, stage, reply, settle, setValue, keydown, notesRoot }) => {
+	const a = stage('新/甲.md', 'saved');
+	const dkey = p => 'dsh-doc-reader:draft:' + p;
+	const draft = (p, text) => localStorage.setItem(dkey(p), JSON.stringify({ text, base: 'saved', at: Date.now() }));
+	const old = notesRoot + '/旧/甲.md';
+	draft(old, '跟来的草稿'); draft(a, '原有草稿');
+	pureSeam.migratePathKeys(notesRoot + '/旧', notesRoot + '/新');
+	check('R5 CS-6: a whole-folder rename keeps the incoming draft at its new path',
+		JSON.parse(localStorage.getItem(dkey(a))).text === '跟来的草稿' && !localStorage.getItem(dkey(old)));
+	const entry = { id: 'r5', rel: '新/甲.md', bytes: 8, at: Date.now(), reason: 'rewrite' };
+	const writes = [];
+	const capacity = (id, n) => ({ ok: true, limits: { entries: 2000, bytes: 134217728, perNote: 50, ageDays: 30 },
+		usage: { entries: 8, bytes: 5200 }, cleanup: { entries: n, bytes: n * 300, token: id } });
+	let stale = true, reads = 0, removed = false;
+	routeHandlers.set('/history', (url, opts) => {
+		const u = new URL(url, 'http://localhost');
+		if (opts.method === 'POST') writes.push(JSON.parse(opts.body));
+		if (u.pathname.endsWith('/capacity')) {
+			if (opts.method !== 'POST') return reply(200, capacity('token-' + (++reads), removed ? 0 : u.searchParams.has('keep') ? 6 : 1));
+			if (stale) { stale = false; return reply(409, { error: 'expired' }); }
+			removed = true;
+			return reply(200, { ...capacity('next', 0), removed: { entries: 6, bytes: 1800 } });
+		}
+		if (u.pathname.endsWith('/restore')) return reply(200, { ok: true, path: '/outside/wrong.md' });
+		if (u.pathname.endsWith('/read')) return reply(200, { ok: true, path: a, entry, text: 'archived', current: { exists: true, text: 'saved', version: 'v1' } });
+		return reply(200, { ok: true, entries: [entry] });
+	});
+	const actOn = id => click(query('[data-version-action="' + id + '"]'));
+	const scope = async id => { await setValue(query('[data-version-scope]'), id); await settle(25); };
+	await typeIntoPath(a); await click(query('[data-open-versions]')); await settle(35);
+	await scope('drafts');
+	check('R5 CS-6: the displaced text remains accessible in the local drafts UI', query('[data-retained-text]')?.textContent === '原有草稿');
+	localStorage.removeItem(dkey(a));
+	await scope('note'); await actOn('restore'); await settle();
+	draft(a, 'a different editor started typing');
+	await actOn('confirm'); await settle();
+	check('R5 history: a draft created between restore preview and confirmation prevents the write', writes.length === 0 && !!query('[data-version-action="restore"]'));
+	await actOn('new'); await settle();
+	check('R5 history: a response outside the library does not offer Open or report success', writes.length === 1 &&
+		!query('[data-version-action="open"]') && query('.dr-history')?.textContent.includes('panel.histWriteError'));
+	await scope('capacity');
+	const review = () => click(query('[data-history-clean]'));
+	const confirm = () => click(query('[data-history-confirm]'));
+	check('R5 P1-3: capacity starts in the conservative mode', query('[data-history-removable]')?.dataset.historyRemovable === '1');
+	await review(); await keydown(query('[data-history-confirm]'), 'Escape');
+	check('R5 P1-3: Escape cancels cleanup without changing the history', !!query('[data-history-clean]') && writes.length === 1);
+	await setValue(query('[data-history-keep]'), 'latest'); await settle(35);
+	await review(); await confirm(); await settle(35);
+	check('R5 P1-3: stale requests require another preview and confirmation',
+		writes[1]?.token === 'token-2' && writes[1]?.keep === 'latest' && reads === 3 && !removed &&
+		query('[data-history-result]')?.textContent.includes('panel.histPlanChanged') && !query('[data-history-confirm]'));
+	await review(); await confirm(); await settle(35);
+	check('R5 P1-3: cleanup reports the confirmed count and refreshes the available capacity',
+		writes[2]?.token === 'token-3' && removed && reads === 4 && query('[data-history-clean]')?.disabled &&
+		query('[data-history-result]')?.textContent.includes('panel.histFreed') && files.get(a).body === 'saved');
+});
+
+await withLibraryScene('r5-return-early', '/tmp/r5-return', async ({ stage, query, click, setValue, settle, reply }) => {
+	const a = stage('甲.md', 'initial'), b = stage('乙.md', 'another');
+	const edit = async () => { await click(btnByTitle('panel.editDocument')); await settle(35); };
+	const submitted = [];
+	let release;
+	routeHandlers.set('/save', (_, opts) => new Promise(resolve => {
+		const post = JSON.parse(opts.body);
+		submitted.push(post);
+		release = () => { files.get(post.path).body = post.content; resolve(reply(200, { ok: true })); };
+	}));
+	await typeIntoPath(a); await edit();
+	await setValue(query('.dr-editor'), 'sent'); await click(btnByTitle('panel.save'));
+	await setValue(query('.dr-editor'), 'newer');
+	await typeIntoPath(b); await typeIntoPath(a); await edit();
+	check('R5 CS-3: before the acknowledgement, a reopened editor joins the original save', query('.dr-editor')?.value === 'newer' && btnByTitle('panel.save')?.disabled);
+	await act(async () => { release(); await sleep(35); });
+	await click(btnByTitle('panel.save'));
+	check('R5 CS-3: the rejoined editor uses the actual acknowledged revision', submitted[1]?.baseContent === 'sent' && submitted[1]?.content === 'newer');
+	await act(async () => { release(); await sleep(40); });
+	check('R5 CS-3: an immediate second save consumes the rebased stash', files.get(a).body === 'newer' && localStorage.getItem('dsh-doc-reader:draft:' + a) === null);
+});
+
+await withLibraryScene('r5-ambiguous', '/tmp/r5-ambiguous', async scene => {
+	const { stage, notesRoot, query, click, settle, reply } = scene;
+	const original = '# List\n\n- [ ] repeated\n\n- [ ] repeated\n\nlast';
+	const first = stage('首页.md', 'Start');
+	const note = stage('原文.md', original + ' (changed)');
+	const { readerLineHash: hash } = pureSeam;
+	const row = { ...hitFixture(notesRoot, '原文.md', 5, '- [ ] repeated', '[ ]'), excerpt: '[ ]', checked: false, label: 'repeated',
+		docHash: hash(original), beforeHash: hash(''), afterHash: hash(''), depth: 0, parentLine: null };
+	const find = libraryFindDriver(scene);
+	routeHandlers.set('/note-list', () => reply(200, { ok: true, root: notesRoot, notes: noteListFixture(notesRoot, ['首页.md','原文.md']) }));
+	routeHandlers.set('/note-tasks?', () => reply(200, { ok: true, root: notesRoot, rows: [row], scanned: 2, matched: 1, scope: {}, truncated: false, nextCursor: null }));
+	await typeIntoPath(first); await find.focus(); await find.mode('tasks'); await settle(260);
+	await click(find.row(note, 5)); await settle(140);
+	check('R5 CS-5: a stale repeated task displays a warning without guessing', !!query('[data-bl-lost]')?.textContent.includes('panel.targetChanged') && !query('[data-dr-mention]'));
+	await click(btnByTitle('panel.editDocument')); await settle(55);
+	check('R5 CS-5: warning remains visible on edit; search uses the label, not the checkbox', !!query('[data-bl-lost]') && query('.dr-editor')?.value === original + ' (changed)');
+	await click(query('[data-bl-lost] button')); await settle(30);
+	check('R5 CS-5: fallback is a usable search', query('.dr-viewbar input[type=search]')?.value === 'repeated' && document.activeElement === query('.dr-viewbar input[type=search]'));
+});
+
+await withLibraryScene('r5-task-code', '/tmp/r5-task-code', async ({ stage, query, click, settle, reply }) => {
+	const options = { mdWysiwyg: true, autosave: false };
+	localStorage.setItem('dsh-doc-reader:settings', JSON.stringify(options));
+	await act(async () => window.dispatchEvent(new dom.window.CustomEvent('dsh-doc-reader:settings', { detail: options })));
+	const content = '- [ ] parent\n\n      - [ ] example\n\n      - [ ] example 2\n';
+	const path = stage('例子.md', content);
+	let written;
+	routeHandlers.set('/save', (_, opts) => { written = JSON.parse(opts.body); return reply(200, { ok: true }); });
+	await typeIntoPath(path); await click(btnByTitle('panel.editDocument')); await settle(80);
+	await click(query('article.dr-ww input.dr-task-box')); await settle(35);
+	await click(btnByTitle('panel.save')); await settle(50);
+	check('R5 TX-1: clicking the rendered parent checkbox never cascades to indented code',
+		written?.content === content.replace('[ ] parent', '[x] parent'), written);
+});
+
+await withLibraryScene('r5-native-input', '/tmp/r5-input', async ({ stage, query, click, setValue, keydown, settle }) => {
+	const options = { mdWysiwyg: true, autosave: false };
+	localStorage.setItem('dsh-doc-reader:settings', JSON.stringify(options));
+	await act(async () => window.dispatchEvent(new dom.window.CustomEvent('dsh-doc-reader:settings', { detail: options })));
+	await typeIntoPath(stage('最后一行.md', '第一段\n\n最后一段\n'));
+	await click(btnByTitle('panel.editDocument')); await settle(70);
+	await click(query('article [data-ww-unit="1"]')); await settle(40);
+	const edit = () => query('.dr-ww-edit');
+	const insert = async (from, to, value) => {
+		const el = edit();
+		el.focus(); el.setSelectionRange(from, to);
+		el.dispatchEvent(new dom.window.InputEvent('beforeinput', { bubbles: true, inputType: 'insertText', data: value }));
+		await setValue(el, el.value.slice(0, from) + value + el.value.slice(to));
+		await keydown(edit(), 'z', { metaKey: true }); await settle(50);
+	};
+	await insert(4, 4, '尾');
+	check('R5 CP-1: undo at the end of the last line before LF preserves the original focused row and caret',
+		edit()?.value === '最后一段' && edit()?.selectionStart === 4 && document.activeElement === edit() && btnByTitle('panel.save')?.disabled);
+	await insert(1, 3, '改写');
+	check('R5 CP-1: undo restores the selection from before a native replacement',
+		edit()?.value === '最后一段' && edit().selectionStart === 1 && edit().selectionEnd === 3);
+});
+
+{
+	const { drSectionRanges, drFoldFrame, drLiveFoldFrame } = pureSeam;
+	for (const row of ['- First', '- [ ] First', '> First']) {
+		const source = '# One\n\n' + row + '\n- Stable neighbour.\n\n# Next\n\nLast';
+		const frame = drFoldFrame(source, drSectionRanges(source));
+		const changed = source.replace('First', 'First line changed');
+		const live = drLiveFoldFrame(frame, changed, { unit: row.startsWith('>') ? 'row' : 'item', start: source.indexOf(row) });
+		check('R5 CP-2: ordinary list siblings do not force a Setext reparse ' + row,
+			live.byLine === frame.byLine && live.byStart.get(changed.indexOf('# Next'))?.line === 6);
+	}
+	const source = '# One\n\nFirst\n---\n\nLast';
+	const frame = drFoldFrame(source, drSectionRanges(source));
+	const live = drLiveFoldFrame(frame, source.replace('First', 'Second'), { unit: 'para', start: 7 });
+	check('R5 CP-2: a genuine Setext underline still refreshes the title', live.byLine.get(3)?.text === 'Second');
 }
 
 check('react: no duplicate-key warnings in the whole suite', dupKeyWarnings.length === 0, `${dupKeyWarnings.length} warnings: ${JSON.stringify([...new Set(dupKeyWarnings)])}`);

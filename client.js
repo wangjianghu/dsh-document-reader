@@ -22,7 +22,7 @@ window.__ModuleLoader__.load({
 		// v2.0.0: from here on one number serves everywhere — npm, the GitHub tag and Release, and the
 		// version this settings title shows. Earlier builds numbered the client apart from the package
 		// (1.0.131 against 1.0.13); 2.0.0 is the first public release since 1.0.3.
-		const CLIENT_VERSION = '2.2.0';
+		const CLIENT_VERSION = '2.5.0';
 		// v1.0.131: the project's repository — the settings footer (the ⚙ card's and the standard settings page's) links here;
 		// its repository link shows the GitHub mark (Primer Octicons `mark-github-16`, MIT) and the name, not the address
 		const REPO_URL = 'https://github.com/wangjianghu/dsh-document-reader';
@@ -164,25 +164,71 @@ raw.math = raw.math !== false; // v1.0.110: formulas are rendered unless switche
 		/** v1.0.129 (the fourth review): a renamed or moved note or folder takes its records along — the recent list, the reading
 		 * position and an unsaved draft (all keyed by path). Only the title bar's rename did this; a move or a rename inside the
 		 * notes tree left the draft under the old path, where the next pruning of the recent list dropped it. */
-		function migratePathKeys(from, to) {
-			if (typeof from !== 'string' || typeof to !== 'string' || !from || !to || from === to) return;
+		// A stale draft can predate a move into an otherwise empty location.
+		// Preserve that text separately before assigning the path to the incoming
+		// note. A failed copy (e.g. a full storage quota) leaves both originals.
+		const DR_RETAINED = 'dsh-doc-reader:retained-draft:';
+		function retainedDrafts(root, path) {
+			const rows = [];
 			try {
-				const under = (p) => p === from || p.startsWith(`${from}/`);
-				const shift = (p) => (p === from ? to : to + p.slice(from.length));
-				writeJson(LS.recent, readRecentSafe().map((e) => (e && under(e.path) ? { ...e, path: shift(e.path), kind: kindOf(shift(e.path)) } : e)));
-				for (const prefix of [LS.pos(''), LS.draft('')]) {
-					for (const k of Object.keys(localStorage)) {
+				for (const key of Object.keys(localStorage)) {
+					if (!key.startsWith(DR_RETAINED)) continue;
+					const data = readJson(key, null);
+					if (!data || (data.path !== path && !insideRoot(data.path, root))) continue;
+					if (typeof data.text !== 'string' || typeof data.path !== 'string') continue;
+					rows.push({ ...data, key, rel: insideRoot(data.path, root)
+						? data.path.slice(root.replace(/\/+$/, '').length + 1) : data.path.slice(data.path.lastIndexOf('/') + 1) });
+				}
+			} catch { /* storage unavailable */ }
+			return rows.sort((a, b) => b.at - a.at);
+		}
+		function migratePathKeys(from, to) {
+			const result = { kept: 0, failed: false };
+			if (typeof from !== 'string' || typeof to !== 'string' || !from || !to || from === to) return result;
+			const under = (p, dir = from) => p === dir || p.startsWith(dir + '/');
+			const shift = p => to + p.slice(from.length);
+			try {
+				const drafts = LS.draft('');
+				const keys = Object.keys(localStorage);
+				for (const key of keys) {
+					if (!key.startsWith(drafts)) continue;
+					const dest = key.slice(drafts.length);
+					if (!under(dest, to)) continue;
+					const current = localStorage.getItem(key);
+					const incoming = localStorage.getItem(LS.draft(from + dest.slice(to.length)));
+					if (current == null || current === incoming) continue;
+					const record = readJson(key, null);
+					const kept = { path: dest, text: drStashText(record) ?? current, at: record?.at ?? Date.now() };
+					const id = DR_RETAINED + drDraftId();
+					if (!writeJson(id, kept) || readJson(id, null)?.text !== kept.text || localStorage.getItem(key) !== current) {
+						result.failed = true;
+						continue;
+					}
+					result.kept++;
+					localStorage.removeItem(key);
+				}
+				for (const prefix of [drafts, LS.pos('')]) {
+					for (const k of keys) {
 						if (!k.startsWith(prefix)) continue;
 						const p = k.slice(prefix.length);
 						if (!under(p)) continue;
 						const nk = prefix + shift(p);
 						const v = localStorage.getItem(k);
-						if (v != null && localStorage.getItem(nk) == null) localStorage.setItem(nk, v);
-						localStorage.removeItem(k);
+						if (v == null) continue;
+						if (localStorage.getItem(nk) == null) localStorage.setItem(nk, v);
+						if (prefix === drafts && localStorage.getItem(nk) !== v) { result.failed = true; continue; }
+						if (localStorage.getItem(k) === v) localStorage.removeItem(k);
 					}
 				}
-			} catch { /* storage off — the move itself succeeded */ }
+				writeJson(LS.recent, readRecentSafe().map(e => e && under(e.path) ? { ...e, path: shift(e.path), kind: kindOf(shift(e.path)) } : e));
+			} catch { result.failed = true; }
+			for (const ticket of drPendingSaves.values()) if (under(ticket.path)) ticket.path = shift(ticket.path);
+			return result;
 		}
+		function drMigrationNotice(result, t) {
+			return result?.failed ? ' · ' + t('panel.draftMigrationFailed') : result?.kept ? ' · ' + t('panel.draftRetained') : '';
+		}
+
 
 		// ---------- lazy vendor chunks ----------
 		// A rejected promise must NOT stay cached: one transient failure would
@@ -320,6 +366,43 @@ raw.math = raw.math !== false; // v1.0.110: formulas are rendered unless switche
 		// ---------- styles ----------
 		const CSS = `
 .dr-panel{display:flex;flex-direction:column;height:100%;min-height:0;background:var(--dsw-alias-bg-layer-1);color:var(--dsw-alias-label-primary);font-family:var(--dsw-font,inherit)}
+.dr-cap{padding:22px 24px;overflow:auto;flex:1;font-size:13px;line-height:1.65;overflow-wrap:anywhere}
+.dr-cap>h3{font-size:15px;margin:0 0 16px}
+.dr-cap-meter,.dr-cap-confirm{margin:12px 0}
+.dr-cap-meter>div,.dr-cap-confirm>div{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.dr-cap-meter progress{display:block;width:100%;height:10px;margin-top:4px;accent-color:var(--dr-h-accent)}
+.dr-cap select{max-width:100%;font:inherit}
+.dr-cap-confirm{border:1px solid var(--dr-h-line);background:var(--dsw-alias-bg-layer-2);padding:12px;border-radius:8px}
+.dr-cap-confirm>div{margin-top:12px;justify-content:flex-end}
+.dr-cap-confirm [data-history-confirm]{color:var(--dsw-alias-label-danger,#c63f38);font-weight:600}
+
+.dr-history{width:min(880px,94vw);height:min(620px,84vh);box-sizing:border-box;display:flex;flex-direction:column;overflow:hidden;color:var(--dsw-alias-label-primary);background:var(--dsw-alias-bg-layer-1,#fff);border:1px solid var(--dsw-alias-border-l2,#8884);border-radius:14px;box-shadow:0 16px 64px #0003;font-size:13px;--dr-h-accent:var(--dsw-alias-label-accent,#236ba0);--dr-h-line:var(--dsw-alias-border-l2,#8883)}
+.dr-history header,.dr-history footer,.dr-history-tools{display:flex;align-items:center;gap:8px;padding:12px 16px;flex-wrap:wrap}
+.dr-history header{border-bottom:1px solid var(--dr-h-line)}
+.dr-history header strong{font-size:15px;flex:1;display:flex;gap:8px;align-items:center}
+.dr-history footer{justify-content:flex-end;border-top:1px solid var(--dr-h-line)}
+.dr-history-body{flex:1;display:grid;grid-template-columns:minmax(165px,30%) minmax(0,1fr);min-height:0}
+.dr-history-index,.dr-history-main{min-height:0;display:flex;flex-direction:column}
+.dr-history-index{border-right:1px solid var(--dr-h-line);background:var(--dsw-alias-bg-layer-2,#f6f7f8);padding:10px 8px;gap:8px}
+.dr-history select,.dr-history input{font:inherit;font-size:12px;background:var(--dsw-alias-bg-layer-1,#fff);color:inherit;min-width:0;max-width:100%;box-sizing:border-box;border:1px solid var(--dr-h-line);border-radius:6px;padding:6px}
+.dr-history-index>div{overflow:auto;min-height:0}
+.dr-history-entry{border:0;border-radius:7px;background:none;color:inherit;cursor:pointer;display:block;width:100%;text-align:left;font:inherit;padding:9px 10px;overflow-wrap:anywhere}
+.dr-history-entry:hover{background:var(--dsw-alias-interactive-bg-hover,#8882)}
+.dr-history-entry[aria-pressed=true]{background:color-mix(in srgb,var(--dr-h-accent) 12%,transparent);box-shadow:inset 2px 0 var(--dr-h-accent)}
+.dr-history-entry small,.dr-history-hint{display:block;color:var(--dsw-alias-label-secondary,#676f7c);font-size:12px;line-height:1.65;overflow-wrap:anywhere}
+.dr-history-entry small{margin-top:3px;font-size:11px}
+.dr-history-hint{padding:5px 12px}
+.dr-history [role=alert]{color:var(--dsw-alias-state-error-primary,#b34836)}
+.dr-history-tools{border-bottom:1px solid var(--dr-h-line);padding:10px 14px}
+.dr-history-tools select{flex:1}
+.dr-history pre{flex:1;min-height:0;padding:14px 18px;overflow:auto;white-space:pre-wrap;overflow-wrap:anywhere;font:13px/1.75 var(--dsw-font-mono,monospace);margin:0}
+.dr-history .dr-h-add{color:var(--dsw-alias-state-success-primary,#197558);background:var(--dsw-alias-file-diff-added-bg,#37b68e17)}
+.dr-history .dr-h-del{color:var(--dsw-alias-state-error-primary,#aa4539);background:var(--dsw-alias-file-diff-deleted-bg,#c5463415)}
+.dr-history .dr-h-go{background:var(--dr-h-accent);color:white}
+.dr-history .dr-h-message{flex:1;min-width:130px;overflow-wrap:anywhere}
+.dr-history .dr-h-split{display:grid;grid-template-columns:1fr 1fr;flex:1;min-height:0}
+.dr-history .dr-h-split pre{min-width:0;border-right:1px solid var(--dr-h-line)}
+@media (max-width:570px){.dr-history-body{grid-template-columns:1fr;grid-template-rows:30% minmax(0,1fr)}.dr-history-index{border:0;border-bottom:1px solid var(--dr-h-line)}}
 .dr-toolbar{display:flex;align-items:center;gap:8px;padding:7px 12px;border-bottom:.5px solid var(--dsw-alias-border-l2);flex:none;flex-wrap:wrap}
 .dr-logo{display:flex;align-items:center;gap:6px;font-size:13px;font-weight:600;white-space:nowrap}
 .dr-logo svg{width:16px;height:16px}
@@ -354,6 +437,45 @@ raw.math = raw.math !== false; // v1.0.110: formulas are rendered unless switche
 .dr-body{flex:1;min-height:0;display:flex}
 .dr-side{width:260px;flex:none;min-height:0;min-width:0;display:flex;flex-direction:column;border-right:.5px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-layer-1);overflow:hidden}
 .dr-side-hidden{display:none}
+.dr-find{margin:0 9px 7px;flex:none;min-height:0;display:flex;flex-direction:column;gap:7px;font-size:12px;--dr-accent:var(--dsw-alias-label-accent,#256b99);--dr-soft:var(--dsw-alias-interactive-bg-hover,#8882)}
+.dr-find[data-active=true]{flex:1}
+.dr-find[data-active=true]~[data-doc-reader-tree]{display:none}
+.dr-find-box{display:flex;gap:6px;align-items:center;border:1px solid var(--dsw-alias-border-l2,#9995);border-radius:7px;padding:0 8px;height:31px;flex:none;color:var(--dsw-alias-label-tertiary)}
+.dr-find-box:focus-within{border-color:var(--dr-accent)}
+.dr-find-box input{flex:1;min-width:0;background:none;border:0;font:inherit;font-size:13px;outline:none;color:var(--dsw-alias-label-primary)}
+.dr-find-tabs{display:flex;gap:3px;background:var(--dr-soft);padding:3px;border-radius:7px}
+.dr-find-tabs button,.dr-find-row{cursor:pointer;border:0;font:inherit;color:inherit;background:none}
+.dr-find-tabs button{flex:1;padding:4px 6px;border-radius:5px;color:var(--dsw-alias-label-secondary)}
+.dr-find-tabs button[aria-pressed=true]{background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary);font-weight:600;box-shadow:0 1px 3px #0001}
+.dr-find select{width:100%;min-height:27px;border:1px solid var(--dsw-alias-border-l2,#9994);border-radius:6px;color:inherit;background:var(--dsw-alias-bg-layer-1,#fff);font:inherit;padding:3px 5px}
+.dr-find-controls{display:flex;min-width:0;align-items:center;gap:4px}
+.dr-find-controls select{flex:1;width:auto;min-width:0}
+.dr-find-controls button{flex:none;white-space:nowrap}
+.dr-find-fields{background:var(--dr-soft);padding:6px;border-radius:6px}
+.dr-find-field-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,90px),1fr));gap:4px 6px}
+.dr-find-field-grid label{display:flex;flex-direction:column;min-width:0;font-size:11px;gap:2px;color:var(--dsw-alias-label-secondary)}
+.dr-find-field-grid input[type=date]{box-sizing:border-box;width:100%;min-width:0;min-height:27px;font:inherit;color:inherit;background:var(--dsw-alias-bg-layer-1,#fff);border:1px solid var(--dsw-alias-border-l2,#9994);border-radius:6px}
+.dr-find-field-grid input[type=date]::-webkit-datetime-edit{padding:0 1px}
+.dr-find-field-grid input[type=date]::-webkit-calendar-picker-indicator{padding:0 1px;margin:0}
+.dr-find-fields small,.dr-find-alias{font-size:11px;color:var(--dsw-alias-label-secondary)}
+.dr-find-alias{display:block;margin-top:2px}
+.dr-wiki-ac-issue{white-space:normal;overflow-wrap:anywhere;padding:4px 7px;font-size:11px;color:var(--dsw-alias-label-secondary)}
+.dr-find-task{display:block}
+.dr-find-task small,.dr-find-task-text{display:block}
+.dr-find-task-parent{margin:2px 0}
+.dr-find-status,.dr-find-row small{font-size:11px;line-height:1.5;color:var(--dsw-alias-label-tertiary)}
+.dr-find-status{padding:0 5px;overflow-wrap:anywhere}
+.dr-find-row{display:block;width:100%;padding:6px 8px;text-align:left;border-radius:6px;line-height:1.45;overflow-wrap:anywhere}
+.dr-find-row:hover{background:var(--dr-soft)}
+.dr-find-row[aria-selected=true]{background:color-mix(in srgb,var(--dr-accent) 10%,transparent);box-shadow:inset 2px 0 var(--dr-accent)}
+.dr-find-row>.dr-find-file{display:block;font-size:13px;font-weight:550}
+.dr-find-row>small{display:block;direction:rtl;text-align:left;white-space:nowrap;text-overflow:ellipsis;overflow:hidden;unicode-bidi:plaintext}
+.dr-find-snippet{color:var(--dsw-alias-label-secondary);display:block;white-space:pre-wrap}
+.dr-find-snippet mark{background:color-mix(in srgb,#f2bd36 35%,transparent);color:inherit;border-radius:2px}
+.dr-nav{display:flex;gap:2px;flex:none}
+.dr-nav button{width:23px;height:26px;justify-content:center}
+.dr-nav button:disabled{opacity:.32;cursor:default}
+.dr-nav button[data-dr-nav=back] svg{transform:rotate(180deg)}
 .dr-side-tabs{display:flex;gap:2px;padding:6px 8px 0;flex:none}
 .dr-side-tab{flex:1;height:26px;font-size:12px;color:var(--dsw-alias-label-secondary);background:transparent;border:none;border-bottom:1.5px solid transparent;cursor:pointer;font-family:inherit}
 .dr-side-tab[aria-selected="true"]{color:var(--dsw-alias-label-primary);border-bottom-color:var(--dsw-alias-label-primary)}
@@ -472,6 +594,30 @@ mark.dr-mark.active{background:var(--dsw-alias-label-accent,#e6b800);color:#2022
 /* ---- Typora-style single-column WYSIWYG markdown editor ---- */
 .dr-ww{padding:16px var(--dr-gap,26px) 60px;min-height:100%;box-sizing:border-box;position:relative}
 .dr-ww.dr-ww-lines{--dr-gap:max(76px,min(var(--dr-pad,26px),calc((100% - 240px)/2)))}
+.dr-md [data-dr-fold-hidden],.dr-ww li[data-dr-list-closed]>ul,.dr-ww li[data-dr-list-closed]>ol,.dr-ww li[data-dr-list-closed]>.dr-ww-sub{display:none!important}
+.dr-md [data-dr-heading-line],.dr-md li[data-dr-li-line],.dr-ww li[data-ww-unit]{position:relative}
+.dr-fold-switch{appearance:none;display:inline-flex;flex:none;align-items:center;justify-content:center;background:transparent;color:var(--dsw-alias-label-tertiary);border:none;padding:0;cursor:pointer;border-radius:4px;width:18px;height:20px;user-select:none}
+.dr-fold-switch::before{content:"";width:6px;height:6px;box-sizing:border-box;border-right:1.5px solid currentColor;border-bottom:1.5px solid currentColor;transform:translateY(-1px) rotate(45deg)}
+.dr-fold-switch[aria-expanded=false]{color:var(--dsw-alias-label-accent,#247dad);background:var(--dsw-alias-bg-layer-2)}
+.dr-fold-switch[aria-expanded=false]::before{transform:translateX(-1px) rotate(-45deg)}
+.dr-md .dr-fold-switch{position:absolute;top:0;z-index:2}
+.dr-md .dr-fold-heading{right:calc(100% + 1px);height:1.35em}
+.dr-md .dr-fold-list{left:-1.6em;transform:translateX(-100%);height:1.55em}
+.dr-ww .dr-ww-item-active>.dr-fold-list{left:0}
+.dr-ww li[data-ww-unit]>.dr-fold-list{left:auto;right:-18px;transform:none}
+.dr-ww .dr-fold-row{position:relative;height:0;overflow:visible;user-select:none}
+.dr-ww .dr-fold-row .dr-fold-heading{right:-18px;top:calc(var(--dr-fold-offset,0em) + 2px);height:20px}
+.dr-ww .dr-fold-row:has(+.dr-ww-block h1){--dr-fold-offset:2em}
+.dr-ww .dr-fold-row:has(+.dr-ww-block h2){--dr-fold-offset:1.6em}
+.dr-ww .dr-fold-row:has(+.dr-ww-block :is(h3,h4,h5,h6)){--dr-fold-offset:1.3em}
+.dr-fold-switch:hover,.dr-fold-tools button:not(:disabled):hover{background:var(--dsw-alias-interactive-bg-hover,rgba(128,128,128,.12));color:var(--dsw-alias-label-primary)}
+.dr-fold-tools{display:flex;align-items:center;gap:4px;flex:none;flex-wrap:wrap;padding:0 5px 5px;max-width:100%;box-sizing:border-box}
+.dr-fold-tools select,.dr-fold-tools button{font:inherit;font-size:11px;max-width:100%;min-width:0;border:0;border-radius:5px;padding:3px 4px;background:var(--dsw-alias-bg-layer-2);color:var(--dsw-alias-label-secondary);cursor:pointer}
+.dr-fold-tools select{flex:1 1 70px}
+.dr-fold-tools button:disabled{opacity:.55;cursor:default}
+.dr-outline-row>.dr-fold-switch{width:15px;height:18px}
+.dr-outline-row>.dr-fold-switch+.dr-outline-target{padding-left:2px}
+
 .dr-ww-mover{position:absolute;top:0;left:0;right:0;height:0;z-index:4;pointer-events:none;user-select:none;--move-ink:var(--dsw-alias-label-accent,#247dad)}
 .dr-ww-grip,.dr-ww-move-menu button{pointer-events:auto;appearance:none;border:0;background:transparent;color:var(--dsw-alias-label-secondary);border-radius:5px;cursor:pointer;font:inherit}
 .dr-ww-grip{position:absolute;display:flex;align-items:center;justify-content:center;width:19px;height:23px;padding:0;touch-action:none;cursor:grab}
@@ -635,6 +781,32 @@ mark.dr-mark.active{background:var(--dsw-alias-label-accent,#e6b800);color:#2022
 .dr-callout-quote,.dr-callout-cite{--dr-c-c:#525252;--dr-c-bg:rgba(82,82,82,.09);--dr-c-i:"❝"}
 .dr-md a.dr-wiki,.dr-ww a.dr-wiki{color:var(--dsw-alias-label-accent,#2b6cb0);text-decoration:none;border-bottom:1px solid rgba(43,108,176,.35);cursor:pointer}
 .dr-md a.dr-wiki:hover,.dr-ww a.dr-wiki:hover{border-bottom-color:currentColor}
+.dr-outline-pages{display:flex;align-items:center;gap:4px;padding:0 5px 5px}
+.dr-outline-pages select{font:inherit;font-size:11px;flex:1;min-width:0;color:inherit;background:var(--dsw-alias-bg-layer-2);border:0;padding:3px;border-radius:4px}
+.dr-outline-pages button{font-size:16px;min-width:22px;justify-content:center}
+.dr-outline-row{display:flex;align-items:center;min-width:0;padding-right:3px}
+.dr-outline-target{flex:1;min-width:0;color:var(--dsw-alias-label-secondary);border:0;border-radius:4px;background:transparent;padding:3px 8px;text-align:left;cursor:pointer;font:inherit;line-height:1.6;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dr-outline-copy{display:inline-flex;align-items:center;padding:2px 4px;flex:none;border:0;border-radius:4px;background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer}
+.dr-outline-copy:disabled,.dr-outline-target:disabled{opacity:.4;cursor:default}
+.dr-outline-copy:not(:disabled):hover,.dr-outline-target:not(:disabled):hover{background:var(--dsw-alias-interactive-bg-hover)}
+.dr-section-grip{cursor:grab;font-size:13px;margin-left:1px}
+.dr-section-grip:active{cursor:grabbing}
+.dr-outline-row[data-dr-section-picked],article.dr-ww [data-dr-section-highlight]{background:var(--dsw-alias-interactive-bg-hover,#4687c323)}
+.dr-outline-row[data-dr-section-landing="before"]{box-shadow:inset 0 2px var(--dsw-alias-label-accent,#2563eb)}
+.dr-outline-row[data-dr-section-landing="after"]{box-shadow:inset 0 -2px var(--dsw-alias-label-accent,#2563eb)}
+.dr-section-preview{margin:0 5px 6px;padding:5px 6px;border:1px solid var(--dsw-alias-border,#ddd);border-radius:7px;overflow-wrap:anywhere}
+.dr-section-preview-head{display:flex;align-items:center;gap:4px}
+.dr-section-preview-head strong{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dr-section-preview-head span,.dr-section-destination{font-size:10px;color:var(--dsw-alias-label-tertiary,#616975)}
+.dr-section-destination{min-height:2.8em;height:2.8em;line-height:1.4;overflow:hidden;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical}
+.dr-section-sample{max-height:100px;overflow:auto;overscroll-behavior:contain;white-space:pre-wrap;background:var(--dsw-alias-interactive-bg-hover,#4687c323);padding:4px;margin:4px 0;font:inherit}
+.dr-block-links{padding:4px 5px;color:var(--dsw-alias-label-secondary)}
+.dr-block-links summary{cursor:pointer;padding:3px 2px}
+.dr-outgoing{flex:0 1 auto;min-height:30px;max-height:42%;display:flex;flex-direction:column;border-top:.5px solid var(--dsw-alias-border-l1);padding:4px 4px 2px;overflow:auto}
+.dr-wiki-choices{display:flex;flex-direction:column;gap:12px;box-sizing:border-box;padding:18px;width:min(410px,90%);max-height:70vh;border-radius:12px;background:var(--dsw-alias-bg-layer-1,#fff);box-shadow:0 10px 40px #0002}
+.dr-wiki-choices>.dr-btn{align-self:flex-end}
+.dr-wiki-choices .dr-side-scroll button{display:block;width:100%;background:none;border:0;border-radius:6px;padding:9px;text-align:left;color:inherit;overflow-wrap:anywhere;font:inherit;cursor:pointer}
+.dr-wiki-choices .dr-side-scroll button:hover,.dr-wiki-choices .dr-side-scroll button:focus-visible{background:var(--dsw-alias-interactive-bg-hover,#8882)}
 .dr-wiki-embed{color:var(--dsw-alias-label-secondary,#555)}
 .dr-embed{border:1px solid var(--dsw-alias-border-l2,#ddd);border-radius:8px;padding:6px 12px 8px;margin:6px 0;background:var(--dsw-alias-bg-layer-1,#fff)}
 .dr-embed-title{display:inline-block;font-size:12px;color:var(--dsw-alias-label-accent,#2b6cb0);text-decoration:none;margin:2px 0 4px}
@@ -922,6 +1094,7 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 			const setActive = (mark) => {
 				if (activeRef.current && activeRef.current.parentNode) activeRef.current.classList.remove('active');
 				activeRef.current = mark;
+				drRevealFold(mark);
 				mark.classList.add('active');
 				mark.scrollIntoView({ block: 'center', behavior: 'smooth' });
 			};
@@ -1071,6 +1244,22 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 			return point ? point.top : null;
 		}
 
+		function focusSourceRange(el, text, at, length = 0) {
+			const top = measureTextareaTop(el, text, at);
+			if (top === null) {
+				// A very large prefix is too expensive to lay out twice. Focus
+				// reveals an existing selection, including wrapped lines. Counting
+				// newlines here could leave the caret thousands of screens away.
+				if (el.ownerDocument.activeElement === el) el.blur();
+				el.setSelectionRange(at, at + length);
+				el.focus();
+				return;
+			}
+			el.focus();
+			el.setSelectionRange(at, at + length);
+			el.scrollTop = Math.max(0, Math.round(top - el.clientHeight / 2));
+		}
+
 		/** Selection inside a textarea/input: invisible to
 		 * window.getSelection(), so read the active editable element directly.
 		 * Returns { el, text } or null. */
@@ -1088,15 +1277,29 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 
 		/** Heading outline straight from the draft text (edit mode): one line per
 		 * heading, carrying its character offset for editor jump targets. */
-		function extractDraftOutline(text) {
+		function extractDraftOutline(text, headings) {
 			if (!text) return [];
+			if (text.length <= MD_PLAIN_THRESHOLD) {
+				const starts = [0];
+				for (const newline of text.matchAll(/\r\n?|\n/gu)) starts.push(newline.index + newline[0].length);
+				return drSectionRanges(text, headings).slice(0, 300).map(section => ({
+					...section, id: 'ln-' + starts[section.line - 1],
+					lineOffset: starts[section.line - 1], endOffset: starts[section.endLine] ?? text.length,
+				}));
+			}
 			const items = [];
-			let offset = 0;
-			for (const line of text.split('\n')) {
-				const match = /^(#{1,6})\s+(.*)$/u.exec(line);
-				if (match) items.push({ level: match[1].length, text: match[2].trim(), id: `ln-${offset}`, lineOffset: offset });
-				offset += line.length + 1;
-				if (items.length >= 300) break; // cap pathological documents
+			// Match only the terminators. On a multi-megabyte Unicode line,
+			// consuming the whole row in a RegExp can overflow V8's stack.
+			const breaks = /\r\n?|\n/g;
+			for (let start = 0; start < text.length; ) {
+				const next = breaks.exec(text);
+				const heading = drAtxHeading(text.slice(start, next?.index ?? text.length));
+				if (heading) {
+					items.push({ ...heading, id: `ln-${start}`, lineOffset: start });
+					if (items.length >= 300) break; // cap pathological documents
+				}
+				if (!next) break;
+				start = breaks.lastIndex;
 			}
 			return items;
 		}
@@ -1126,6 +1329,10 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 
 	function splitMdBlocks(text) {
 			const lines = text.split('\n');
+			// Use the same boundaries as the outline, including blank lines or
+			// heading/fence examples inside a standalone comment.
+			const comments = text.includes('<!--') && /^ {0,3}<!--/mu.test(text) && !/\r(?!\n)/u.test(text)
+				? drNoteAnchorSource(text).rows : null;
 			// v1.0.71 / v1.0.58, kept in the blank-line rules below: a thematic break ("- - -") is never a list line (bridging the
 			// blank after it glued the rule and the following list into one block); a marker line nested within the previous
 			// item's content column (indent < markerEnd + 4) still belongs to the same loose list across a blank
@@ -1140,6 +1347,16 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 				const line = lines[i];
 				const lineStart = offset;
 				offset += line.length + 1;
+				const commentEnd = comments?.[i]?.commentEnd;
+				if (commentEnd != null) {
+					if (blockStart >= 0) segs.push({ start: blockStart, end: lineStart });
+					while (i + 1 < commentEnd) offset += lines[++i].length + 1;
+					segs.push({ start: lineStart, end: Math.min(text.length, offset) });
+					prevContent = '';
+					blockStart = -1;
+					openLists.length = 0;
+					continue;
+				}
 				const fence = /^ {0,3}(`{3,}|~{3,})/.exec(line);
 				if (fenceChar) {
 					if (fence && fence[1][0] === fenceChar && fence[1].length >= fenceLen) { fenceChar = ''; fenceLen = 0; }
@@ -1279,14 +1496,17 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 			// to re-slice, re-split and re-regex the same text, ~3×ing the
 			// per-Enter segmentation cost on large prose documents.
 			const expanded = [];
-			const queue = splitMdBlocks(text); // v1.0.113: a heading cut puts the remainder back at the front
+			// Pop a reversed stack. Shifting the remaining blocks on each
+			// heading cut made short paragraphs quadratic in document size.
+			const queue = splitMdBlocks(text).reverse();
 			while (queue.length) {
-				const b = queue.shift();
+				const b = queue.pop();
 				if (b.heading !== undefined) { expanded.push({ start: b.start, end: b.end, lines: [b.heading], structuralHit: true }); continue; } // a heading cut out below: a one-line structural unit, segmented on its own
 				const bt = text.slice(b.start, b.end);
 				const first = bt.split('\n', 1)[0] ?? '';
 				if (listLine(first) || /^ {0,3}>/.test(first)) { expanded.push(b); continue; }
 				const lines = bt.split('\n');
+				if (/^ {0,3}<!--/u.test(first)) { expanded.push({ ...b, lines, structuralHit: true }); continue; }
 				// v1.0.113 (a reader's screenshot): an ATX heading is a single-line block (CommonMark). "# Title" followed by
 				// a list with no blank line stayed one structural block: idle it rendered right, but a click anywhere in
 				// it swapped the WHOLE block in as one raw textarea — the list lost its per-line editors. Cut at the
@@ -1296,7 +1516,15 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 				// AI-written Markdown) re-scanned the remainder per heading — 518K characters took 3.7 seconds, on every open, Enter
 				// and row click. The pieces are disjoint now and each is segmented once.
 				const heads = [];
-				for (let k = 0; k < lines.length; k += 1) if (/^ {0,3}#{1,6}(?:\s|$)/.test(lines[k])) heads.push(k);
+				let openFence = null;
+				for (let k = 0; k < lines.length; k += 1) {
+					const line = lines[k];
+					const fence = /^ {0,3}(\x60{3,}|~{3,})(.*)$/u.exec(line);
+					if (openFence) {
+						if (fence && fence[1][0] === openFence[0] && fence[1].length >= openFence.length && !fence[2].trim()) openFence = null;
+					} else if (fence && (fence[1][0] === '~' || !fence[2].includes('\x60'))) openFence = fence[1];
+					else if (/^ {0,3}#{1,6}(?:\s|$)/.test(line)) heads.push(k);
+				}
 				if (heads.length) {
 					const off = [b.start]; // the source offset of every line
 					for (let k = 0; k < lines.length; k += 1) off.push(off[k] + lines[k].length + 1);
@@ -1314,14 +1542,18 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 						if (!rest) break;
 					}
 					if (cur < lines.length) pieces.push({ start: off[cur], end: b.end }); // what follows the last heading
-					for (let k = pieces.length - 1; k >= 0; k -= 1) queue.unshift(pieces[k]); // document order (unshift puts its LAST argument first)
+					for (let k = pieces.length - 1; k >= 0; k -= 1) queue.push(pieces[k]); // pop in source order
 					continue;
 				}
 				// v1.0.120 (a reader's screenshot): an EMPTY bullet ("- " / "-") also matches the setext pattern, but after an open list it
 				// continues that list ("8⏎- [ ] 8⏎- ⏎1. 8" is a paragraph and two lists — markdown-it probed); the old verdict kept the
 				// whole block as ONE structural unit, and the row the reader had just cleared turned into a whole-block textarea
-				const itemLineBefore = (k) => lines.slice(0, k).some((pl) => /^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)/.test(pl) && !WW_THEMATIC_RE.test(pl));
-				const structuralHit = lines.some((l, k) => WW_STRUCTURAL_RE.test(l) && !(/^\s{0,3}-\s*$/.test(l) && itemLineBefore(k)));
+				let priorItem = false;
+				const structuralHit = lines.some(l => {
+					if (WW_STRUCTURAL_RE.test(l) && !(priorItem && /^\s{0,3}-\s*$/.test(l))) return true;
+					if (!priorItem && listLine(l)) priorItem = true;
+					return false;
+				});
 				if (structuralHit) { expanded.push({ ...b, lines, structuralHit }); continue; }
 				let cut = -1;
 				for (let k = 1; k < lines.length; k++) {
@@ -1521,6 +1753,745 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 			});
 			md.renderer.rules.dr_math_block = (tokens, idx) => drMathHtml(md, tokens[idx].content, true) + '\n';
 		}
+		// Shared by the Host and the client. Anchor records use 1-based source lines.
+		// This recognises portable Markdown anchors. An uncertain marker remains text.
+		function drAnchorIndent(whitespace, column = 0) {
+			for (const ch of whitespace) column += ch === '\t' ? 4 - column % 4 : 1;
+			return column;
+		}
+
+		function drAtxHeading(line) {
+			const atx = /^ {0,3}(#{1,6})(?=[ \t]|$)/u.exec(line);
+			if (!atx) return null;
+			const start = atx[0].length;
+			let end = line.length;
+			while (end > start && (line[end - 1] === ' ' || line[end - 1] === '\t')) end--;
+			let hashes = end;
+			while (hashes > start && line[hashes - 1] === '#') hashes--;
+			if (hashes > start && (line[hashes - 1] === ' ' || line[hashes - 1] === '\t')) end = hashes;
+			return { level: atx[1].length, text: line.slice(start, end).trim() };
+		}
+
+		function drNoteAnchorSource(value) {
+			const lines = String(value ?? '').replace(/^\uFEFF/u, '').split(/\r\n?|\n/u);
+			const rows = lines.map((line, i) => ({ line, i, blocked: false, quote: false, indent: 0 }));
+			const setFrontMatter = () => {
+				if (!/^---[ \t]*$/u.test(lines[0] ?? '')) return;
+				let first = '';
+				for (let i = 1; i < lines.length; i++) {
+					const line = lines[i].trim();
+					if (!line) return;
+					if (line === '---') {
+						if (/^(?:["'][^"']+["']\s*:|[^\s:#][^:]*:|-\s+\S)(?:\s|$)/u.test(first)) {
+							for (let j = 0; j <= i; j++) rows[j].blocked = true;
+						}
+						return;
+					}
+					if (!first && !line.startsWith('#')) first = line;
+				}
+			};
+			setFrontMatter();
+
+			let fence = null;
+			let comment = null;
+			let paragraph = false;
+			const list = [];
+			for (const row of rows) {
+				if (row.blocked) continue;
+				const quote = /^(?: {0,3}>[ \t]?)+/u.exec(row.line);
+				row.quote = !!quote;
+				const quoteDepth = quote ? (quote[0].match(/>/gu) || []).length : 0;
+				const unquoted = quote ? row.line.slice(quote[0].length) : row.line;
+				const quoteIndent = quote ? quote[0].indexOf('>') : 0;
+				const whitespace = /^[ \t]*/u.exec(unquoted)[0];
+				row.blank = whitespace.length === unquoted.length && !quote;
+				row.indent = drAnchorIndent(whitespace);
+				const body = unquoted.slice(whitespace.length);
+
+				const ended = block => block.quoteDepth > quoteDepth ||
+					(block.inList && !row.blank && (quoteDepth > block.quoteDepth ? quoteIndent : row.indent) < block.indent);
+				if (fence && ended(fence)) fence = null;
+				if (fence) {
+					row.blocked = true;
+					const closing = /^(\x60{3,}|~{3,})[ \t]*$/u.exec(body);
+					if (closing && quoteDepth === fence.quoteDepth && row.indent <= fence.indent + 3 &&
+						closing[1][0] === fence.char && closing[1].length >= fence.length) {
+						row.closedFenceFrom = fence.start;
+						fence = null;
+					}
+					continue;
+				}
+				if (comment && ended(comment)) comment = null;
+				if (comment) {
+					row.blocked = true;
+					if (unquoted.includes('-->')) {
+						if (comment.start.commentEnd != null) comment.start.commentEnd = row.i + 1;
+						comment = null;
+					}
+					continue;
+				}
+				if (row.blank) {
+					paragraph = false;
+					continue;
+				}
+
+				const marker = /^([ \t]*)([-+*]|\d{1,9}[.)])([ \t]+|$)([\s\S]*)$/u.exec(unquoted);
+				const thematic = /^(?:-(?:[ \t]*-){2,}|\*(?:[ \t]*\*){2,}|_(?:[ \t]*_){2,})[ \t]*$/u.test(body);
+				const atx = /^(?:#{1,6})(?=[ \t]|$)/u.test(body);
+				const run = /^(\x60{3,}|~{3,})([\s\S]*)$/u.exec(body);
+				const fenceStart = run && (!run[1].startsWith('\x60') || !run[2].includes('\x60')) ? run : null;
+				const commentStart = body.startsWith('<!--');
+				const footnote = /^\[\^[^\]\s]+\]:/u.test(body);
+				// An under-indented plain line may continue a paragraph lazily. A
+				// blank or an actual block opener can end the item (or an inner item).
+				let sibling = null;
+				if (!row.quote && list.length && row.indent < list.at(-1).contentIndent) {
+					if (paragraph && !marker && !thematic && !atx && !fenceStart && !commentStart && !footnote) {
+						row.inItem = true;
+						continue;
+					}
+					while (list.length && row.indent < list.at(-1).contentIndent) sibling = list.pop();
+				}
+				if (quote) while (list.length && quoteIndent < list.at(-1).contentIndent) list.pop();
+				const owner = row.quote ? null : list.at(-1);
+				let indent = owner?.contentIndent ?? 0;
+				row.inItem = !!owner;
+				const interruptingItem = marker && (/^[-+*]$/u.test(marker[2]) || Number.parseInt(marker[2], 10) === 1) && !!marker[4];
+				const isItem = marker && row.indent - indent < 4 && !thematic && (!paragraph || sibling?.kind === marker[2].at(-1) || interruptingItem);
+				let payload = body;
+				let payloadIndent = row.indent;
+				if (isItem) {
+					const initial = row.indent + marker[2].length;
+					const padding = drAnchorIndent(marker[3], initial) - initial;
+					indent = initial + (padding > 0 && padding <= 4 && marker[4] ? padding : 1);
+					payload = marker[4];
+					payloadIndent = initial + padding;
+					if (!row.quote) {
+						row.list = marker;
+						row.listContentIndent = indent;
+						row.inItem = true;
+						list.push({ contentIndent: indent, kind: marker[2].at(-1) });
+					}
+				}
+				const relativeIndent = payloadIndent - indent;
+				const opening = isItem ? /^(\x60{3,}|~{3,})([\s\S]*)$/u.exec(payload) : fenceStart;
+				if (relativeIndent < 4 && payload.startsWith('<!--')) {
+					// Only a comment at the start of a block can hide following
+					// lines. Inline backticks, link destinations and prose can
+					// contain the same four characters.
+					const close = payload.indexOf('-->', 4);
+					if (!quoteDepth && !isItem && !owner && (close < 0 || !payload.slice(close + 3).trim())) {
+						row.commentEnd = close < 0 ? rows.length : row.i + 1;
+					}
+					if (close < 0) comment = { quoteDepth, inList: !!isItem || !!owner, indent, start: row };
+					row.blocked = true;
+					paragraph = false;
+				} else if (relativeIndent < 4 && opening && (!opening[1].startsWith('\x60') || !opening[2].includes('\x60'))) {
+					fence = { char: opening[1][0], length: opening[1].length, start: row.i, quoteDepth, inList: !!isItem || !!owner, indent };
+					row.blocked = true;
+					paragraph = false;
+				} else if (relativeIndent >= 4 && (!paragraph || isItem)) {
+					row.blocked = true;
+					paragraph = false;
+				} else {
+					paragraph = !!payload && !thematic && !atx && !/^(?:=+|-+)[ \t]*$/u.test(body);
+				}
+			}
+			return { lines, rows };
+		}
+
+		function drAnchorLabel(value) {
+			return String(value ?? '').trim().normalize('NFC').replace(/\s+/gu, ' ').toLowerCase();
+		}
+
+		function drAnchorSlug(value) {
+			return drAnchorLabel(value).replace(/[\x60~!@#$%^&*()+={}\[\]|\\:;"'<>,.?/]/gu, '')
+				.replace(/\s+/gu, '-').replace(/-+/gu, '-').replace(/^-|-$/gu, '');
+		}
+
+		function drNoteAnchors(markdown) {
+			const { lines, rows } = drNoteAnchorSource(markdown);
+			const headings = [];
+			const blocks = [];
+			const stack = [];
+			let paragraphStart = -1;
+			for (const row of rows) {
+				if (row.blocked || row.blank || row.quote || row.inItem) {
+					paragraphStart = -1;
+					continue;
+				}
+				const atx = drAtxHeading(row.line);
+				const setext = !atx && paragraphStart >= 0 && /^ {0,3}(=+|-+)[ \t]*$/u.exec(row.line);
+				if (!atx && !setext) {
+					if (/^\s*(?:\|.+|[-*_](?:[ \t]*[-*_]){2,}|(?:>.*)|\[\^?[^\]]+\]:.*|\^[A-Za-z0-9-]+)[ \t]*$/u.test(row.line)) {
+						paragraphStart = -1;
+					} else if (paragraphStart < 0) paragraphStart = row.i;
+					continue;
+				}
+				const start = atx ? row.i : paragraphStart;
+				const level = atx?.level ?? (setext[1][0] === '=' ? 1 : 2);
+				const text = atx ? atx.text
+					: lines.slice(start, row.i).map(s => s.trim()).join(' ');
+				paragraphStart = -1;
+				for (let n = start; n <= row.i; n++) rows[n].heading = true;
+				while (stack.length && stack.at(-1).level >= level) stack.pop().endLine = start;
+				const entry = { text, level, line: start + 1, contentLine: row.i + 2, endLine: lines.length, parents: stack.map(h => h.text).filter(Boolean), fragment: null };
+				headings.push(entry);
+				stack.push(entry);
+			}
+
+			const byName = new Map();
+			const byPath = new Map();
+			const full = h => [...h.parents, h.text].join('#');
+			for (const heading of headings) {
+				const name = drAnchorLabel(heading.text);
+				const path = drAnchorLabel(full(heading));
+				byName.set(name, (byName.get(name) || 0) + 1);
+				byPath.set(path, (byPath.get(path) || 0) + 1);
+			}
+			const canLink = s => !!s && s.length <= 512 && !/[\[\]|]/u.test(s) && !s.startsWith('^');
+			for (const h of headings) {
+				if (!h.text) continue;
+				const path = full(h);
+				const key = drAnchorLabel(path);
+				const plain = drAnchorLabel(h.text);
+				if (canLink(h.text) && !h.text.includes('#') && byName.get(plain) === 1) h.fragment = h.text;
+				else if (canLink(path) && byPath.get(key) === 1 && (!byName.has(key) || (plain === key && byName.get(key) === 1)) &&
+					[...h.parents, h.text].every(label => !label.includes('#'))) h.fragment = path;
+			}
+
+			// Track contained list items and same-type lists separately. The bounds
+			// retain continuation lines and nested items when clipping an embed.
+			let items = [];
+			let lastSolid = -1;
+			let group = null;
+			let blank = true;
+			const closeItems = (indent = -1) => {
+				while (items.length && (indent < 0 || items.at(-1).contentIndent > indent)) {
+					const item = items.pop();
+					item.end = Math.max(item.first, lastSolid);
+				}
+			};
+			for (const row of rows) {
+				if (row.blank) { blank = true; continue; }
+				if (row.list && !row.heading) {
+					closeItems(row.indent);
+					const marker = row.list[2];
+					const listKind = marker.at(-1);
+					const parent = items.at(-1) ?? null;
+					if (!parent && (!group || group.kind !== listKind)) group = { kind: listKind, first: row.i };
+					items.push({ first: row.i, end: row.i, contentIndent: row.listContentIndent, group: parent?.group ?? group });
+				} else if (row.heading || row.quote || (row.blocked && row.indent < (items[0]?.contentIndent ?? 4) && row.closedFenceFrom == null) ||
+					(blank && (!items.length || row.indent < items[0].contentIndent)) ||
+					/^ {0,3}[-*_](?:[ \t]*[-*_]){2,}[ \t]*$/u.test(row.line)) {
+					closeItems();
+					group = null;
+				}
+				if (items.length) row.item = items.at(-1);
+				lastSolid = row.i;
+				blank = false;
+			}
+			closeItems();
+
+			const plain = row => row && !row.blocked && !row.blank && !row.heading && !row.quote && !row.item &&
+				!/^ {0,3}(?:\[\^?[^\]]+\]:|\|)/u.test(row.line) && !/^ {0,3}[-*_](?:[ \t]*[-*_]){2,}[ \t]*$/u.test(row.line);
+			const plainStarts = [];
+			let run = -1;
+			for (const row of rows) {
+				if (!plain(row)) { run = -1; continue; }
+				if (run < 0) run = row.i;
+				plainStarts[row.i] = run;
+			}
+			const onlyId = /^ {0,3}\^([A-Za-z0-9-]{1,64})[ \t]*$/u;
+			const inlineId = /[ \t]\^([A-Za-z0-9-]{1,64})[ \t]*$/u;
+			const markerWithinInlineSyntax = (row, markerAt) => {
+				const prefix = row.line.slice(0, markerAt);
+				let code = 0;
+				for (const run of prefix.matchAll(/\x60+/gu)) {
+					if (prefix[run.index - 1] === '\\') continue;
+					if (code === 0) code = run[0].length;
+					else if (code === run[0].length) code = 0;
+				}
+				if (code !== 0) return true;
+				// Determine whether any candidate is still open at the marker
+				// without retrying a suffix regex at every bracket on the line.
+				let label = false, destination = false, angle = false;
+				for (let i = 0; i < prefix.length; i++) {
+					const ch = prefix[i];
+					if (ch === '[') label = true;
+					else if (ch === ']') label = false;
+					else if (ch === '(' && prefix[i - 1] === ']') destination = true;
+					else if (ch === ')') destination = false;
+					else if (ch === '<' && prefix[i + 1] !== '/') angle = true;
+					else if (ch === '>') angle = false;
+				}
+				return label || destination || angle;
+			};
+			let priorNonBlank = -1;
+			const byId = new Map();
+			for (const row of rows) {
+				if (row.blank) continue;
+				const previous = priorNonBlank;
+				priorNonBlank = row.i;
+				if (row.blocked || row.heading || row.quote) continue;
+				const standalone = onlyId.exec(row.line);
+				const marker = standalone || inlineId.exec(row.line);
+				if (!marker) continue;
+				let first, end;
+				if (standalone) {
+					if (row.item || previous < 0 || previous + 1 >= row.i || (rows[row.i + 1] && !rows[row.i + 1].blank)) continue;
+					const host = rows[previous];
+					end = previous;
+					if (host.closedFenceFrom != null) first = host.closedFenceFrom;
+					else if (host.quote && !host.blocked) {
+						first = previous;
+						while (rows[first - 1]?.quote) first--;
+					} else if (host.item) first = host.item.group.first;
+					else if (plain(host) && !onlyId.test(host.line)) first = plainStarts[previous];
+					if (first == null && /^\s*\|/u.test(host.line) && !host.blocked) {
+						let start = previous, divider = false;
+						while (rows[start] && /^\s*\|/u.test(rows[start].line) && !rows[start].blocked) {
+							if (/\|[ \t]*:?-{1,}:?[ \t]*\|/u.test(rows[start].line)) divider = true;
+							start--;
+						}
+						if (divider) first = start + 1;
+					}
+					if (first == null) continue;
+				} else {
+					if (!row.line.slice(0, marker.index).trim() || markerWithinInlineSyntax(row, marker.index)) continue;
+					if (row.item) {
+						first = row.item.first;
+						end = row.item.end;
+					} else if (plain(row) && !plain(rows[row.i + 1])) {
+						first = plainStarts[row.i];
+						end = row.i;
+					} else continue;
+				}
+				if (first == null || end == null) continue;
+				const id = marker[1];
+				const entry = { id, line: first + 1, endLine: end + 1, markerLine: row.i + 1, markerColumn: marker.index, standalone: !!standalone, ambiguous: false };
+				const earlier = byId.get(id);
+				if (earlier) { earlier.ambiguous = true; entry.ambiguous = true; }
+				else byId.set(id, entry);
+				blocks.push(entry);
+			}
+			return { headings, blocks };
+		}
+
+		/** Legacy headings still accept a unique slug. Never break ties by document order. */
+		function drNoteAnchorMatch(anchors, fragment) {
+			const raw = String(fragment ?? '').trim();
+			if (!raw) return { status: 'missing' };
+			if (raw.startsWith('^')) {
+				const id = raw.slice(1);
+				const found = anchors.blocks.find(b => b.id === id);
+				return !found ? { status: 'missing' } : found.ambiguous ? { status: 'ambiguous' } : { status: 'ok', kind: 'block', value: found };
+			}
+			const key = drAnchorLabel(raw);
+			let found = anchors.headings.filter(h => drAnchorLabel(h.text) === key || drAnchorLabel([...h.parents, h.text].join('#')) === key);
+			if (!found.length && !key.includes('#')) {
+				const slug = drAnchorSlug(raw);
+				if (slug) found = anchors.headings.filter(h => drAnchorSlug(h.text) === slug);
+			}
+			return !found.length ? { status: 'missing' } : found.length > 1 ? { status: 'ambiguous' } : { status: 'ok', kind: 'heading', value: found[0] };
+		}
+
+		function drNoteAnchorExcerpt(markdown, match) {
+			if (match.status !== 'ok') return null;
+			const lines = String(markdown ?? '').replace(/^\uFEFF/u, '').split(/\r\n?|\n/u);
+			const { value } = match;
+			if (match.kind === 'heading') return lines.slice(value.contentLine - 1, value.endLine).join('\n').replace(/^\n+|\n+$/gu, '');
+			if (!value.standalone) lines[value.markerLine - 1] = lines[value.markerLine - 1].slice(0, value.markerColumn);
+			return lines.slice(value.line - 1, value.endLine).join('\n');
+		}
+
+		/** Source line numbers are one-based and endLine is inclusive. A key
+		 * identifies the section independently of inserted body text. Equal
+		 * titles under one parent use their source order to distinguish them. */
+		function drSectionRanges(markdown, headings = drNoteAnchors(markdown).headings) {
+			const roots = new Map();
+			const stack = [];
+			return headings.map(heading => {
+				while (stack.length && stack.at(-1).section.level >= heading.level) stack.pop();
+				const parent = stack.at(-1);
+				const siblings = parent?.children ?? roots;
+				const name = JSON.stringify([heading.level, drAnchorLabel(heading.text)]);
+				const occurrence = (siblings.get(name) ?? 0) + 1;
+				siblings.set(name, occurrence);
+				const parentKey = parent?.section.key ?? '';
+				const key = parentKey + '/' + name + ':' + occurrence;
+				const section = { ...heading, key, parentKey };
+				stack.push({ section, children: new Map() });
+				return section;
+			});
+		}
+
+		// Folding belongs to the view, never to the Markdown or the undo stack.
+		// Markdown-it owns the reading DOM. Keep a small index per mounted
+		// article so jumps can reveal their target before measuring it.
+		const drReadingFolds = new WeakMap();
+		function drRevealFold(node) {
+			const root = node?.closest?.('article.dr-md');
+			if (root) drReadingFolds.get(root)?.reveal(node);
+		}
+		const drListFoldKey = (line, label) => 'list:' + line + ':' + readerLineHash(label.trim());
+		function drFoldFrame(text, ranges) {
+			const sections = [], byLine = new Map(), byStart = new Map(), byKey = new Map(), headingLines = new Set();
+			const starts = [0];
+			if (ranges.length) for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) starts.push(i + 1);
+			for (const range of ranges) {
+				headingLines.add(range.line);
+				const start = starts[range.line - 1], from = starts[range.contentLine - 1] ?? text.length;
+				const end = starts[range.endLine] ?? text.length;
+				if (start == null || from >= end || text.slice(from, end).trim() === '') continue;
+				const section = { ...range, start, from, end };
+				sections.push(section);
+				byLine.set(range.line, section);
+				byStart.set(start, section);
+				byKey.set(section.key, section);
+			}
+			return { sections, byLine, byStart, byKey, headingLines, source: text };
+		}
+		// The sidebar follows the debounced draft. A normal keystroke in
+		// paragraph text only shifts offsets below that line; keep the live
+		// buttons attached without reparsing every heading on every key.
+		function drLiveFoldFrame(frame, value, unit) {
+			if (!frame || !frame.sections.length || frame.source === value) return frame;
+			const before = frame.source;
+			const start = unit?.start;
+			const rebuild = () => drFoldFrame(value, drSectionRanges(value));
+			if (!unit || start > before.length || (start && value[start - 1] !== '\n')) return rebuild();
+			let end = value.indexOf('\n', start);
+			if (end < 0) end = value.length;
+			const delta = value.length - before.length, oldEnd = end - delta;
+			if (oldEnd < start || before.slice(0, start) !== value.slice(0, start) ||
+				before.slice(oldEnd) !== value.slice(end)) return rebuild();
+			const a = before.slice(start, oldEnd), b = value.slice(start, end);
+			// A Setext underline or a newly typed delimiter can change structure
+			// without adding a line. Leave those cases to the shared scanner.
+			const plain = line => /^[\p{L}\p{N}]/u.test(line) && !/[\r\n<>]|(?:^|\s)\^[\w-]+\s*$/u.test(line);
+			const prefix = unit.unit === 'item' ? /^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?/u.exec(a)?.[0]
+				: unit.unit === 'row' ? /^ {0,3}>[ \t]?/u.exec(a)?.[0] : '';
+			const following = value.indexOf('\n', end + 1);
+			if (prefix == null || !b.startsWith(prefix) || !plain(a.slice(prefix.length)) || !plain(b.slice(prefix.length)) ||
+				/^ {0,3}(?:-+|=+)[ \t]*$/u.test(value.slice(end + 1, following < 0 ? undefined : following))) return rebuild();
+			if (!delta) return frame;
+			return {
+				...frame, shiftAfter: start, delta,
+				byStart: { get: at => frame.byStart.get(at > end ? at - delta : at) },
+			};
+		}
+
+		function drClosedSections(frame, closed) {
+			if (!closed.size) return [];
+			const sections = closed.size * 4 < frame.sections.length
+				? [...closed].map(key => frame.byKey.get(key)).filter(Boolean).sort((a, b) => a.start - b.start)
+				: frame.sections.filter(section => closed.has(section.key));
+			if (!frame.delta) return sections;
+			const shift = at => at > frame.shiftAfter ? at + frame.delta : at;
+			return sections.map(section => ({ ...section, from: shift(section.from), end: shift(section.end) }));
+		}
+
+
+		function drMountReadingFolds(root, src, frame, controls, t) {
+			if (!frame.sections.length && !root.querySelector('li[data-dr-li-line]')) return;
+			const buttons = [], groups = [], parents = new WeakMap(), stack = [];
+			const make = (node, key, type, line) => {
+				const btn = root.ownerDocument.createElement('button');
+				btn.type = 'button';
+				btn.className = 'dr-fold-switch dr-fold-' + type;
+				btn.setAttribute('data-dr-fold-' + type, String(line));
+				btn.addEventListener('click', e => {
+					e.stopPropagation(); e.preventDefault(); controls.toggle(key);
+				});
+				node.appendChild(btn);
+				buttons.push({ btn, key, type });
+			};
+			// Only direct children participate. Headings in a blockquote,
+			// embedded note or a fenced example cannot end the outer section.
+			for (const node of root.children) {
+				const line = Number(node.dataset.drHeadingLine);
+				if (frame.headingLines.has(line)) {
+					const level = Number(node.tagName.slice(1));
+					while (stack.length && stack.at(-1).level >= level) stack.pop();
+				}
+				if (stack.length) parents.set(node, stack.map(s => s.key));
+				const section = frame.byLine.get(line);
+				if (section) {
+					make(node, section.key, 'heading', line);
+					stack.push(section);
+				}
+				groups.push(node);
+			}
+			const lists = [];
+			if (root.querySelector('li[data-dr-li-line]')) {
+				const lines = src.split(/\r\n?|\n/u);
+				for (const li of root.querySelectorAll('li[data-dr-li-line]')) {
+					if (li.closest('.dr-embed')) continue;
+					const children = [...li.children].filter(child => /^(UL|OL)$/u.test(child.tagName));
+					if (!children.length) continue;
+					const line = Number(li.dataset.drLiLine);
+					const key = drListFoldKey(line, lines[line - 1] || '');
+					make(li, key, 'list', line);
+					for (const child of children) { parents.set(child, [key]); lists.push(child); }
+				}
+			}
+			const apply = closed => {
+				for (const { btn, key, type } of buttons) {
+					const hide = closed.has(key);
+					btn.setAttribute('aria-expanded', String(!hide));
+					btn.title = t(hide ? 'panel.foldExpand' : 'panel.foldClose');
+					btn.setAttribute('aria-label', btn.title + ' · ' + (type === 'heading' ? t('panel.foldHeading') : t('panel.foldList')));
+				}
+				for (const node of [ ...groups, ...lists ]) {
+					const hidden = parents.get(node)?.some(key => closed.has(key)) || false;
+					if (hidden !== node.hasAttribute('data-dr-fold-hidden')) node.toggleAttribute('data-dr-fold-hidden', hidden);
+				}
+			};
+			const reveal = target => {
+				const next = new Set(controls.current());
+				for (let node = target; node && node !== root; node = node.parentElement) {
+					for (const key of parents.get(node) || []) next.delete(key);
+					node.classList.remove('dr-callout-closed');
+				}
+				if (next.size !== controls.current().size) { apply(next); controls.change(next); }
+			};
+			const state = { apply, reveal };
+			drReadingFolds.set(root, state);
+			apply(controls.current());
+			return () => {
+				if (drReadingFolds.get(root) === state) drReadingFolds.delete(root);
+				for (const { btn } of buttons) btn.remove();
+				for (const node of [...groups, ...lists]) node.removeAttribute('data-dr-fold-hidden');
+			};
+		}
+
+		// A key for two equally named headings depends on their order.
+		// Rebase the current view through the move, not a saved fold snapshot:
+		// undoing text must never undo unrelated fold choices.
+		function drRemapSectionFolds(fold, before, after, lineMap) {
+			if (!lineMap || !fold?.current().size) return;
+			const old = drSectionRanges(before);
+			const byLine = new Map(drSectionRanges(after).map(s => [s.line, s.key]));
+			const moved = new Set();
+			for (const section of old) {
+				if (!fold.current().has(section.key)) continue;
+				const dest = byLine.get(lineMap[section.line - 1] + 1);
+				if (dest) moved.add(dest);
+			}
+			for (const key of fold.current()) {
+				const list = /^list:(\d+):(.+)$/u.exec(key);
+				if (!list) continue;
+				const next = lineMap[Number(list[1]) - 1];
+				if (next >= 0) moved.add('list:' + (next + 1) + ':' + list[2]);
+			}
+			fold.change(moved);
+		}
+
+		function useNoteFolds({ path, source, frame, t, channel, root, html, editing, composing, rendered }) {
+			const [closed, setClosed] = useState(() => new Set(channel?.initial?.closed));
+			const live = useRef(closed), editor = useRef(null), busy = useRef(false);
+			busy.current = composing;
+			const controls = useMemo(() => {
+				const change = next => { live.current = next; setClosed(next); };
+				const choose = next => {
+					if (busy.current) return;
+					if ([...next].some(key => !live.current.has(key))) editor.current?.leave(next);
+					change(next);
+				};
+				return {
+					current: () => live.current, editor, change,
+					toggle: key => {
+						const next = new Set(live.current);
+						if (next.has(key)) next.delete(key); else next.add(key);
+						choose(next);
+					}, choose,
+				};
+			}, []);
+			const initial = useRef(channel?.initial);
+			const lastLink = useRef(null);
+			useLayoutEffect(() => {
+				if (!channel) return;
+				const save = () => ({ closed: [...live.current], link: lastLink.current });
+				channel.capture = save;
+				return () => { if (channel.capture === save) channel.capture = null; };
+			}, [channel, path]);
+			useLayoutEffect(() => {
+				const art = root.current;
+				if (!art || editing || !rendered || rendered.plain) return;
+				const clear = drMountReadingFolds(art, source, frame, controls, t);
+				const remember = event => {
+					const a = event.target.closest?.('a');
+					lastLink.current = a ? { index: [...art.querySelectorAll('a')].indexOf(a), text: a.textContent, href: a.getAttribute('href') } : null;
+				};
+				art.addEventListener('click', remember, true);
+				const prev = initial.current?.link;
+				if (prev) {
+					const a = art.querySelectorAll('a')[prev.index];
+					if (a && a.textContent === prev.text && a.getAttribute('href') === prev.href && !a.closest('[data-dr-fold-hidden]')) {
+						a.focus?.({ preventScroll: true }); initial.current = null;
+					}
+				}
+				return () => { clear?.(); art.removeEventListener('click', remember, true); };
+			}, [editing, rendered, html, source, frame, controls, t]);
+			useLayoutEffect(() => { drReadingFolds.get(root.current)?.apply(closed); }, [closed]);
+			return useMemo(() => ({
+				...controls, frame, closed,
+				levels: [...new Set(frame.sections.map(s => s.level))].sort((a, b) => a - b),
+				atLevel: level => controls.choose(new Set(level ? frame.sections.filter(s => s.level === level).map(s => s.key) : [])),
+			}), [frame, closed, controls]);
+		}
+		function drFoldButton(fold, section, t, type = 'heading') {
+			if (!section || !fold) return null;
+			const { key, line } = section;
+			const isClosed = fold.closed.has(key);
+			const label = t(isClosed ? 'panel.foldExpand' : 'panel.foldClose');
+			return h('button', {
+				key: 'fold', type: 'button', className: 'dr-fold-switch dr-fold-' + type,
+				['data-dr-fold-' + type]: line, title: label, 'aria-label': label + ' · ' + (section.text || t('panel.foldList')),
+				'aria-expanded': !isClosed,
+				onMouseDown: e => { e.preventDefault(); e.stopPropagation(); },
+				onClick: e => { e.preventDefault(); e.stopPropagation(); fold.toggle(key); },
+			});
+		}
+		function FoldControls({ fold, t }) {
+			if (!fold || (!fold.levels.length && !fold.closed.size)) return null;
+			return h('div', { className: 'dr-fold-tools' },
+				fold.levels.length > 0 && h('select', {
+					'aria-label': t('panel.foldLevel'), 'data-dr-fold-level': '1', value: '',
+					onChange: e => { if (e.target.value) fold.atLevel(Number(e.target.value)); },
+				}, h('option', { value: '', disabled: true }, t('panel.foldLevel')),
+				fold.levels.map(n => h('option', { key: n, value: n }, t('panel.foldAt').replace('{level}', String(n))))),
+				h('button', { type: 'button', 'data-dr-fold-all': '1', disabled: !fold.closed.size,
+					onClick: () => fold.atLevel(0) }, t('panel.foldAll')));
+		}
+
+
+		const FoldListContext = React.createContext(null);
+		function wwFoldButton(context, item, unit) {
+			if (!context || !unit || !item.children.some(child => child.k === 'list')) return null;
+			const line = context.lineOf(unit.start);
+			const label = unit.display.split('\n', 1)[0];
+			const key = drListFoldKey(line, label);
+			return drFoldButton(context.fold, { line, key, text: label }, context.t, 'list');
+		}
+
+		// Keep all unit indices, offsets and group IDs intact. Remove closed
+		// spans only from the view's height model so a virtual spacer cannot
+		// accidentally reintroduce thousands of folded rows.
+		function wwFoldRows(rows, frame, closed, active, source) {
+			const hidden = drClosedSections(frame, closed);
+			if (!hidden.length) return rows;
+			const spans = [];
+			for (const range of hidden) {
+				if (!spans.length || range.from >= spans.at(-1).end) spans.push(range);
+			}
+			let k = 0;
+			const visible = [];
+			for (const row of rows) {
+				const start = row.k === 'g' ? row.g.items[0].start : row.b.at;
+				const end = row.k === 'g' ? row.g.items.at(-1).end : start + 1;
+				while (k < spans.length && spans[k].end <= start) k++;
+				if (!spans[k] || end <= spans[k].from) { visible.push(row); continue; }
+				if (row.k === 'g' && row.g.items.some(u => u.flat === active)) { visible.push(row); continue; }
+				if (spans[k].from <= start && spans[k].end >= end) continue;
+				// Markdown without blank lines may hold a heading and its prose
+				// in one indivisible editor unit. Show only the visible fragments;
+				// editing this preview opens the unit before activating the caret.
+				let text = '', cursor = start;
+				const keys = [];
+				for (let j = k; spans[j] && spans[j].from < end; j++) {
+					const span = spans[j];
+					text += source.slice(cursor, Math.max(cursor, span.from));
+					cursor = Math.max(cursor, span.end);
+					keys.push(span.key);
+				}
+				if (cursor < end) text += source.slice(cursor, end);
+				if (text.trim()) visible.push({ ...row, clipped: { text, keys } });
+			}
+			return visible;
+		}
+
+
+		function installNoteAnchorMarkers(md) {
+			if (!md.core?.ruler || !md.utils?.escapeHtml) return;
+			md.core.ruler.before('dr_frontmatter', 'dr_note_anchors', (state) => {
+				if (state.env?.doc !== true) return;
+				// No positions are needed for source editor widgets or for a
+				// prose-only document. The anchor scan reflects the original text.
+				const src = state.src;
+				if (!/(?:^|\n) {0,3}(?:#{1,6}(?=[ \t]|\r?\n|$)|[=-]+[ \t]*\r?(?:\n|$))|(?:^|\s)\^[A-Za-z0-9-]{1,64}[ \t]*\r?(?:\n|$)/u.test(src)) {
+					state.env.noteAnchors = { headings: [], blocks: [] };
+					return;
+				}
+				const anchors = drNoteAnchors(src);
+				state.env.noteAnchors = anchors;
+				if (anchors.blocks.length) {
+					const lines = src.split(/\r\n?|\n/u);
+					for (const block of anchors.blocks) {
+						// Delete only the marker and its one separator. Newline
+						// positions and any original hard-break spaces stay intact.
+						lines[block.markerLine - 1] = block.standalone ? '' : lines[block.markerLine - 1].slice(0, block.markerColumn);
+					}
+					state.src = lines.join('\n');
+				}
+			});
+			md.core.ruler.after('block', 'dr_anchor_targets', (state) => {
+				const blocks = state.env?.noteAnchors?.blocks;
+				const front = state.env?.drFrontMatter?.lines ?? 0;
+				if (state.env?.doc) for (const token of state.tokens) {
+					if (token.type === 'list_item_open' && token.map) token.attrSet('data-dr-li-line', String(token.map[0] + front + 1));
+				}
+				if (!blocks?.length) return;
+				const remaining = new Set(blocks.filter(b => !b.ambiguous).map(b => b.line));
+				if (!remaining.size) return;
+				for (const token of state.tokens) {
+					if (!token.map) continue;
+					const line = token.map[0] + front + 1;
+					if (remaining.has(line) && /^(?:paragraph_open|list_item_open|bullet_list_open|ordered_list_open|blockquote_open|table_open|fence|code_block)$/u.test(token.type)) {
+						token.attrSet('data-dr-block-line', String(line));
+						remaining.delete(line);
+						if (!remaining.size) break;
+					}
+				}
+			});
+		}
+
+		/** Building a permalink must never require modifying the note. */
+		function drFormatWikiAnchor(path, fragment, root) {
+			const library = typeof root === 'string' ? root.replace(/\/+$/u, '') : null;
+			if (library === null || !fragment || !path?.startsWith(library + '/')) return null;
+			const rel = path.slice(library.length + 1);
+			if (!rel || /[\r\n#|\[\]\\]/u.test(rel) || /[\r\n|\[\]\\]/u.test(fragment)) return null;
+			return '[[' + rel + '#' + fragment + ']]';
+		}
+
+		// Line numbers belong to one note. Embedded notes retain their own
+		// line numbers, so a match inside one of their cards is not a target.
+		function drOwnAnchorNode(root, selector) {
+			if (!root) return null;
+			for (const node of root.querySelectorAll(selector)) {
+				if (!node.closest('.dr-embed')) return node;
+			}
+			return null;
+		}
+
+		function drGoToNoteAnchor(root, anchors, fragment) {
+			const match = drNoteAnchorMatch(anchors, fragment);
+			if (match.status !== 'ok') return match.status;
+			const attr = match.kind === 'block' ? 'data-dr-block-line' : 'data-dr-heading-line';
+			const node = drOwnAnchorNode(root, '[' + attr + '="' + match.value.line + '"]');
+			if (!node) return 'missing';
+			drRevealFold(node);
+			for (let parent = node.parentElement; parent && parent !== root; parent = parent.parentElement) parent.classList.remove('dr-callout-closed');
+			node.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+			return 'ok';
+		}
+
+		function drLinkIssue(status) {
+			return status === 'ambiguous' ? 'panel.wikiAnchorAmbiguous' : 'panel.wikiAnchorMissing';
+		}
+
 		function installMarkdownExtensions(md) {
 			if (!md?.core?.ruler || !md?.inline?.ruler || !md?.block?.ruler || !md?.utils?.escapeHtml) return; // a host without the full engine: nothing to extend
 			const esc = md.utils.escapeHtml;
@@ -1555,6 +2526,32 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 			});
 			md.renderer.rules.dr_frontmatter = (tokens, idx, options, env) => drFrontMatterHtml(tokens[idx].content, env);
 
+			// HTML stays off. Keep a standalone comment visible as escaped text,
+			// with its own source range. Otherwise a heading inside it can steal
+			// a slug, or the closing "-->" joins the following Setext title.
+			md.block.ruler.before('reference', 'dr_comment_text', (state, first, end, silent) => {
+				const start = state.bMarks[first] + state.tShift[first];
+				if (state.sCount[first] - state.blkIndent >= 4 || !state.src.startsWith('<!--', start)) return false;
+				const line = state.src.slice(start, state.eMarks[first]);
+				const close = line.indexOf('-->', 4);
+				if (close >= 0 && line.slice(close + 3).trim()) return false;
+				if (silent) return true;
+				let next = first + 1;
+				if (close < 0) while (next < end) {
+					if (!state.isEmpty(next) && state.sCount[next] < state.blkIndent) break;
+					const raw = state.src.slice(state.bMarks[next] + state.tShift[next], state.eMarks[next]);
+					next++;
+					if (raw.includes('-->')) break;
+				}
+				const token = state.push('dr_comment_text', '', 0);
+				token.block = true;
+				token.map = [first, next];
+				token.content = state.getLines(first, next, state.blkIndent, false);
+				state.line = next;
+				return true;
+			}, { alt: ['paragraph', 'reference', 'blockquote', 'list'] });
+			md.renderer.rules.dr_comment_text = (tokens, i) => '<p>' + esc(tokens[i].content).replace(/\n/gu, '<br>\n') + '</p>\n';
+
 			// ---------- footnotes: `[^label]` in the text, `[^label]: text` as its definition ----------
 			md.block.ruler.before('reference', 'dr_footnote_def', (state, startLine, endLine, silent) => {
 				const start = state.bMarks[startLine] + state.tShift[startLine];
@@ -1567,8 +2564,8 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 				while (next < endLine && next <= startLine + 50 && !state.isEmpty(next)) { // the definition runs to the next blank line
 					const line = state.src.slice(state.bMarks[next] + state.tShift[next], state.eMarks[next]);
 					if (/^\[\^[^\]\s]+\]:/u.test(line)) break; // the next definition
+					if (/^\s*(?:#{1,6}(?:[ \t]|$)|[-*+]\s|\d{1,9}[.)]\s|>| {0,3}(?:\x60{3,}|~{3,})|\|)/u.test(line) || /^ {0,3}(?:[-*_][ \t]*){3,}$/u.test(line)) break; // a heading, list, quote, fence, table row or rule starts here: not part of the note
 					body.push(line);
-					if (/^\s*(?:#{1,6}\s|[-*+]\s|\d{1,9}[.)]\s|>| {0,3}(?:\x60{3,}|~{3,})|\|)/u.test(line) || /^ {0,3}(?:[-*_][ \t]*){3,}$/u.test(line)) break; // a heading, list, quote, fence, table row or rule starts here: not part of the note
 					next += 1;
 				}
 				state.line = next;
@@ -1724,9 +2721,24 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 			md.renderer.rules.dr_callout_body_open = () => '<span class="dr-callout-body">';
 			md.renderer.rules.dr_callout_body_close = () => '</span>';
 			// ---------- wikilinks (Obsidian): `[[Note]]`, `[[Note|alias]]`, `[[Note#Heading]]`, `[[#Heading]]`; `![[…]]` embeds ----------
-			const DR_WIKI_INLINE = /!?\[\[([^\]\n|#]{0,512})(?:#([^\]\n|]{0,512}))?(?:\|([^\]\n]{0,1024}))?\]\]/yu; // sticky and bounded (v1.0.104): the rule runs at every "[", and the slice + unbounded scan made a line of 20 000 "![[ " quadratic (3.7 s in the reading view)
+			const DR_WIKI_INLINE = /!?\[\[([^\]\n|#]{0,512})(?:#([^\]\n|]{0,512}))?(?:\|([^\]\n]{0,1024}))?\]\]/yu;
+			const wikiClosers = new WeakMap();
 			md.inline.ruler.before('link', 'dr_wikilink', (state, silent) => {
-				DR_WIKI_INLINE.lastIndex = state.pos;
+				const pos = state.pos;
+				const open = pos + Number(state.src[pos] === '!');
+				if (state.src[open] !== '[' || state.src[open + 1] !== '[') return false;
+				// CommonMark may probe the same inline buffer from many
+				// positions. Reuse the next delimiter search for that run.
+				const start = open + 2;
+				let bracket = wikiClosers.get(state);
+				if (!bracket || start < bracket.start || start > bracket.end) {
+					const end = state.src.indexOf(']', start);
+					bracket = { start, end: end < 0 ? Infinity : end };
+					wikiClosers.set(state, bracket);
+				}
+				if (bracket.end + 1 >= state.posMax || state.src[bracket.end + 1] !== ']' ||
+					bracket.end - start > 2 * (512 + 512 + 1024) + 2) return false;
+				DR_WIKI_INLINE.lastIndex = pos;
 				const m = DR_WIKI_INLINE.exec(state.src);
 				if (!m || state.pos + m[0].length > state.posMax) return false;
 				if (!silent) {
@@ -1828,11 +2840,14 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 					const headingText = (tokens[idx + 1]?.content ?? '').trim();
 					const id = slugify(headingText, env?.occurrences ?? new Map());
 					tokens[idx].attrSet('id', id);
-					if (level >= 1 && level <= 6) env?.outline?.push({ level, text: headingText, id });
+					const line = tokens[idx].map ? tokens[idx].map[0] + (env?.drFrontMatter?.lines ?? 0) + 1 : null;
+					if (line != null && env?.doc) tokens[idx].attrSet('data-dr-heading-line', String(line));
+					if (level >= 1 && level <= 6) env?.outline?.push({ level, text: headingText, id, line });
 					return self.renderToken(tokens, idx, options);
 				};
 				installMarkdownExtensions(md); // v1.0.90: front matter, footnotes, ==highlight==
 				installMentionMarker(md);
+				installNoteAnchorMarkers(md);
 				installMathRules(md); // v1.0.110: $…$ and $$…$$ — text until KaTeX is in
 				return loadKatex().then((k) => { md.options.drKatex = k; return md; }).catch(() => md).then((m) => { mdInstance = m; return m; }); // the synchronous seed follows once KaTeX is in (or failed to load): formulas never show as text first
 			}).catch((error) => { mdPromise = null; mdInstance = null; throw error; });
@@ -1841,27 +2856,102 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 
 		// The host hashes the whole source line before shortening its preview. Never
 		// guess from a repeated heading when the line has disappeared or is ambiguous.
+		function readerLineHash(text) {
+			let hash = 2166136261;
+			for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);
+			return hash >>> 0;
+		}
+		function readerHasSourceLink(href) {
+			return href.includes(ANSWER_SOURCE_FRAGMENT) && docUrlKind(href) === 'relative';
+		}
+
+		function readerSourceLink(href, dir, root) {
+			const marker = href.indexOf(ANSWER_SOURCE_FRAGMENT);
+			const target = href.slice(0, marker);
+			const payload = href.slice(marker + ANSWER_SOURCE_FRAGMENT.length);
+			if (!target || target.startsWith('/') || target.length > 24_576 || payload.length > 4096
+				|| target.includes('?') || target.includes('#') || !insideRoot(dir, root)) return null;
+			const library = root.replace(/\/+$/u, '');
+			const parts = dir.replace(/\/+$/u, '').split('/');
+			const min = library.split('/').length;
+			try {
+				for (const segment of target.split('/')) {
+					const part = decodeURIComponent(segment);
+					if (!part || part === '.') return null;
+					if (part === '..') {
+						if (parts.length <= min) return null;
+						parts.pop();
+					} else {
+						if (/[/\\\u0000-\u001f\u007f]/u.test(part) || part.startsWith('.') || part.toLowerCase() === 'assets') return null;
+						parts.push(part);
+					}
+				}
+				const path = parts.join('/');
+				if (!insideRoot(path, root) || kindOf(path) !== 'markdown') return null;
+				const { excerpt, line, column, lineHash, docHash, beforeHash, afterHash } = JSON.parse(decodeURIComponent(payload));
+				if (typeof excerpt !== 'string' || !excerpt || excerpt.length > ANSWER_SOURCE_LIMIT || /[\r\n\u0000\uD800-\uDFFF]/u.test(excerpt)
+					|| !Number.isSafeInteger(line) || line < 1 || !Number.isSafeInteger(column) || column < 0
+					|| !Number.isInteger(lineHash) || !Number.isInteger(docHash)) return null;
+				return { path, hit: { excerpt, line, column, lineHash, docHash, beforeHash, afterHash } };
+			} catch { return null; }
+		}
+
+		async function openReaderSourceLink(anchor, href, dir, onOpen, onStatus, t) {
+			// Relative links inside an embed belong to the embedded note.
+			const embedded = anchor?.closest('.dr-embed')?.querySelector(':scope > .dr-embed-title')?.getAttribute('data-dr-open-path');
+			if (embedded) dir = embedded.slice(0, embedded.lastIndexOf('/')) || '/';
+			let root = null;
+			try {
+				const res = await fetch(CONFIG_URL);
+				if (res.ok) root = (await res.json())?.notesDir ?? null;
+			} catch { /* the live library could not be checked */ }
+			if (!anchor?.isConnected) return;
+			const link = readerSourceLink(href, dir, root);
+			if (link) onOpen?.(link.path, { hit: link.hit });
+			else onStatus?.(t('panel.noteSourceUnavailable'));
+		}
+
 		function mentionLine(text, m) {
 			if (text == null || !m) return -1;
-			const lines = text.split(/\r?\n/u);
+			const lines = text.split(typeof m.excerpt === 'string' ? /\r\n?|\n/u : /\r?\n/u);
 			const matches = (line) => {
+				if (typeof m.excerpt === 'string') return !!line && line.startsWith(m.excerpt, m.column) && readerLineHash(line) === m.lineHash;
 				if (!line || !m.text || line.trim().slice(0, 240) !== m.text) return false;
 				if (m.raw && !(Number.isInteger(m.column) ? line.startsWith(m.raw, m.column) : line.includes(m.raw))) return false;
-				if (Number.isInteger(m.lineHash)) {
-					let hash = 2166136261;
-					for (let i = 0; i < line.length; i++) hash = Math.imul(hash ^ line.charCodeAt(i), 16777619);
-					return (hash >>> 0) === m.lineHash;
-				}
+				if (Number.isInteger(m.lineHash)) return readerLineHash(line) === m.lineHash;
 				return m.text.length < 240; // legacy truncated previews cannot establish identity
 			};
-			if (matches(lines[m.line - 1])) return m.line - 1;
-			let found = -1;
+			const eol = typeof m.excerpt === 'string' ? /\r\n?/gu : /\r\n/gu;
+			const changed = Number.isInteger(m.docHash) && readerLineHash(text.replace(eol, '\n')) !== m.docHash;
+			if (!changed && matches(lines[m.line - 1])) return m.line - 1;
+			if (typeof m.excerpt === 'string') {
+				// A surviving copy of a repeated sentence is not enough evidence
+				// to jump after an edit. Locate the original with its neighbours.
+				let found = -1;
+				for (let i = 0; i < lines.length; i++) {
+					if (!matches(lines[i])) continue;
+					const previous = i === 0 ? null : readerLineHash(lines[i - 1]);
+					const next = i === lines.length - 1 ? null : readerLineHash(lines[i + 1]);
+					if (previous !== m.beforeHash || next !== m.afterHash) continue;
+					if (found >= 0) return -1;
+					found = i;
+				}
+				return found;
+			}
+			// A duplicate can move onto the original line. Only a unique match
+			// or unique neighbouring context can disambiguate a changed document.
+			let found = -1, count = 0, contextual = -1, contextualCount = 0;
 			for (let i = 0; i < lines.length; i++) {
 				if (!matches(lines[i])) continue;
-				if (found !== -1) return -1;
+				count++;
 				found = i;
+				if (m.beforeHash == null && m.afterHash == null) continue;
+				if (m.beforeHash != null && (i === 0 || readerLineHash(lines[i - 1]) !== m.beforeHash)) continue;
+				if (m.afterHash != null && (i + 1 >= lines.length || readerLineHash(lines[i + 1]) !== m.afterHash)) continue;
+				contextualCount++;
+				contextual = i;
 			}
-			return found;
+			return count === 1 ? found : contextualCount === 1 ? contextual : -1;
 		}
 
 		// Only the document opened from a backlink needs a marker. Token maps are
@@ -1875,6 +2965,10 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 				let block = null;
 				for (const token of state.tokens) {
 					if (!token.map || line < token.map[0] || line >= token.map[1]) continue;
+					if (['fence', 'code_block', 'tr_open'].includes(token.type)) {
+						token.attrSet('data-dr-mention', '1');
+						return;
+					}
 					if (token.nesting === 1 && !token.hidden && /^(paragraph|heading|list_item|tr|blockquote)_open$/.test(token.type)) block = token;
 					if (token.type !== 'inline' || !token.children) continue;
 					// A long unbroken paragraph can span many screens. Use the
@@ -1898,7 +2992,9 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 		}
 
 		// readOnly (v1.0.80, right-sidebar tab): reading only — no edit button, never auto-enters edit mode
-		function MarkdownView({ path, externalConflict, mention = null, returnScroll, settings, t, onStatus, onSidebar, onOpen, sidebar, onEditingChange, autoEdit, readOnly = false, onConflict, onWordCount = null }) {
+		function MarkdownView({ path, foldChannel, sourceRef, externalConflict, mention = null, returnScroll, settings, t, onStatus, onSidebar, onOpen, sidebar, onEditingChange, autoEdit, readOnly = false, onConflict, onWordCount = null }) {
+			const [wikiChoice, setWikiChoice] = useState(null);
+			const [wikiAnchorIssue, setWikiAnchorIssue] = useState(null);
 			const [state, setState] = useState({ status: 'loading' });
 			const [fontSize, setFontSize] = useState(() => {
 				const pos = getPos(path);
@@ -1916,7 +3012,9 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 
 			useEffect(() => { let alive = true; setState({ status: 'loading' });
 				const controller = new AbortController();
-				fetchFile(path, 'text', controller.signal)
+				const supplied = sourceRef?.current;
+				if (sourceRef) sourceRef.current = null;
+				(supplied?.path === path ? Promise.resolve(supplied.text) : fetchFile(path, 'text', controller.signal))
 					.then((src) => { if (alive) setState({ status: 'ready', text: src }); })
 					.catch((e) => { if (alive && e?.name !== 'AbortError') setState({ status: 'error', message: e.message }); });
 				return () => { alive = false; controller.abort(); };
@@ -1933,7 +3031,7 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 				const outline = [];
 				const occurrences = new Map();
 				const env = { dir, outline, occurrences, targetLine, fmLabel: t('panel.frontMatter'), doc: true }; // `doc`: whole-document render
-				return { html: md.render(text, env), outline }; // v1.0.104: always the first paint — `![[embeds]]` start as references and are filled in below
+				return { html: md.render(text, env), outline, anchors: env.noteAnchors }; // v1.0.104: always the first paint — `![[embeds]]` start as references and are filled in below
 			});
 			}, [text, dir, settings.math, targetLine]); // v1.0.110: the formula switch re-renders
 
@@ -1946,15 +3044,41 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 				return () => { alive = false; };
 			}, [rendered]);
 
-			const outlineModel = useCallback((outline) => ({
-				kind: 'outline',
-				items: outline,
-				go: (id) => bodyRef.current?.querySelector(`[id="${drCssEscape(id)}"], a[name="${drCssEscape(id)}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'start' }),
-			}), []);
-			useEffect(() => {
-				if (renderedState) onSidebar(renderedState.outline.length > 0 ? outlineModel(renderedState.outline) : null);
-				return () => onSidebar(null);
-			}, [renderedState]);
+			const copyAnchor = useLatestCopy();
+			const onCopyFragment = (fragment) => {
+				const link = drFormatWikiAnchor(path, fragment, readJson(LS.notesRoot, null));
+				if (!link) { onStatus?.(t(fragment ? 'panel.wikiRequiresLibrary' : 'panel.wikiAnchorAmbiguous')); return; }
+				void copyAnchor(link).then(ok => { if (ok !== null) onStatus?.(t(ok ? 'panel.copied' : 'panel.copyFailed')); });
+			};
+			const goToFragment = (fragment, anchors = renderedState?.anchors) => {
+				if (!fragment) return;
+				const data = anchors ?? drNoteAnchors(text);
+				const status = drGoToNoteAnchor(bodyRef.current, data, fragment);
+				setWikiAnchorIssue(status === 'ok' ? null : { fragment, status });
+			};
+			const outlineModel = (rendered) => {
+				const canCopy = insideRoot(path, readJson(LS.notesRoot, null));
+				const entries = new Map((rendered.anchors?.headings ?? []).map(h => [h.line, h]));
+				const items = rendered.anchors ? rendered.outline.filter(item => entries.has(item.line)) : rendered.outline;
+				const blocks = canCopy ? (rendered.anchors?.blocks ?? []).slice(0, 200) : [];
+				if (!items.length && !blocks.length) return null;
+				return {
+					kind: 'outline', fold,
+					items, document: path,
+					describe: item => ({ ...item, fragment: entries.get(item.line)?.fragment, copyLink: canCopy && !!entries.get(item.line)?.text }),
+					blocks,
+					copyFragment: onCopyFragment,
+					goBlock: id => goToFragment('^' + id, rendered.anchors),
+					go: id => {
+						const heading = rendered.outline.find(item => item.id === id);
+						const attrs = heading?.line != null ? '[data-dr-heading-line="' + heading.line + '"]' : '[id="' + drCssEscape(id) + '"]';
+						const target = drOwnAnchorNode(bodyRef.current, attrs);
+						drRevealFold(target);
+						target?.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+					},
+				};
+			};
+			useEffect(() => () => onSidebar(null), [onSidebar]);
 
 			const editor = useEditMode({
 				path,
@@ -1969,22 +3093,29 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 				if (!root || !renderedState) return;
 				const onClick = (event) => {
 					const byPath = event.target.closest?.('[data-dr-open-path]'); // v1.0.103: an embed's title or file link opens that document
-										if (byPath) { event.preventDefault(); const p = byPath.getAttribute('data-dr-open-path'); if (p) onOpen?.(p); return; }
+										if (byPath) { event.preventDefault(); const p = byPath.getAttribute('data-dr-open-path'); const anchor = byPath.getAttribute('data-dr-open-anchor'); if (p) onOpen?.(p, anchor ? { anchor } : undefined); return; }
 										const wiki = event.target.closest?.('.dr-wiki[data-dr-wiki-target], .dr-wiki[data-dr-wiki-heading]'); // v1.0.94: `[[Note]]` resolves through the Host
-										if (wiki) { event.preventDefault(); void drOpenWiki(wiki, dir, onOpen, onStatus, t, (id) => root.querySelector(`[id="${drCssEscape(slugify(id, new Map()))}"]`)?.scrollIntoView?.({ behavior: 'smooth', block: 'start' }), () => !!bodyRef.current); return; }
+										if (wiki) { event.preventDefault(); void drOpenWiki(wiki, dir, onOpen, onStatus, t, goToFragment, () => bodyRef.current === root, setWikiChoice); return; }
 										const title = event.target.closest?.('.dr-callout-title'); // v1.0.94: a foldable callout folds and unfolds on its title
 					const foldable = title && title.closest('blockquote.dr-callout-foldable');
 					if (foldable) { event.preventDefault(); foldable.classList.toggle('dr-callout-closed'); return; }
 					const anchor = event.target.closest('a[href]');
 					if (!anchor) return;
 					const href = anchor.getAttribute('href') || '';
+					if (readerHasSourceLink(href)) {
+						event.preventDefault();
+						void openReaderSourceLink(anchor, href, dir, onOpen, onStatus, t);
+						return;
+					}
 					if (docUrlKind(href) === 'blocked') { event.preventDefault(); return; } // normalized scheme check: "java\tscript:" too
 					if (/^https?:/iu.test(href)) { event.preventDefault(); window.open(href, '_blank', 'noopener,noreferrer'); return; }
 					if (href.startsWith('#')) {
 						event.preventDefault();
 						let id = href.slice(1);
 						try { id = decodeURIComponent(id); } catch { /* keep raw */ }
-						root.querySelector(`[id="${drCssEscape(id)}"], a[name="${drCssEscape(id)}"]`)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+						const anchor = root.querySelector(`[id="${drCssEscape(id)}"], a[name="${drCssEscape(id)}"]`);
+						drRevealFold(anchor);
+						anchor?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 						return;
 					}
 					const resolved = joinDir(dir, href);
@@ -2000,18 +3131,16 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 				return () => { root.removeEventListener('click', onClick); root.removeEventListener('mouseover', onOver); root.removeEventListener('mouseout', onOut); };
 			}, [renderedState, dir, onOpen, onStatus, t, editor.editing]); // exiting edit mode mounts a new article
 
-			// v1.0.94: a `[[Note#Heading]]` target — scroll once the document has rendered
 			useEffect(() => {
-						if (!drPendingAnchor || drPendingAnchor.path !== path || !renderedState || !bodyRef.current) return;
-						const { id } = drPendingAnchor;
-						drPendingAnchor = null;
-						const tryScroll = (attempt) => {
-							const el = bodyRef.current?.querySelector(`[id="${drCssEscape(id)}"], a[name="${drCssEscape(id)}"]`);
-							if (el) el.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
-							else if (attempt < 30) setTimeout(() => tryScroll(attempt + 1), 100); // a large document renders in chunks
-						};
-						setTimeout(() => tryScroll(0), 60);
-			}, [path, renderedState]);
+				if (drPendingAnchor?.path !== path || !renderedState || !bodyRef.current || editor.editing) return;
+				const pending = drPendingAnchor;
+				const timer = setTimeout(() => {
+					if (drPendingAnchor !== pending || !bodyRef.current) return;
+					drPendingAnchor = null;
+					goToFragment(pending.id, renderedState.anchors);
+				}, 60);
+				return () => clearTimeout(timer);
+			}, [path, renderedState, editor.editing]);
 
 			// v1.0.104: embeds are filled in after the first paint. The note used to stay BLANK until every `![[…]]` had been
 			// answered (one request after another, none with a timeout): one slow or hung request held the whole document hostage.
@@ -2125,42 +3254,122 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 				const timer = setTimeout(() => setOutlineDraft(editor.draft), 300);
 				return () => clearTimeout(timer);
 			}, [editor.editing, editor.draft]);
-			const draftOutline = useMemo(() => (editor.editing && outlineDraft !== null ? extractDraftOutline(outlineDraft) : null), [editor.editing, outlineDraft]);
+			// The outline, fold boundaries, block list and section moves must
+			// describe the same revision, including during autosave.
+			const draftAnchors = useMemo(() => editor.editing && outlineDraft != null && outlineDraft.length <= MD_PLAIN_THRESHOLD
+				? drNoteAnchors(outlineDraft) : null, [editor.editing, outlineDraft]);
+			const draftOutline = useMemo(() => (editor.editing && outlineDraft !== null ? extractDraftOutline(outlineDraft, draftAnchors?.headings) : null), [editor.editing, outlineDraft, draftAnchors]);
+			const foldSource = editor.editing ? outlineDraft ?? text : text;
+			const foldFrame = useMemo(() => {
+				if (!foldSource || renderedState?.plain) return drFoldFrame('', []);
+				const headings = (editor.editing && outlineDraft != null ? draftAnchors?.headings : renderedState?.anchors?.headings) ?? [];
+				return drFoldFrame(foldSource, drSectionRanges(foldSource, headings));
+			}, [foldSource, renderedState, editor.editing, draftAnchors, outlineDraft]);
+			const fold = useNoteFolds({ path, source: text, frame: foldFrame, t, channel: foldChannel, root: bodyRef,
+				html: embedHtml, editing: editor.editing, composing: editor.composing, rendered: renderedState });
+			const [sectionPreview, setSectionPreview] = useState(null);
+			const sectionEditor = useRef(null);
+			sectionEditor.current = {
+				edit: editor.editing, blocked: readOnly || editor.busy || editor.composing || editor.conflict || externalConflict, path, wwMode,
+			};
+			useLayoutEffect(() => () => { sectionEditor.current = null; }, []);
 			const gotoDraftHeading = (item) => {
+				if (!item) return;
 				if (wwMode) { wwApiRef.current?.focusAt(item.lineOffset, 0); return; }
 				const el = editorSearch.areaRef.current;
 				if (!el || typeof item.lineOffset !== 'number') return;
-				el.focus();
-				el.setSelectionRange(item.lineOffset, item.lineOffset);
-				const top = measureTextareaTop(el, editor.draft, item.lineOffset);
-				if (top !== null) el.scrollTop = Math.max(0, Math.round(top - el.clientHeight / 2));
-				else {
-					const line = (editor.draft.slice(0, item.lineOffset).match(/\n/g) ?? []).length;
-					const lineH = parseFloat(getComputedStyle(el).lineHeight) || 22;
-					el.scrollTop = Math.max(0, Math.round(line * lineH - el.clientHeight / 2));
-				}
+				focusSourceRange(el, editor.draft, item.lineOffset);
 			};
+			useEffect(() => {
+				if (!editor.editing || typeof mention?.checked !== 'boolean') return;
+				const line = mentionLine(editor.draft, mention);
+				if (line < 0) { setLost(true); onStatus?.(t('panel.targetChanged')); return; }
+				const lineOffset = drLineOffset(editor.draft.split('\n'), line) + mention.column;
+				let active = true;
+				requestAnimationFrame(() => { if (active) gotoDraftHeading({ lineOffset }); });
+				return () => { active = false; };
+			}, [editor.editing, mention]);
 			useEffect(() => {
 				if (editor.editing) {
 					// during the debounce window the draft outline is not ready yet —
 					// keep the preview outline mounted instead of flashing empty
 					if (draftOutline === null) return;
-					onSidebar(draftOutline.length > 0
-						? { kind: 'outline', items: draftOutline, go: (id) => gotoDraftHeading(draftOutline.find((x) => x.id === id)) }
+					const canCopy = insideRoot(path, readJson(LS.notesRoot, null));
+					const anchors = canCopy ? draftAnchors : null;
+					const revision = editor.getDraftRevision(outlineDraft);
+					const isCurrent = () => {
+						const latest = sectionEditor.current;
+						return latest?.edit && !latest.blocked && latest.path === path && latest.wwMode === wwMode
+							&& revision !== null && editor.getDraftRevision(outlineDraft) === revision;
+					};
+					const buildSectionPlan = (sourceId, targetId, side, md, caret, length) =>
+						drSectionMovePlan(outlineDraft, draftOutline, sourceId, targetId, side, md, caret, length);
+					const move = async (sourceId, targetId, side) => {
+						if (!isCurrent()) { onStatus?.(t('panel.moveStale')); return; }
+						const md = mdInstance ?? await getMarkdownIt().catch(() => null);
+						if (!isCurrent()) { if (sectionEditor.current?.path === path) onStatus?.(t('panel.moveStale')); return; }
+						const plan = (caret, length) => buildSectionPlan(sourceId, targetId, side, md, caret, length);
+						let result;
+						if (wwMode) {
+							result = wwApiRef.current?.moveSection(plan);
+						} else {
+							const area = editorSearch.areaRef.current;
+							if (area?.value === outlineDraft) {
+								result = plan(area.selectionStart, area.selectionEnd - area.selectionStart);
+								if (result) {
+									area.focus({ preventScroll: true });
+									const caret = Math.max(0, result.caret);
+									drCommitArea(area, result.text, caret, caret + result.len, editor.setDraft);
+									const top = measureTextareaTop(area, result.text, caret);
+									if (top !== null) area.scrollTop = Math.max(0, Math.round(top - area.clientHeight / 2));
+								}
+							}
+						}
+						if (!result) { onStatus?.(t('panel.sectionUnsafe')); return; }
+						drRemapSectionFolds(fold, outlineDraft, result.text, result.lineMap);
+						setOutlineDraft(result.text);
+						onStatus?.(t('panel.sectionMoved'));
+					};
+					const sectionMove = outlineDraft.length <= WW_MAX_SIZE && revision !== null && !sectionEditor.current.blocked ? {
+						step: (id, direction) => drSectionStep(draftOutline, id, direction),
+						target: (id, targetId, side) => !!drSectionDestination(draftOutline, id, targetId, side),
+						preview: id => {
+							const found = draftOutline.find(item => item.id === id);
+							if (!isCurrent()) { onStatus?.(t('panel.moveStale')); return null; }
+							return found ? { ...found, markdown: outlineDraft.slice(found.lineOffset, found.endOffset) } : null;
+						},
+						highlight: range => { if (!range || isCurrent()) setSectionPreview(range ? { ...range, revision } : null); },
+						move,
+					} : null;
+					const starts = [0];
+					for (let i = 0; i < outlineDraft.length; i++) if (outlineDraft[i] === '\n') starts.push(i + 1);
+					const entries = new Map((anchors?.headings || []).map(h => [starts[h.line - 1], h]));
+					onSidebar(draftOutline.length > 0 || anchors?.blocks.length
+						? { kind: 'outline', sectionMove, fold: wwMode ? fold : null,
+							items: draftOutline.map(item => ({ ...item, fragment: entries.get(item.lineOffset)?.fragment, copyLink: canCopy && !!entries.get(item.lineOffset)?.text })),
+							copyFragment: onCopyFragment, blocks: anchors?.blocks.slice(0, 200),
+							goBlock: id => {
+								const found = anchors?.blocks.find(block => block.id === id && !block.ambiguous);
+								if (found && typeof starts[found.line - 1] === 'number') gotoDraftHeading({ lineOffset: starts[found.line - 1] });
+							},
+							go: (id) => gotoDraftHeading(draftOutline.find((x) => x.id === id)) }
 						: null);
-				} else if (renderedState) onSidebar(renderedState.outline.length > 0 ? outlineModel(renderedState.outline) : null);
-			}, [editor.editing, draftOutline, renderedState]);
+				} else if (renderedState) {
+					onSidebar(renderedState.outline.length || renderedState.anchors?.blocks.length ? outlineModel(renderedState) : null);
+				}
+			}, [editor.editing, draftOutline, renderedState, fold, editor.busy, editor.composing, editor.conflict, externalConflict, wwMode]);
 
 			// bind scroll persistence only once the scroll container actually
 			// exists (it mounts with the rendered content, after async fetch)
 			const mdChunks = useMemo(() => (renderedState?.plain ? splitTextChunks(text ?? '') : null), [renderedState, text]);
 			const mdReady = state.status === 'ready' && !!renderedState && !editor.editing;
-			useScrollRestore(path, scrollRef, () => ({ kind: 'markdown', fontSize }), mdReady, mention ? 0 : returnScroll);
+			useScrollRestore(path, scrollRef, () => ({ kind: 'markdown', fontSize }), mdReady, returnScroll ?? (mention ? 0 : undefined));
 			const [lost, setLost] = useState(false);
 			const initialText = useRef(null);
 			const userMoved = useRef(false);
 			useEffect(() => {
 				if (!mdReady || !mention || !bodyRef.current) return;
+				if (targetLine < 0 && typeof mention.excerpt === 'string') { setLost(true); return; }
 				const root = bodyRef.current;
 				initialText.current ??= text;
 				if (userMoved.current || text !== initialText.current) return;
@@ -2181,10 +3390,13 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 					setLost(!el);
 					if (!el) return;
 					for (let node = el.parentElement; node && node !== root; node = node.parentElement) node.classList.remove('dr-callout-closed');
-					el.scrollIntoView?.({ block: 'center' });
+					if (returnScroll == null) {
+						drRevealFold(el);
+						el.scrollIntoView?.({ block: 'center' });
+					}
 				});
 				return () => { alive = false; for (const name of events) scroll.removeEventListener(name, stop); };
-			}, [mdReady, renderedState, embedHtml, mention, text]);
+			}, [mdReady, renderedState, embedHtml, mention, text, returnScroll]);
 
 
 
@@ -2274,7 +3486,7 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 								h(Btn, { title: t('panel.fontBigger'), onClick: () => setFontSize((s) => Math.min(40, s + 1)) }, 'A+'),
 								h(EditControls, { t, editing: true, dirty: editor.dirty, busy: editor.busy, onEnter: editor.enter, onExit: editor.exit, onSave: editor.save }),
 									insertAt ? h(InsertMenu, { at: insertAt, t, onPick: runInsert, onClose: closeInsert, path, onTemplate: runTemplate, onFlash: onStatus }) : null, // v1.0.95: the insert menu hangs under its button; v1.0.111: its template list needs the note's name
-																h(WikiAutocomplete, { key: 'wikiac', t })) // v1.0.102
+																h(WikiAutocomplete, { key: 'wikiac', t, path, draft: editor.draft })) // v1.0.102
 						: h(React.Fragment, null,
 							h(SearchControls, { t, query, setQuery, count, index, inputRef: searchBoxRef,
 								// v1.0.90: the reading-mode search box shares the ref — ⌘F focuses it, ⌘E knows it is ours
@@ -2287,14 +3499,25 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 							h(Btn, { title: t('panel.fontReset'), onClick: () => setFontSize(settings.fontSize) }, 'A'),
 							renderedState.plain && h('span', { className: 'dr-badge', title: t('panel.mdPlainMode') }, t('panel.mdPlainMode')),
 					!readOnly && h(EditControls, { t, editing: false, dirty: false, busy: false, onEnter: editor.enter, onExit: editor.exit, onSave: editor.save }))),
-				lost && !editor.editing && h('div', { className: 'dr-bl-info', role: 'status', 'data-bl-lost': '1' }, t('panel.blLost'),
-					h('button', { className: 'dr-bl-action', type: 'button', onClick: () => searchBoxRef.current?.focus() }, t('panel.search'))),
+				wikiAnchorIssue && !editor.editing && h('div', { className: 'dr-bl-info', role: 'status', 'data-dr-anchor-issue': wikiAnchorIssue.status },
+					t(drLinkIssue(wikiAnchorIssue.status)),
+					h('button', { className: 'dr-bl-action', type: 'button', onClick: () => {
+						setQuery(wikiAnchorIssue.fragment.split('#').at(-1));
+						searchBoxRef.current?.focus();
+					} }, t('panel.search'))),
+				lost && h('div', { className: 'dr-bl-info', role: 'status', 'data-bl-lost': '1' },
+					t(typeof mention?.excerpt === 'string' ? 'panel.targetChanged' : 'panel.blLost'),
+					h('button', { className: 'dr-bl-action', type: 'button', onClick: () => {
+						const needle = (mention?.label || mention?.excerpt || '').trim();
+						if (needle) (wwMode ? setWwQuery : editor.editing ? setEditorQuery : setQuery)(needle);
+						searchBoxRef.current?.focus();
+					} }, t('panel.search'))),
 				h('div', { className: 'dr-stage', style: { '--dr-line-height': clampLh(settings.lineHeight), '--dr-pad': `${drSidePad(settings.sideSpacing)}px` } }, // v1.0.121: the text's side spacing, a setting
 					sidebar,
 					editor.editing
 						? h('div', { className: 'dr-scroll' },
 							wwMode
-								? h(WysiwygPane, { moveBlocked: externalConflict || editor.composing || editor.conflict, showLines: settings.showLineNumbers === true, value: editor.draft, onChange: editor.setDraft, onSave: editor.save, busy: editor.busy, label: path, onComposition: editor.setComposing, getConflict: editor.getConflict, getDraftRevision: editor.getDraftRevision, dir, fontSize, listCfg: { bullets: settings.mdListBullets, ordered: settings.mdListOrdered }, apiRef: wwApiRef, onFlash: onStatus, t, baseRef: editor.baseRef, onOpen, readable: settings.readableWidth === false ? false : true })
+								? h(WysiwygPane, { fold, sectionPreview: sectionPreview?.revision === editor.getDraftRevision(outlineDraft) ? sectionPreview : null, showChoices: setWikiChoice, moveBlocked: externalConflict || editor.composing || editor.conflict, showLines: settings.showLineNumbers === true, value: editor.draft, onChange: editor.setDraft, onSave: editor.save, busy: editor.busy, label: path, onComposition: editor.setComposing, getConflict: editor.getConflict, getDraftRevision: editor.getDraftRevision, dir, fontSize, listCfg: { bullets: settings.mdListBullets, ordered: settings.mdListOrdered }, apiRef: wwApiRef, onFlash: onStatus, t, baseRef: editor.baseRef, onOpen, readable: settings.readableWidth === false ? false : true })
 								: h(EditorPane, { showLines: settings.showLineNumbers === true, wiki: true, value: editor.draft, onChange: editor.setDraft, onSave: editor.save, busy: editor.busy, label: path, onComposition: editor.setComposing, getConflict: editor.getConflict, getDraftRevision: editor.getDraftRevision, areaRef: editorSearch.areaRef, dir, onFlash: onStatus, t, baseRef: editor.baseRef, fontSize }))
 						: h('div', { className: 'dr-scroll', ref: scrollRef },
 							renderedState.plain
@@ -2308,6 +3531,7 @@ article.dr-ww .dr-ww-embed .dr-embed{margin:0}
 									dangerouslySetInnerHTML: { __html: (embedHtml?.for === text ? embedHtml.html : null) ?? renderedState.html }, // v1.0.104: the embed-filled html once it is in
 								}))),
 				h(SaveFontSize, { path, kind: 'markdown', fontSize }),
+				wikiChoice && h(WikiChoices, { request: wikiChoice, dismiss: () => setWikiChoice(null), t }),
 				h(LinkPreview, { key: 'preview', t, path, dir, onOpen })); // v1.0.107: the hover preview of linked notes
 		}
 		// persist font size with the scroll position
@@ -3938,7 +5162,212 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 		// v1.0.82: `relatedPath` — the open document, when it lies inside the notes library —
 	// adds the "related sessions" block at the bottom. Such a document gets this sidebar
 	// even when the view reports no outline: the block is what the column is for then.
+		function OutgoingLinks({ path, t, onLocate }) {
+			const [expanded, setExpanded] = useState(false);
+			const [refresh, setRefresh] = useState(0);
+			const [state, setState] = useState(null);
+			useEffect(() => {
+				if (!expanded) return;
+				const controller = new AbortController();
+				let attached = true;
+				const timeout = setTimeout(() => controller.abort(), 12000);
+				setState(null);
+				fetch(ROUTE + '/outgoing?' + new URLSearchParams({ path }), { signal: controller.signal }).then(async res => {
+					const data = await res.json();
+					if (!res.ok || data.path !== path || !Array.isArray(data.rows)) throw new Error();
+					if (attached) setState(data);
+				}).catch(() => {
+					if (attached) setState({ error: true });
+				}).finally(() => clearTimeout(timeout));
+				return () => {
+					attached = false;
+					controller.abort();
+					clearTimeout(timeout);
+				};
+			}, [expanded, path, refresh]);
+			const states = {
+				ok: 'outgoingOK', ambiguous: 'outgoingAmbiguous', missing: 'outgoingMissing', incomplete: 'outgoingIncomplete',
+			};
+			return h('div', { className: 'dr-outgoing', 'data-dr-outgoing': !expanded ? 'closed' : state?.error ? 'error' : state ? 'ready' : 'loading' },
+				h('div', { className: 'dr-bl-head' },
+					h('button', { type: 'button', className: 'dr-bl-action', 'aria-expanded': expanded, 'data-dr-outgoing-toggle': '1',
+						onClick: () => {
+							if (!expanded) setState(null);
+							setExpanded(!expanded);
+						} }, (expanded ? '▾ ' : '▸ ') + t('panel.outgoing')),
+					expanded && h('button', { type: 'button', className: 'dr-bl-action', disabled: !state,
+						'data-dr-outgoing-refresh': '1', onClick: () => setRefresh(n => n + 1) },
+						t(state?.error ? 'panel.retry' : 'panel.blRefresh'))),
+				expanded && !state && h('div', { role: 'status', className: 'dr-bl-info' }, t('panel.loading')),
+				expanded && state?.error && h('div', { role: 'status', className: 'dr-bl-info' }, t('panel.outgoingError')),
+				expanded && state?.rows?.length === 0 && h('div', { role: 'status', className: 'dr-bl-info' }, t('panel.outgoingEmpty')),
+				expanded && Array.isArray(state?.rows) && h('div', { className: 'dr-side-scroll' }, state.rows.map((row, i) =>
+					h('button', {
+						type: 'button', key: [row.line, row.column, i].join('-'), className: 'dr-bl-row', 'data-dr-outgoing-row': row.line,
+						'data-dr-outgoing-status': row.status, title: row.targetRel || row.raw, onClick: () => onLocate?.(row),
+					}, h('span', null, row.raw), h('span', { className: 'dr-bl-muted' }, 'L' + row.line + ' · ' + t('panel.' + (states[row.status] || 'outgoingIncomplete')))))),
+				expanded && state?.more && h('div', { className: 'dr-bl-info' }, t('panel.outgoingLimited')));
+		}
+
+		function useOutlineSectionMove(model, t) {
+			const controls = model?.sectionMove;
+			const [picked, setPicked] = useState(null);
+			const [landing, setLanding] = useState(null);
+			const drag = useRef(null);
+			const outline = useRef(null);
+			const active = picked?.controls === controls ? picked : null;
+			const clear = useCallback(() => {
+				drag.current = null;
+				setPicked(null);
+				setLanding(null);
+			}, []);
+			useEffect(() => { clear(); }, [controls, clear]);
+			const cancel = () => {
+				if (active && !active.isDrag) outline.current?.querySelector('[data-dr-section-grip="' + active.section.line + '"]')?.focus({ preventScroll: true });
+				clear();
+			};
+			useLayoutEffect(() => {
+				if (active && !active.isDrag) outline.current?.querySelector('[data-dr-section-step]:enabled')?.focus({ preventScroll: true });
+			}, [active]);
+			useEffect(() => {
+				if (!active) return undefined;
+				const dismiss = event => {
+					if (event.key !== 'Escape' || event.isComposing) return;
+					if (!drag.current && !event.target?.closest?.('[data-dr-section-outline]')) return;
+					event.preventDefault();
+					event.stopPropagation();
+					cancel();
+				};
+				window.addEventListener('keydown', dismiss, true);
+				return () => window.removeEventListener('keydown', dismiss, true);
+			}, [active, clear]);
+			const start = (item, isDrag) => {
+				const section = controls?.preview(item.id);
+				if (!section) return null;
+				const next = { section, controls, isDrag };
+				if (isDrag) drag.current = next;
+				setLanding(null);
+				setPicked(next);
+				return next;
+			};
+			useEffect(() => {
+				if (!active) return undefined;
+				active.controls.highlight(active.section);
+				return () => active.controls.highlight(null);
+			}, [active]);
+			const labels = (side, title) => t(side === 'before' ? 'panel.sectionBefore' : 'panel.sectionAfter').replace('{name}', title);
+			const destination = (item, side) => {
+				const end = side === 'after'
+					? model.items.findLast(row => row.line >= item.line && row.line <= item.endLine) ?? item
+					: item;
+				setLanding(previous => previous?.targetId === item.id && previous.side === side ? previous : {
+					targetId: item.id, side, indicatorId: end.id, label: labels(side, item.text),
+				});
+			};
+			const dropSide = (event) => {
+				const rect = event.currentTarget.getBoundingClientRect();
+				return event.clientY < rect.top + rect.height / 2 ? 'before' : 'after';
+			};
+			const rowProps = (item) => {
+				if (!controls) return {};
+				const allowDrop = event => {
+					const source = drag.current;
+					if (!source) return;
+					const side = dropSide(event);
+					if (source.controls !== controls || !controls.target(source.section.id, item.id, side)) {
+						setLanding(null);
+						if (event.dataTransfer) event.dataTransfer.dropEffect = 'none';
+						return;
+					}
+					event.preventDefault();
+					if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+					destination(item, side);
+				};
+				return {
+					'data-dr-section-row': item.line,
+					'data-dr-section-picked': active && item.line >= active.section.line && item.line <= active.section.endLine ? '1' : undefined,
+					'data-dr-section-landing': active && landing?.indicatorId === item.id ? landing.side : undefined,
+					onDragEnter: allowDrop, onDragOver: allowDrop,
+					onDragLeave: event => {
+						if (!event.relatedTarget?.nodeType || !event.currentTarget.contains(event.relatedTarget)) {
+							setLanding(previous => previous?.targetId === item.id ? null : previous);
+						}
+					},
+					onDrop: event => {
+						const source = drag.current;
+						if (!source) return;
+						event.preventDefault();
+						event.stopPropagation();
+						const side = dropSide(event);
+						clear();
+						if (source.controls === controls && controls.target(source.section.id, item.id, side)) {
+							controls.move(source.section.id, item.id, side);
+						}
+					},
+				};
+			};
+			const grip = item => {
+				if (!controls?.step(item.id, -1) && !controls?.step(item.id, 1)) return null;
+				const label = t('panel.sectionMove');
+				return h('button', {
+					type: 'button', className: 'dr-outline-copy dr-section-grip',
+					title: label, 'aria-label': label + ' · ' + item.text,
+					'aria-expanded': active?.section.id === item.id,
+					'data-dr-section-grip': item.line, draggable: true,
+					onClick: () => { if (active?.section.id === item.id) cancel(); else start(item, false); },
+					onDragStart: event => {
+						if (!event.dataTransfer || !start(item, true)) { event.preventDefault(); return; }
+						event.dataTransfer.effectAllowed = 'move';
+						event.dataTransfer.setData('application/x-dsh-outline-section', '1');
+					},
+					onDragEnd: clear,
+				}, '⠿');
+			};
+			const stepButton = (direction, sign) => {
+				const targetId = controls.step(active.section.id, direction);
+				const display = () => {
+					const item = model.items.find(row => row.id === targetId);
+					if (item) destination(item, direction < 0 ? 'before' : 'after');
+				};
+				const label = t(direction < 0 ? 'panel.sectionUp' : 'panel.sectionDown');
+				return h('button', {
+					type: 'button', title: label, 'aria-label': label,
+					className: 'dr-outline-copy', 'data-dr-section-step': direction,
+					disabled: !targetId,
+					onMouseEnter: display, onFocus: display,
+					onClick: () => {
+						const { section } = active;
+						clear();
+						controls.move(section.id, targetId, direction < 0 ? 'before' : 'after');
+					},
+				}, sign);
+			};
+			const preview = active && h('div', { className: 'dr-section-preview', 'data-dr-section-preview': '1' },
+				h('div', { className: 'dr-section-preview-head' },
+					h('strong', { title: active.section.text }, active.section.text),
+					h('span', { 'data-dr-section-range': '1' }, 'L' + active.section.line + '–' + active.section.endLine),
+					stepButton(-1, '↑'), stepButton(1, '↓'),
+					h('button', { type: 'button', className: 'dr-outline-copy', title: t('panel.cancel'),
+						'aria-label': t('panel.cancel'), onClick: cancel, 'data-dr-section-cancel': '1' }, '×')),
+				h('pre', { className: 'dr-section-sample', tabIndex: 0 }, active.section.markdown),
+				h('div', { className: 'dr-section-destination', 'aria-live': 'polite', 'data-dr-section-destination': '1' },
+					landing?.label ?? t('panel.sectionDropHint')));
+			return { grip, rowProps, preview, outline };
+		}
+
 	function ContentSidebar({ model, t, onCollapse, relatedPath = null, onOpenSession = null, onOpenFile = null, restore = null, onRestored = null }) {
+			const sectionMove = useOutlineSectionMove(model, t);
+			const [pageState, setPageState] = useState(null);
+			const outlineItems = model?.kind === 'outline' ? model.items : [];
+			const pageSize = 300;
+			const pages = Math.ceil(outlineItems.length / pageSize);
+			const page = pageState?.path === model?.document ? Math.min(pageState?.index ?? 0, Math.max(0, pages - 1)) : 0;
+			const visibleItems = outlineItems.slice(page * pageSize, (page + 1) * pageSize);
+			const changePage = index => {
+				if (index < 0 || index >= pages) return;
+				setPageState({ path: model.document, index });
+				if (sectionMove.outline.current) sectionMove.outline.current.scrollTop = 0;
+			};
 			const [width, setWidth] = useState(() => {
 				const saved = readJson(LS.tocWidth, 200);
 				return Number.isFinite(saved) ? clamp(saved, 160, 480) : 200;
@@ -3982,16 +5411,47 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 						style: { position: 'absolute', right: '2px', top: '50%', transform: 'translateY(-50%)', background: 'none', border: 'none', color: 'var(--dsw-alias-label-tertiary)', cursor: 'pointer', padding: '2px 8px', borderRadius: '4px', fontSize: '13px', lineHeight: 1, display: 'inline-flex', alignItems: 'center' },
 						title: t('panel.collapseSidebar'), onClick: onCollapse,
 					}, '‹')),
+				model?.fold && h(FoldControls, { fold: model.fold, t }),
+				pages > 1 && h('div', { className: 'dr-outline-pages' },
+					h('button', { type: 'button', className: 'dr-outline-copy', 'aria-label': t('panel.outlinePrev'),
+						disabled: !page, onClick: () => changePage(page - 1) }, '‹'),
+					h('select', { 'data-dr-outline-page': '1', 'aria-label': t('panel.outlineRange'), value: page,
+						onChange: e => changePage(Number(e.target.value)) },
+						Array.from({ length: pages }, (_, i) => h('option', { key: i, value: i },
+							String(i * pageSize + 1) + '–' + Math.min(outlineItems.length, (i + 1) * pageSize)))),
+					h('button', { type: 'button', className: 'dr-outline-copy', 'aria-label': t('panel.outlineNext'),
+						disabled: page + 1 === pages, onClick: () => changePage(page + 1) }, '›')),
 				model && (model.kind === 'outline'
-					? h('div', { style: { flex: '1 1 0', minHeight: 0, overflowY: 'auto', padding: '0 0 12px' } },
-						model.items.map((item, i) => h('button', {
-							key: `${item.id}-${i}`, title: item.text,
-							style: { display: 'block', width: '100%', textAlign: 'left', background: 'none', border: 'none', color: 'var(--dsw-alias-label-secondary)', cursor: 'pointer', padding: '3px 8px', fontSize: '12px', fontFamily: 'inherit', lineHeight: 1.6, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', borderRadius: '4px', paddingLeft: `${6 + (item.level - 1) * 10}px` },
-							onClick: () => (model.go
-								? model.go(item.id)
-								: document.getElementById(item.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })),
-						}, item.text || '(?)')))
-					: h(PageList, { model, t })),
+				? h('div', { ref: sectionMove.outline, 'data-dr-section-outline': '1', style: { flex: '1 1 auto', minHeight: 0, overflowY: 'auto', padding: '0 0 8px' } },
+					sectionMove.preview,
+					(model.describe ? visibleItems.map(model.describe) : visibleItems).map((item, i) => h('div', { key: item.id + '-' + i, className: 'dr-outline-row', ...sectionMove.rowProps(item) },
+						model.fold && drFoldButton(model.fold, model.fold.frame.byLine.get(item.line), t, 'outline'),
+						h('button', { type: 'button', title: item.text || '#'.repeat(item.level), className: 'dr-outline-target',
+							style: { paddingLeft: (6 + (item.level - 1) * 10) + 'px' },
+							onClick: () => (model.go ? model.go(item.id) : document.getElementById(item.id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })),
+						}, item.text || '#'.repeat(item.level)),
+						item.copyLink && h('button', { type: 'button', className: 'dr-outline-copy',
+							title: t(item.fragment ? 'panel.copyHeadingLink' : 'panel.wikiAnchorAmbiguous'),
+							'aria-label': t('panel.copyHeadingLink') + ' ' + item.text,
+							'data-dr-copy-heading': item.line ?? item.id, disabled: !item.fragment,
+							onClick: () => model.copyFragment?.(item.fragment),
+						}, Glyph.copy(12)),
+						sectionMove.grip(item))),
+					!!model.blocks?.length && h('details', { className: 'dr-block-links' },
+						h('summary', null, t('panel.blockLinks')),
+						model.blocks.map((block, i) => h('div', { className: 'dr-outline-row', key: block.markerLine + '-' + i },
+							h('button', { type: 'button', className: 'dr-outline-target', disabled: block.ambiguous,
+								title: t(block.ambiguous ? 'panel.wikiAnchorAmbiguous' : 'panel.blockLinks'),
+								onClick: () => model.goBlock?.(block.id) }, '^' + block.id),
+							h('button', { type: 'button', className: 'dr-outline-copy', 'data-dr-copy-block': block.id, disabled: block.ambiguous,
+								title: t(block.ambiguous ? 'panel.wikiAnchorAmbiguous' : 'panel.copyBlockLink'),
+								'aria-label': t('panel.copyBlockLink') + ' ' + block.id,
+								onClick: () => model.copyFragment?.('^' + block.id) }, Glyph.copy(12))))))
+				: h(PageList, { model, t })),
+				relatedPath && kindOf(relatedPath) === 'markdown' && h(OutgoingLinks, {
+					key: 'outgoing:' + relatedPath, path: relatedPath, t,
+					onLocate: row => onOpenFile?.(relatedPath, { hit: row, addSamePathHistory: true }),
+				}),
 				backlinks,
 				related);
 		}
@@ -4139,7 +5599,367 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 		 * drop on a folder moves into it, drop on a note reorders in front
 		 * of it (manual order file on the host). Folders nest at most 3
 		 * levels. */
-		const NotesSidebar = React.memo(function NotesSidebar({ t, onOpen, onFlash, version, settings, onBrowse, root, onCollapse }) {
+		// Library search is independent of the text search in an open document.
+		// Navigation keeps query parameters and a selection key, never result pages.
+		const findFold = s => s.normalize('NFC').toLowerCase();
+		const findBatch = 50;
+		const emptyFindFilters = { tag: '', status: '', dateFrom: '', dateTo: '' };
+		const findKey = r => r && JSON.stringify([r.path, r.line, r.lineHash, r.text]);
+
+		function matchingAlias(aliases, q) {
+			if (!q || !Array.isArray(aliases)) return null;
+			let best = null;
+			for (const label of aliases) {
+				if (typeof label !== 'string') continue;
+				const name = findFold(label);
+				const rank = name === q ? 1 : name.startsWith(q) ? 3 : name.includes(q) ? 5 : Infinity;
+				if (rank < (best?.rank ?? Infinity)) best = { label, rank };
+			}
+			return best;
+		}
+		function matchesFindFilters(note, { tag, status, dateFrom, dateTo }) {
+			if (tag && !note.tags?.includes(tag)) return false;
+			if (status && findFold(note.status ?? '') !== findFold(status)) return false;
+			if ((dateFrom || dateTo) && !note.date) return false;
+			return (!dateFrom || note.date >= dateFrom) && (!dateTo || note.date <= dateTo);
+		}
+		function findNotesByName(notes, query, dir, filters, filtered) {
+			const recent = new Map(readRecentSafe().map((e, i) => [e.path, i]));
+			const q = findFold(query);
+			const matches = [];
+			for (const note of notes) {
+				if (dir && !note.rel.startsWith(dir + '/')) continue;
+				if (filtered && !matchesFindFilters(note, filters)) continue;
+				const rank = recent.get(note.path) ?? Infinity;
+				if (!q && !filtered && !Number.isFinite(rank)) continue;
+				const name = findFold(note.name), rel = findFold(note.rel);
+				const alias = matchingAlias(note.aliases, q);
+				let score = 0;
+				if (q && name !== q && rel !== q) {
+					if (name.startsWith(q)) score = 2;
+					else if (name.includes(q)) score = 4;
+					else if (rel.includes(q)) score = 6;
+					else {
+						let next = 0;
+						for (const ch of q) {
+							const at = rel.indexOf(ch, next);
+							if (at < 0) { next = -1; break; }
+							next = at + ch.length;
+						}
+						score = next < 0 ? Infinity : 7;
+					}
+				}
+				const byAlias = alias && alias.rank < score;
+				if (!byAlias && !Number.isFinite(score)) continue;
+				matches.push({ note: byAlias ? { ...note, matchedAlias: alias.label } : note, rank, score: byAlias ? alias.rank : score });
+			}
+			return matches.sort((a, b) => a.score - b.score || a.rank - b.rank || a.note.rel.localeCompare(b.note.rel)).map(m => m.note);
+		}
+		function searchCoverage(data, t) {
+			const scope = data?.scope || {};
+			const reasons = ['noteLimit', 'entryLimit', 'depthLimit', 'unreadableDirs', 'unreadableFiles', 'tooLarge'].filter(k => scope[k]).map(k => t('panel.bl_' + k));
+			if (scope.timeLimit || scope.byteLimit) reasons.push(t('panel.findLimit'));
+			return reasons.join(' · ') || (data?.truncated ? t('panel.findPartial') : '');
+		}
+		function FindFields({ fields, filters, loading, t, onChange, onClear }) {
+			const select = (key, title, values, label = value => value) => {
+				const options = new Set(Array.isArray(values) ? values.filter(v => typeof v === 'string') : []);
+				if (filters[key]) options.add(filters[key]);
+				return h('label', null, t('panel.' + title),
+					h('select', { value: filters[key], 'data-dr-find-filter': key, disabled: !fields,
+						onChange: e => onChange(key, e.target.value) },
+					h('option', { value: '' }, t('panel.findAny')), [...options].map(v => h('option', { key: v, value: v }, label(v)))));
+			};
+			const date = (key, title) => h('label', null, t('panel.' + title),
+				h('input', { type: 'date', value: filters[key], 'data-dr-find-filter': key, disabled: !fields, onChange: e => onChange(key, e.target.value) }));
+			return h('div', { id: 'dr-find-fields', className: 'dr-find-fields' },
+				h('div', { className: 'dr-find-field-grid' },
+					select('tag', 'findTag', fields?.tags, v => '#' + v),
+					select('status', 'findStatus', fields?.statuses),
+					date('dateFrom', 'findDateFrom'), date('dateTo', 'findDateTo')),
+				!fields && h('small', null, t(loading ? 'panel.loading' : 'panel.findFieldsUnavailable')),
+				Object.values(filters).some(Boolean) && h('button', { type: 'button', className: 'dr-bl-action', 'data-dr-find-clear': '1', onClick: onClear }, t('panel.findClearFilters')));
+		}
+		function NoteFinder({ root, t, onOpen, api, onStart, version }) {
+			const input = useRef(null), list = useRef(null), previous = useRef(null);
+			const generation = useRef(0), opening = useRef(0), restoring = useRef(null), ime = useRef(false);
+			const [visible, setVisible] = useState(false);
+			const [refresh, setRefresh] = useState(0);
+			const [query, setQuery] = useState('');
+			const [mode, setMode] = useState('name');
+			const [dir, setDir] = useState('');
+			const [customDir, setCustomDir] = useState(null);
+			const [filters, setFilters] = useState(emptyFindFilters);
+			const [showFields, setShowFields] = useState(false);
+			const [wantFields, setWantFields] = useState(false);
+			const [taskState, setTaskState] = useState('open');
+			const [catalog, setCatalog] = useState(null);
+			const [extended, setExtended] = useState(null);
+			const [results, setResults] = useState(null);
+			const [selected, setSelected] = useState(null);
+			const [limit, setLimit] = useState(findBatch);
+			const [changed, setChanged] = useState(false);
+			const [openError, setOpenError] = useState(false);
+			const [composing, setComposing] = useState(false);
+			const q = query.trim();
+			const taskMode = mode === 'tasks';
+			const textMode = mode === 'body';
+			const remoteMode = taskMode || textMode;
+			const selectedFields = Object.values(filters).filter(Boolean).length;
+			const dateError = filters.dateFrom && filters.dateTo && filters.dateFrom > filters.dateTo;
+			const catalogNotes = useMemo(() => {
+				const notes = catalog?.notes ?? extended?.notes ?? [];
+				if (!extended?.notes) return notes;
+				const meta = new Map(extended.notes.map(note => [note.path, note]));
+				return notes.map(note => meta.get(note.path) ?? note);
+			}, [catalog, extended]);
+			const names = useMemo(() => remoteMode || dateError ? [] : findNotesByName(catalogNotes, q, dir, filters, selectedFields > 0),
+				[remoteMode, dateError, catalogNotes, q, dir, filters, selectedFields]);
+			const folders = useMemo(() => {
+				const all = new Set();
+				for (const n of catalogNotes) {
+					let i = n.rel.indexOf('/');
+					while (i > 0) { all.add(n.rel.slice(0, i)); i = n.rel.indexOf('/', i + 1); }
+				}
+				if (dir) all.add(dir);
+				return [...all].sort((a, b) => a.localeCompare(b));
+			}, [catalogNotes, dir]);
+			const data = remoteMode ? results : catalog?.notes ? catalog : extended?.notes ? extended : catalog;
+			const fields = extended?.fields;
+			const rows = remoteMode ? results?.rows || [] : names.slice(0, limit);
+			const index = selected == null ? 0 : Math.max(0, rows.findIndex(row => findKey(row) === selected));
+			const needsFields = selectedFields > 0 || (!remoteMode && !!q && !rows.length && !composing);
+			const loading = visible && (!data || data.loading || (!remoteMode && needsFields && !extended));
+			const more = remoteMode ? !!results?.nextCursor : names.length > limit;
+			const error = data?.error;
+			const partial = searchCoverage(data, t);
+			const fieldsPartial = !!extended?.fields?.partial && (showFields || needsFields || (!remoteMode && !!q));
+			const snapshot = (i = index) => visible ? { root, query, mode, dir, filters, showFields, taskState,
+				needsFields: !remoteMode && (selectedFields > 0 || !!rows[i]?.matchedAlias), limit, pages: results?.pages || 1,
+				id: findKey(rows[i]), top: list.current?.scrollTop || 0 } : null;
+			function reset() {
+				opening.current++;
+				restoring.current = null;
+				setSelected(null); setLimit(findBatch); setChanged(false); setOpenError(false); setResults(null);
+				if (list.current) list.current.scrollTop = 0;
+			}
+			function close(focus = false) {
+				if (!visible) return;
+				input.current?.blur();
+				reset(); setVisible(false); setQuery(''); setDir(''); setCustomDir(null); setMode('name');
+				setFilters(emptyFindFilters); setShowFields(false); setWantFields(false); setTaskState('open');
+				setCatalog(null); setExtended(null);
+				ime.current = false; setComposing(false);
+				if (focus && previous.current?.isConnected) previous.current.focus({ preventScroll: true });
+			}
+			function begin() {
+				if (visible || !root) return;
+				onStart(); setVisible(true);
+			}
+			function restore(saved) {
+				if (!saved || saved.root !== root) return;
+				reset(); setCatalog(null); setExtended(null); setCustomDir(null);
+				restoring.current = saved;
+				setQuery(saved.query); setMode(saved.mode); setDir(saved.dir); setLimit(saved.limit);
+				setFilters(saved.filters || emptyFindFilters); setShowFields(!!saved.showFields);
+				setWantFields(!!(saved.showFields || saved.needsFields)); setTaskState(saved.taskState || 'open');
+				setVisible(true); setRefresh(n => n + 1);
+			}
+			useLayoutEffect(() => {
+				api.current = { close, restore, snapshot };
+				return () => { api.current = null; };
+			});
+			const validNote = n => typeof n?.path === 'string' && insideRoot(n.path, root) && typeof n.name === 'string' &&
+				typeof n.rel === 'string' && !!n.rel && !n.rel.split('/').some(p => !p || p.startsWith('.')) && kindOf(n.path) === 'markdown';
+			useEffect(() => {
+				if (visible && (showFields || selectedFields || (!remoteMode && q && !composing))) setWantFields(true);
+			}, [visible, showFields, selectedFields, remoteMode, q, composing]);
+			useEffect(() => {
+				if (!visible) return;
+				const ctrl = new AbortController();
+				const timeout = setTimeout(() => ctrl.abort(), 20000);
+				let alive = true;
+				setCatalog(null);
+				fetch(ROUTE + '/note-list', { signal: ctrl.signal }).then(async r => {
+					const data = await r.json();
+					if (!r.ok || !Array.isArray(data.notes) || (data.root && data.root !== root)) throw new Error();
+					if (alive) setCatalog({ ...data, notes: data.notes.filter(validNote) });
+				}).catch(() => { if (alive) setCatalog({ error: 'findFailed' }); }).finally(() => clearTimeout(timeout));
+				return () => { alive = false; clearTimeout(timeout); ctrl.abort(); };
+			}, [visible, root, refresh, version]);
+			useEffect(() => {
+				if (!visible || !wantFields) return;
+				const ctrl = new AbortController();
+				const timeout = setTimeout(() => ctrl.abort(), 20000);
+				let alive = true;
+				setExtended(null);
+				fetch(ROUTE + '/note-list?fields=1', { signal: ctrl.signal }).then(async res => {
+					const data = await res.json();
+					if (!res.ok || !data.fields || !Array.isArray(data.notes) || (data.root && data.root !== root)) throw new Error();
+					if (alive) setExtended({ ...data, notes: data.notes.filter(validNote) });
+				}).catch(() => { if (alive) setExtended({ unavailable: true }); }).finally(() => clearTimeout(timeout));
+				return () => { alive = false; clearTimeout(timeout); ctrl.abort(); };
+			}, [visible, root, refresh, version, wantFields]);
+
+			const nextPage = useRef(null);
+			useEffect(() => {
+				const seq = ++generation.current;
+				if (!visible || !remoteMode || dateError || (textMode && (!q || q.length > 512 || composing))) return;
+				let active = null;
+				setResults(null);
+				const load = async (prior, pages) => {
+					if (active || generation.current !== seq) return;
+					const ctrl = active = new AbortController();
+					const deadline = setTimeout(() => ctrl.abort(), 20000);
+					setResults({ ...prior, loading: true });
+					try {
+						let result = prior;
+						do {
+							const params = new URLSearchParams({ dir });
+							if (taskMode) params.set('done', taskState);
+							else params.set('q', q);
+							for (const [key, value] of Object.entries(filters)) if (value) params.set(key, value);
+							if (result?.nextCursor) params.set('cursor', result.nextCursor);
+							const endpoint = taskMode ? '/note-tasks?' : '/note-search?';
+							const res = await fetch(ROUTE + endpoint + params, { signal: ctrl.signal });
+							if (generation.current !== seq) return;
+							if (res.status === 409) { setResults({ error: 'findExpired' }); return; }
+							const data = await res.json();
+							if (generation.current !== seq) return;
+							if (!res.ok || !Array.isArray(data.rows) || (data.root && data.root !== root) ||
+								data.rows.some(n => !validNote(n) || !Number.isInteger(n.line) || n.line < 1 || typeof n.text !== 'string'
+									|| (taskMode && (typeof n.checked !== 'boolean' || typeof n.label !== 'string')))) throw new Error();
+							result = { ...data, rows: [...(result?.rows || []), ...data.rows], pages: (result?.pages || 0) + 1 };
+						} while (result.nextCursor && result.pages < pages);
+						setResults(result);
+					} catch {
+						if (generation.current === seq) setResults({ error: 'findFailed' });
+					} finally { clearTimeout(deadline); active = null; }
+				};
+				nextPage.current = load;
+				const timer = setTimeout(() => load(null, restoring.current?.pages || 1), 180);
+				return () => { ++generation.current; clearTimeout(timer); active?.abort(); nextPage.current = null; };
+			}, [root, visible, mode, query, dir, filters, taskState, refresh, composing, version]);
+			useLayoutEffect(() => {
+				const saved = restoring.current;
+				if (!visible || !saved || loading || error || (saved.needsFields && !extended)) return;
+				restoring.current = null;
+				const i = rows.findIndex(r => findKey(r) === saved.id);
+				setSelected(findKey(rows[i]) ?? null); setChanged(!!saved.id && i < 0);
+				input.current?.focus({ preventScroll: true });
+				if (list.current) list.current.scrollTop = i < 0 ? 0 : saved.top;
+			}, [visible, data, extended, limit, loading, error]);
+			function select(i) {
+				setSelected(findKey(rows[i]));
+				list.current?.querySelectorAll('[data-dr-find-row]')[i]?.scrollIntoView?.({ block: 'nearest' });
+			}
+			function choose(i) {
+				if (!rows[i] || ime.current) return;
+				const item = rows[i];
+				const token = ++opening.current;
+				setSelected(findKey(item)); setOpenError(false);
+				onOpen(item.path, { search: snapshot(i), hit: remoteMode ? item : null, valid: () => token === opening.current })
+					.then(ok => { if (token === opening.current && !ok) setOpenError(true); });
+			}
+			function key(e) {
+				if (ime.current || e.nativeEvent?.isComposing || e.keyCode === 229) return;
+				if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(true); }
+				else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+					e.preventDefault();
+					if (rows.length) select(Math.max(0, Math.min(rows.length - 1, index + (e.key === 'ArrowDown' ? 1 : -1))));
+				} else if (e.key === 'Enter') { e.preventDefault(); choose(index); }
+			}
+			const hint = t('panel.' + (taskMode ? 'findTaskHint' : textMode ? 'findBodyHint' : 'findNameHint'));
+			const switchMode = m => {
+				if (m !== mode) { reset(); setMode(m); setCustomDir(null); }
+				input.current?.focus();
+			};
+			const changeFields = (field, value) => { reset(); setFilters(old => ({ ...old, [field]: value })); };
+			const reload = () => { reset(); setRefresh(n => n + 1); };
+			const taskLine = r => {
+				const state = t(r.checked ? 'panel.findTaskDone' : 'panel.findTaskOpen');
+				return h('span', { className: 'dr-find-task', style: { paddingInlineStart: Math.min(4, Math.max(0, Number(r.depth) || 0)) * 9 } },
+					r.parentLine && r.parentText && h('small', { className: 'dr-find-task-parent' }, t('panel.findTaskParent').replace('{n}', r.parentLine) + ' ' + r.parentText),
+					h('span', { className: 'dr-find-task-text' }, h('span', { 'aria-hidden': true }, r.checked ? '☑ ' : '☐ '), r.label),
+					h('small', null, 'L' + r.line + ' · ' + state));
+			};
+			const line = (r, i) => {
+				const snippet = String(r.snippet ?? r.text);
+				const pos = textMode ? snippet.toLowerCase().indexOf(q.toLowerCase()) : -1;
+				const label = pos < 0 ? snippet : [snippet.slice(0, pos), h('mark', { key: 'match' }, snippet.slice(pos, pos + q.length)), snippet.slice(pos + q.length)];
+				const head = !remoteMode || r.path !== rows[i - 1]?.path;
+				const location = r.rel + (remoteMode ? ' L' + r.line + ' ' + (taskMode ? r.label + ' · ' + t(r.checked ? 'panel.findTaskDone' : 'panel.findTaskOpen') : snippet)
+					: r.matchedAlias ? ' · ' + t('panel.findAlias') + ' ' + r.matchedAlias : '');
+				return h('button', { type: 'button', role: 'option', id: 'dr-find-' + i, key: findKey(r),
+					'data-dr-find-row': r.path, 'data-line': r.line, 'data-task-state': taskMode ? (r.checked ? 'done' : 'open') : undefined,
+					className: 'dr-find-row', title: r.rel, 'aria-selected': i === index, 'aria-label': location, onClick: () => choose(i) },
+					head && h('span', { className: 'dr-find-file' }, r.name),
+					head && h('small', null, r.rel),
+					r.matchedAlias && h('span', { className: 'dr-find-alias' }, t('panel.findAlias') + ' · ' + r.matchedAlias),
+					taskMode ? taskLine(r) : textMode && h('span', { className: 'dr-find-snippet' }, h('small', null, 'L' + r.line + ' '), label));
+			};
+			const note = dateError ? t('panel.findDateOrder') : textMode && !q ? hint : textMode && q.length > 512 ? t('panel.findLong')
+				: loading ? t('panel.loading') : error ? t('panel.' + error) : openError ? t('panel.findOpenError') : changed ? t('panel.findChanged')
+				: !rows.length && !more ? t('panel.' + (partial || fieldsPartial ? 'findLimitedEmpty' : !remoteMode && !q && !selectedFields ? 'findNoRecent' : 'findNone'))
+				: remoteMode ? t(taskMode ? 'panel.findTasksCount' : 'panel.findHits').replace('{n}', rows.length) + ' · ' + t('panel.findScanned').replace('{n}', data.scanned)
+				: q || selectedFields ? rows.length + ' / ' + names.length : t('panel.findRecent');
+			return h('div', { className: 'dr-find', 'data-active': visible, onKeyDown: e => {
+				if (e.key === 'Escape' && !ime.current && !e.nativeEvent?.isComposing && e.keyCode !== 229 && !e.defaultPrevented) { e.stopPropagation(); close(true); }
+			} },
+				h('div', { className: 'dr-find-box' }, Glyph.search(14),
+					h('input', { ref: input, type: 'text', role: 'combobox', autoComplete: 'off', spellCheck: false, 'data-dr-find': '1',
+						value: taskMode ? '' : query, readOnly: taskMode, 'aria-label': taskMode ? hint : t('panel.findNotes'),
+						'aria-expanded': visible, 'aria-controls': visible ? 'dr-find-list' : undefined,
+						'aria-activedescendant': visible && rows[index] ? 'dr-find-' + index : undefined,
+						placeholder: visible ? hint : t('panel.findNotes'), disabled: !root, onFocus: e => { if (!visible) previous.current = e.relatedTarget; begin(); },
+						onClick: begin, onChange: e => { begin(); reset(); setQuery(e.target.value); }, onKeyDown: key,
+						onCompositionStart: () => { ime.current = true; setComposing(true); },
+						onCompositionEnd: () => { ime.current = false; setComposing(false); } }),
+					visible && h('button', { type: 'button', className: 'dr-side-toggle', 'aria-label': t('panel.close'), onClick: () => close(true) }, '×')),
+				visible && h(React.Fragment, null,
+					h('div', { className: 'dr-find-tabs' }, [['name','findName'], ['body','findBody'], ['tasks','findTasks']].map(([m, label]) =>
+						h('button', { type: 'button', key: m, 'data-dr-find-mode': m, 'aria-pressed': mode === m, onClick: () => switchMode(m) }, t('panel.' + label)))),
+					h('div', { className: 'dr-find-controls' },
+						h('select', { 'aria-label': t('panel.findDir'), value: customDir == null ? dir : '/', 'data-dr-find-dir': '1', onChange: e => {
+							if (e.target.value === '/') { setCustomDir(dir); return; }
+							reset(); setCustomDir(null); setDir(e.target.value);
+						} }, h('option', { value: '' }, t('panel.findDir')), folders.map(f => h('option', { key: f, value: f }, f)),
+							h('option', { value: '/' }, t('panel.findCustomDir'))),
+						h('button', { type: 'button', className: 'dr-bl-action', 'data-dr-find-filters': '1',
+							'aria-controls': showFields ? 'dr-find-fields' : undefined, 'aria-expanded': showFields, onClick: () => setShowFields(v => !v) },
+							t('panel.findFilters') + (selectedFields ? ' (' + selectedFields + ')' : '')),
+						h('button', { type: 'button', className: 'dr-side-toggle', 'data-dr-find-refresh': '1', title: t('panel.findRefresh'),
+							'aria-label': t('panel.findRefresh'), onClick: reload }, '↻')),
+					customDir != null && h('form', { className: 'dr-find-box', onSubmit: e => {
+						e.preventDefault();
+						const text = customDir.trim();
+						const next = text === '.' ? '' : text.replace(/\/+$/u, '');
+						if (!ime.current) {
+							if (next !== dir) { reset(); setDir(next); }
+							setCustomDir(null);
+							input.current?.focus();
+						}
+					} }, h('input', { autoFocus: true, placeholder: t('panel.findCustomDir'), 'aria-label': t('panel.findCustomDir'),
+						value: customDir, onChange: e => setCustomDir(e.target.value), onKeyDown: e => {
+							if (e.nativeEvent?.isComposing || e.keyCode === 229) return;
+							if (e.key === 'Escape') { e.stopPropagation(); setCustomDir(null); input.current?.focus(); }
+						} }), h('button', { type: 'submit', className: 'dr-side-toggle', 'aria-label': t('panel.search') }, '↵')),
+					taskMode && h('select', { 'aria-label': t('panel.findTaskState'), 'data-dr-find-task-state': '1', value: taskState,
+						onChange: e => { reset(); setTaskState(e.target.value); } },
+						[['open','findTaskOpen'], ['done','findTaskDone'], ['all','findTaskAll']].map(([v, label]) => h('option', { key: v, value: v }, t('panel.' + label)))),
+					showFields && h(FindFields, { fields, filters, loading: !extended, t, onChange: changeFields,
+						onClear: () => { reset(); setFilters(emptyFindFilters); } }),
+					h('div', { className: 'dr-find-status', role: 'status' }, note, partial && h('div', null, partial),
+						fieldsPartial && h('div', null, t('panel.findFieldsPartial')),
+						extended?.unavailable && !showFields && !remoteMode && q && !rows.length && h('div', null, t('panel.findFieldsUnavailable'))),
+					error && h('button', { type: 'button', className: 'dr-btn', 'data-dr-find-retry': '1', onClick: reload }, t('panel.retry')),
+					h('div', { className: 'dr-side-scroll', id: 'dr-find-list', ref: list, role: 'listbox', 'aria-label': t(taskMode ? 'panel.findTasks' : 'panel.findNotes') },
+						rows.map(line),
+						more && h('button', { type: 'button', className: 'dr-bl-action', 'data-dr-find-more': '1', disabled: loading,
+							onClick: () => remoteMode ? nextPage.current?.(results, 1) : setLimit(n => n + findBatch) }, t('panel.findMore')))));
+		}
+
+		const NotesSidebar = React.memo(function NotesSidebar({ t, onOpen, onFlash, version, settings, onBrowse, root, onCollapse, finder, remap }) {
 			const [listings, setListings] = useState({}); // dir -> { status:'loading'|'ready'|'error', entries?, error? }
 			// expand/collapse state persists in localStorage (v1.0.35): the set
 			// stores absolute folder paths, filtered to the current notes root on
@@ -4213,6 +6033,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			};
 			const closeMenus = () => { setNoteMenu(false); setShowRecent(false); setFolderMenu(null); };
 			const beginCreate = (type, dir) => {
+				finder?.current?.close();
 				const target = dir ?? activeDir ?? root;
 				if (type === 'dir' && target && !canNest(target)) { onFlash?.(t('panel.notesLevelCap')); return; }
 				setNaming({ mode: 'create', dir: target, type });
@@ -4228,10 +6049,12 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			};
 			// a successful move/rename shifts every expanded + selected path prefix
 			const remapPaths = (from, to) => {
-				migratePathKeys(from, to); // v1.0.129: recent list, position and draft follow a move / rename in the tree
+				remap?.(from, to);
+				const migration = migratePathKeys(from, to); // v1.0.129: recent list, position and draft follow a move / rename in the tree
 				const shift = (pth) => (pth === from || pth.startsWith(`${from}/`) ? to + pth.slice(from.length) : pth);
 				setExpanded(new Set([...expandedRef.current].map(shift)));
 				setSelectedDir((cur) => (cur ? shift(cur) : cur));
+				return migration;
 			};
 			const submitNaming = async () => {
 				if (!naming || busy || !draft.trim()) return;
@@ -4247,7 +6070,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					const made = String(data.path ?? '');
 					setNaming(null);
 					setDraft('');
-					if (job.mode === 'rename') remapPaths(job.path, made);
+					const migration = job.mode === 'rename' ? remapPaths(job.path, made) : null;
 					if (job.mode === 'create' && job.type === 'dir') {
 						setExpanded(new Set([...expandedRef.current, made]));
 						setSelectedDir(made);
@@ -4258,7 +6081,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					} else {
 						setRefresh((k) => k + 1);
 					}
-					onFlash?.(`${job.mode === 'create' ? t('panel.created') : t('panel.renamed')}: ${made.slice(made.lastIndexOf('/') + 1)}` + (job.mode === 'rename' ? drWikiFlash(data.wiki, t) : '')); // v1.0.102: the links that followed the rename
+					onFlash?.(`${job.mode === 'create' ? t('panel.created') : t('panel.renamed')}: ${made.slice(made.lastIndexOf('/') + 1)}` + (job.mode === 'rename' ? drWikiFlash(data.wiki, t) : '') + historyWarning(data, t) + drMigrationNotice(migration, t)); // v1.0.102: the links that followed the rename
 				} catch (e) {
 					const reason = /unsupported file type/iu.test(String(e.message)) ? t('panel.errUnsupportedType') : e.message; // v1.0.112: the Host's one English message, and the right verb for a rename
 					setCreateErr(`${t(job.mode === 'create' ? 'panel.createFailed' : 'panel.renameFailed')}: ${reason}`);
@@ -4273,19 +6096,19 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					if (!res.ok) throw Object.assign(new Error(data.error || `${res.status}`), { status: res.status }); // v1.0.89: 409 = a same-named entry already sits in the destination
 					if (!data.unchanged) {
 						const made2 = String(data.path ?? srcPath);
-						remapPaths(srcPath, made2);
+						const migration = remapPaths(srcPath, made2);
 						setRefresh((k) => k + 1);
 						// immediate feedback: reload origin AND destination directly instead of
 						// relying on the refresh effect's timing (an expanded target folder must
 						// show the moved entry on the same visual beat as the drop)
 						load(parentOf(srcPath));
 						load(toDir);
-						onFlash?.(`${t('panel.moved')}: ${made2.slice(made2.lastIndexOf('/') + 1)}`);
+						onFlash?.(`${t('panel.moved')}: ${made2.slice(made2.lastIndexOf('/') + 1)}` + drWikiFlash(data.wiki, t) + historyWarning(data, t) + drMigrationNotice(migration, t));
 					}
 				} catch (e) {
 					// v1.0.89: a same-named note or folder already sits in the destination and the
 					// host moved nothing — say so by name, not with a bare "target exists"
-					if (e.status === 409) { onFlash?.(t('panel.moveDuplicate').replace('{name}', srcPath.slice(srcPath.lastIndexOf('/') + 1))); return; }
+					if (e.status === 409 && e.message === 'target exists') { onFlash?.(t('panel.moveDuplicate').replace('{name}', srcPath.slice(srcPath.lastIndexOf('/') + 1))); return; }
 					onFlash?.(`${t('panel.opFailed')}: ${e.message}`);
 				}
 			};
@@ -4377,7 +6200,8 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			};
 			const deleteEntry = async (entry) => {
 				const kind = trashKindOf(entry.path);
-				if (!window.confirm(kind === 'image' ? t('panel.deleteImageConfirm') : kind === 'file' ? t('panel.deleteFileConfirm') : t('panel.deleteConfirm'))) return;
+				const prompt = kind === 'image' ? t('panel.deleteImageConfirm') : kind === 'file' ? t('panel.deleteFileConfirm') : t('panel.deleteConfirm');
+				if (!window.confirm(prompt + (/\.txt$/iu.test(entry.path) ? '\n' + t('panel.txtDeleteWarning') : ''))) return;
 				try {
 					const res = await fetch(DELETE_URL, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path: entry.path }) });
 					const data = await res.json().catch(() => ({}));
@@ -4388,7 +6212,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					// orphan cleanup (v1.0.35): the host reports how many unreferenced
 					// assets left the tree along with the deleted note
 					const cleaned = Number(data.cleaned ?? 0);
-					onFlash?.(cleaned > 0 ? `${t('panel.deleted')} · ${t('panel.imgCleaned').replace('{n}', String(cleaned))}` : t('panel.deleted'));
+					onFlash?.((cleaned > 0 ? `${t('panel.deleted')} · ${t('panel.imgCleaned').replace('{n}', String(cleaned))}` : t('panel.deleted')) + historyWarning(data, t));
 				} catch (e) {
 					onFlash?.(`${t('panel.opFailed')}: ${deleteReason(e.message)}`);
 				}
@@ -4398,6 +6222,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			 * delete. Local state under the folder (expanded/listings/selection/
 			 * recents/pos/draft) is pruned alongside. */
 			const deleteFolder = async (m) => {
+				let warning = '';
 				const under = (p) => p === m.path || p.startsWith(`${m.path}/`);
 				try {
 					const res = await fetch(DELETE_URL, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path: m.path }) });
@@ -4412,6 +6237,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 						const res2 = await fetch(DELETE_URL, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path: m.path, confirm: true }) });
 						const data2 = await res2.json().catch(() => ({}));
 						if (!res2.ok) throw new Error(data2.error || `${res2.status}`);
+						warning = historyWarning(data2, t);
 					}
 					try {
 						localStorage.setItem(LS.recent, JSON.stringify(readRecentSafe().filter((e) => !under(e.path))));
@@ -4430,7 +6256,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					if (selPath && under(selPath)) setSelPath(null);
 					if (selectedDir && under(selectedDir)) setSelectedDir(null);
 					setRefresh((k) => k + 1);
-					onFlash?.(t('panel.deleted'));
+					onFlash?.(t('panel.deleted') + warning);
 				} catch (e) {
 					onFlash?.(`${t('panel.opFailed')}: ${e.message}`);
 				}
@@ -4466,9 +6292,11 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				const paths = [...multiRef.current];
 				if (!paths.length) return;
 				let ask = t('panel.deleteManyConfirm').replace('{n}', String(paths.length));
+				if (paths.some(p => /\.txt$/iu.test(p))) ask += '\n' + t('panel.txtDeleteWarning');
 				if (paths.some((p) => trashKindOf(p) !== null)) ask += ` ${t('panel.deleteManyTrashNote')}`; // v2.0.1: images and other non-note files are in the selection — one more sentence says where they go
 				if (!window.confirm(ask)) return;
 				let ok = 0;
+				let warning = '';
 				let trashed = 0; // v2.0.1: how many of them the Host moved to the OS Trash
 				const failed = [];
 				for (const path of paths) {
@@ -4480,6 +6308,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 						if (!res.ok) throw new Error(data.error || `${res.status}`);
 						ok += 1;
 						if (data.trashed === true) trashed += 1;
+						warning ||= historyWarning(data, t);
 						const under = (p) => p === path || p.startsWith(`${path}/`);
 						try { localStorage.setItem(LS.recent, JSON.stringify(readRecentSafe().filter((e) => !under(e.path)))); removePos(path); removeDraft(path); } catch { /* storage off */ }
 						setExpanded(new Set([...expandedRef.current].filter((p) => !under(p))));
@@ -4490,7 +6319,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				}
 				setMulti(new Set());
 				setRefresh((k) => k + 1);
-				onFlash?.(failed.length ? `${t('panel.opFailed')}: ${failed.join('; ')}` : t('panel.deletedMany').replace('{n}', String(ok)) + (trashed > 0 ? ` · ${t('panel.trashedMany').replace('{n}', String(trashed))}` : ''));
+				onFlash?.(failed.length ? `${t('panel.opFailed')}: ${failed.join('; ')}` : t('panel.deletedMany').replace('{n}', String(ok)) + (trashed > 0 ? ` · ${t('panel.trashedMany').replace('{n}', String(trashed))}` : '') + warning);
 			};
 			// outside click closes the header popovers and the folder context menu
 			useEffect(() => {
@@ -4623,7 +6452,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					onDragLeave: () => { if (dropOn?.path === entry.path) setDropOn(null); clearTimeout(hoverExpandRef.current); },
 					onDrop: (ev) => rowDrop(entry, ev),
 				},
-					h('span', { style: { width: '14px', flex: 'none', display: 'inline-flex', justifyContent: 'center', color: 'var(--dsw-alias-label-tertiary)' } }, h(Glyph.chev, null)),
+					h('span', { style: { width: '14px', flex: 'none', display: 'inline-flex', justifyContent: 'center', color: 'var(--dsw-alias-label-tertiary)' } }, Glyph.chev(9)),
 					Glyph.dir(14),
 					h('span', null, entry.name),
 					h('span', { className: 'dr-row-actions' },
@@ -4660,6 +6489,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 						iconBtn(t('panel.newNote'), Glyph.filePlus, () => setNoteMenu((v) => !v), noteMenu),
 						iconBtn(t('panel.browse'), Glyph.folderLine, () => { closeMenus(); onBrowse?.(); }),
 						iconBtn(t('panel.recent'), Glyph.clock, () => { setShowRecent((v) => !v); setNoteMenu(false); }, showRecent))),
+				finder && !naming && h(NoteFinder, { t, root, onOpen, api: finder, version, onStart: closeMenus }),
 				createErr && h('div', { style: { padding: '4px 10px', fontSize: '11.5px', color: '#e5484d', flex: 'none', wordBreak: 'break-all' } }, `⚠ ${createErr}`),
 				noteMenu && h('div', { 'data-notes-popover': '1', style: { ...popStyle, right: '8px' } },
 					h('button', { className: 'dr-row', onClick: () => beginCreate('md', activeDir ?? root) }, kindGlyph('markdown', 14), h('span', null, t('panel.createMd'))),
@@ -4858,9 +6688,23 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 							return;
 						}
 						if (e.key.toLowerCase() === 'e' && (e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && el.selectionStart !== el.selectionEnd) e.preventDefault(); // ⌘E with a selection belongs to the editor; inside code it is nobody's
-						const cmd = drCommandKey(e, drInFence(el.value, el.selectionStart), el.selectionStart !== el.selectionEnd);
+						const selected = el.selectionStart !== el.selectionEnd;
+						// In a mixed selection the task planner decides line by line,
+						// including when the selection itself starts inside a fence.
+						const cmd = selected && drCommandKey(e, false, true) === 'task' ? 'task'
+							: drCommandKey(e, drInFence(el.value, el.selectionStart), selected);
 						if (!cmd) return;
+						if (wiki && cmd === 'duplicate-line' && drHasBlockMarker(el.value)) {
+							const { i, j } = drSelLines(el.value, el.selectionStart, el.selectionEnd);
+							if (drNoteAnchors(el.value).blocks.some(b => b.markerLine > i && b.markerLine <= j + 1)) {
+								e.preventDefault(); onFlash?.(t('panel.blockDuplicate')); return;
+							}
+						}
 						const plan = drRunTextCommand(cmd, el.value, el.selectionStart, el.selectionEnd, Number(e.key));
+						if (wiki && plan && (cmd === 'move-up' || cmd === 'move-down') && drHasBlockMarker(el.value)
+							&& !drSameBlockTargets(el.value, plan.text)) {
+							e.preventDefault(); onFlash?.(t('panel.moveWhole')); return;
+						}
 						if (!plan) return;
 						e.preventDefault();
 						drCommitArea(el, drPlanValue(el.value, plan), plan.selStart, plan.selEnd, (v) => changeRef.current?.(v));
@@ -4877,6 +6721,9 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 						// v1.0.90: a URL pasted over a selection turns the selection into a link (Obsidian 1.11)
 						const pasted = files.length === 0 ? (e.clipboardData?.getData?.('text/plain') ?? '').trim() : ''; // not `el`: the image branch below declares that name
 						const taUrl = e.currentTarget;
+						if (wiki && !files.length && drAnchorCollision(taUrl.value, taUrl.selectionStart, taUrl.selectionEnd, e.clipboardData?.getData?.('text/plain'))) {
+							e.preventDefault(); onFlash?.(t('panel.blockDuplicate')); return;
+						}
 						if (pasted && DR_URL_RE.test(pasted) && taUrl.selectionStart !== taUrl.selectionEnd && !drInFence(taUrl.value, taUrl.selectionStart)) { // never inside code
 							e.preventDefault();
 							const plan = drLinkPlan(taUrl.value, taUrl.selectionStart, taUrl.selectionEnd, pasted);
@@ -4948,7 +6795,6 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				else { positionsRef.current = []; needleRef.current = ''; indexRef.current = -1; }
 				if (count !== positionsRef.current.length || index !== indexRef.current) { setCount(positionsRef.current.length); setIndex(indexRef.current); }
 			}
-			const measureTop = (el, at) => measureTextareaTop(el, text, at);
 			const focusMatch = (i) => {
 				const el = areaRef.current;
 				const positions = positionsRef.current;
@@ -4957,16 +6803,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				const normalized = ((i % total) + total) % total;
 				const at = positions[normalized];
 				const len = needleRef.current.length;
-				el.focus();
-				el.setSelectionRange(at, at + len);
-				const measured = measureTop(el, at);
-				if (measured !== null) el.scrollTop = Math.max(0, Math.round(measured - el.clientHeight / 2));
-				else {
-					const line = (text.slice(0, at).match(/\n/g) ?? []).length;
-					const style = getComputedStyle(el);
-					const lineH = parseFloat(style.lineHeight) || 22;
-					el.scrollTop = Math.max(0, Math.round(line * lineH - el.clientHeight / 2));
-				}
+				focusSourceRange(el, text, at, len);
 				indexRef.current = normalized;
 				setIndex(normalized);
 			};
@@ -5945,22 +7782,64 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 		 * Host (`/resolve`: beside the referring note, then in the notes library by path, then by name) and hands
 		 * a `[[Note#Heading]]` heading to the view through `drPendingAnchor`. Answers true once handled. */
 		let drPendingAnchor = null; // { path, id }
-		async function drOpenWiki(el, dir, onOpen, flash, t, local, stillCurrent = null) {
+		// Each panel owns the intent of its most recent click. A slow resolver
+		// cannot open a different note after a second click or a manual open.
+		const wikiIntents = new WeakMap();
+		function WikiChoices({ request, dismiss, t }) {
+			const ref = useRef(null);
+			useEffect(() => {
+				const old = document.activeElement;
+				const el = ref.current;
+				el.querySelector('button')?.focus();
+				const key = e => {
+					if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); dismiss(); }
+					if (e.key === 'Tab') {
+						const buttons = Array.from(el.querySelectorAll('button'));
+						const index = buttons.indexOf(document.activeElement);
+						e.preventDefault();
+						buttons[(index + (e.shiftKey ? -1 : 1) + buttons.length) % buttons.length]?.focus();
+					}
+				};
+				window.addEventListener('keydown', key, true);
+				return () => {
+					window.removeEventListener('keydown', key, true);
+					if (old?.isConnected) old.focus?.({ preventScroll: true });
+				};
+			}, [request]);
+			return h('div', { className: 'dr-overlay', 'data-doc-reader-overlay': '1', onMouseDown: e => { if (e.target === e.currentTarget) dismiss(); } },
+				h('div', { ref, role: 'dialog', 'aria-modal': true, 'aria-label': t('panel.wikiAmbiguous'), 'data-dr-wiki-choices': '1', className: 'dr-wiki-choices' },
+					h('strong', null, t('panel.wikiAmbiguous')),
+					h('div', { className: 'dr-side-scroll' }, request.choices.map(c => h('button', { type: 'button', key: c.path,
+						'data-dr-wiki-choice': c.path, onClick: () => { dismiss(); request.choose(c.path); } }, c.rel))),
+					h('button', { className: 'dr-btn', type: 'button', onClick: dismiss }, t('panel.cancel'))));
+		}
+		async function drOpenWiki(el, dir, onOpen, flash, t, local, stillCurrent, showChoices) {
 			const target = (el?.getAttribute?.('data-dr-wiki-target') || '').trim();
 			const heading = (el?.getAttribute?.('data-dr-wiki-heading') || '').trim();
-			if (!target) { local?.(heading); return true; } // the same document
+			if (!onOpen) return false;
+			const intent = {};
+			wikiIntents.set(onOpen, intent);
+			const live = () => wikiIntents.get(onOpen) === intent && (!stillCurrent || stillCurrent());
+			if (!target) { local?.(heading); return true; }
 			try {
 				const res = await fetch(`${ROUTE}/resolve?${new URLSearchParams({ target, from: dir || '' })}`);
 				const data = await res.json().catch(() => ({}));
-				if (!res.ok || typeof data?.path !== 'string') { flash?.(t('panel.wikiNotFound').replace('{name}', target)); return true; }
-				if (stillCurrent && !stillCurrent()) return true; // v1.0.104: the user moved on to another document while this resolved — the late answer must not replace it
-					onOpen?.(data.path, { anchor: heading ? slugify(heading, new Map()) : '' });
-				return true;
+				if (!live()) return true;
+				const choose = path => { if (live()) onOpen(path, heading ? { anchor: heading } : {}); };
+				if (data.status === 'incomplete') {
+					flash?.(t('panel.wikiIncomplete'));
+				} else if (data.status === 'ambiguous' || data.ambiguous) {
+					const choices = Array.isArray(data.choices) ? data.choices.filter(c => typeof c?.path === 'string' && c.path && typeof c.rel === 'string' && c.rel) : [];
+					if (choices.length && showChoices) showChoices({ choices, choose });
+					else flash?.(t('panel.wikiAmbiguous'));
+				} else if (res.ok && typeof data.path === 'string' && data.path) choose(data.path);
+				else flash?.(res.status === 404 ? t('panel.wikiNotFound').replace('{name}', target) : t('panel.backlinksUnavailable'));
 			} catch (e) {
-				flash?.(`${t('panel.error')}: ${e.message}`);
-				return true;
+				if (live()) flash?.(`${t('panel.error')}: ${e.message}`);
 			}
+			return true;
 		}
+
 		/** v1.0.95: clipboard HTML → Markdown without a dependency (web pages, Word, WPS, AI chats). The tree
 		 * is read through DOMParser — nothing executes. Kept: headings, emphasis, inline and fenced code,
 		 * links, images (http(s) and relative only), nested lists, quotes, rules, pipe tables, line breaks;
@@ -6088,34 +7967,63 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 		}
 		// ---------- `[[` autocomplete (v1.0.102, Obsidian): notes list, trigger, caret position, the popup ----
 			const WIKI_NOTES_URL = `${ROUTE}/wiki-notes`;
-			const wikiNotes = { root: undefined, at: 0, list: null, promise: null }; // one list per library, five minutes
+			const wikiNotes = { names: null, fields: null };
+			function invalidateWikiNoteLists(fieldsOnly = false) {
+				if (!fieldsOnly) { wikiNotes.names?.controller?.abort(); wikiNotes.names = null; }
+				wikiNotes.fields?.controller?.abort();
+				wikiNotes.fields = null;
+			}
 			const drWikiAc = { current: null }; // the popup's API, filled while it is mounted
 			if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-				window.addEventListener('dsh-doc-reader:fs-change', () => { wikiNotes.at = 0; embedCache.clear(); }); // a note was added, renamed or removed (v1.0.104: the embed answers with it)
+				window.addEventListener('dsh-doc-reader:fs-change', () => { invalidateWikiNoteLists(); embedCache.clear(); }); // a note was added, renamed or removed (v1.0.104: the embed answers with it)
 			}
 			/** v1.0.104: the status text after a rename or a move — "n links updated", and how many could not be. */
 			function drWikiFlash(wiki, t) {
 				if (!wiki || typeof wiki !== 'object') return '';
 				const out = [];
 				if (wiki.links > 0) out.push(t('panel.wikiLinksUpdated').replace('{n}', String(wiki.links)));
-				const missed = (Array.isArray(wiki.failed) ? wiki.failed.length : 0) + (Number(wiki.skipped?.untypable) || 0);
+				const missed = (Array.isArray(wiki.failed) ? wiki.failed.length : 0)
+					+ ['untypable', 'ambiguous', 'incomplete'].reduce((n, k) => n + (Number(wiki.skipped?.[k]) || 0), 0);
 				if (missed > 0) out.push(t('panel.wikiLinksMissed').replace('{n}', String(missed)));
 				return out.length ? ` · ${out.join(' · ')}` : '';
 			}
-			/** Every markdown note of the library as { path, name, rel } (the Host walks it and caches by mtime). */
-			function wikiNotesLoad() {
+			/** Keep name suggestions independent of the optional metadata query. */
+			function wikiNotesLoad(fields = false) {
 				const root = readJson(LS.notesRoot, null);
+				if (typeof root !== 'string' || !root) return Promise.resolve(null);
+				const scope = fields ? 'fields' : 'names';
+				const cached = wikiNotes[scope];
 				const now = Date.now();
-				if (typeof root !== 'string' || !root) return Promise.resolve([]); // no library: nothing to offer
-				if (wikiNotes.root === root && wikiNotes.list && now - wikiNotes.at < 5 * 60 * 1000) return Promise.resolve(wikiNotes.list);
-				if (wikiNotes.root === root && wikiNotes.promise) return wikiNotes.promise;
-				wikiNotes.root = root;
-				wikiNotes.promise = fetch(WIKI_NOTES_URL)
-					.then(async (res) => { const data = await res.json().catch(() => ({})); if (!res.ok) throw new Error(data.error || `${res.status}`); return Array.isArray(data?.notes) ? data.notes.filter((n) => n && typeof n.path === 'string' && typeof n.name === 'string' && typeof n.rel === 'string') : []; })
-					.then((list) => { if (wikiNotes.root === root) { wikiNotes.list = list; wikiNotes.at = Date.now(); } return list; })
-					.catch(() => []) // an unavailable index is no reason to disturb the writer
-					.finally(() => { wikiNotes.promise = null; });
-				return wikiNotes.promise;
+				if (cached?.root === root && cached.list && now < cached.expires) return Promise.resolve(cached.list);
+				if (cached?.root === root && cached.promise) return cached.promise;
+				cached?.controller?.abort();
+				const controller = new AbortController();
+				const timer = setTimeout(() => controller.abort(), 20000);
+				const record = wikiNotes[scope] = { root, controller };
+				record.promise = fetch(WIKI_NOTES_URL + (fields ? '?fields=1' : ''), { signal: controller.signal })
+					.then(async res => {
+						const data = await res.json();
+						if (!res.ok || !Array.isArray(data.notes) || (fields && !data.fields)
+							|| (data.root && data.root !== root) || readJson(LS.notesRoot, null) !== root
+							|| wikiNotes[scope] !== record || controller.signal.aborted) return null;
+						const list = data.notes.filter(n => n && insideRoot(n.path, root) && typeof n.name === 'string' && typeof n.rel === 'string');
+						// Different Markdown extensions may share one stem in one folder.
+						const seen = new Set(), duplicate = new Set();
+						for (const n of list) {
+							const key = findFold(n.rel);
+							if (seen.has(key)) duplicate.add(key);
+							seen.add(key);
+						}
+						record.list = list.map(n => {
+							const ext = /\.(?:md|markdown)$/iu.exec(n.path)?.[0] ?? '';
+							return duplicate.has(findFold(n.rel)) ? { ...n, rel: n.rel + ext, name: n.name + ext } : n;
+						});
+						record.expires = Date.now() + (fields ? 2000 : 5 * 60 * 1000);
+						return record.list;
+					})
+					.catch(() => null)
+					.finally(() => { clearTimeout(timer); record.promise = null; record.controller = null; });
+				return record.promise;
 			}
 			/** The `[[` the caret sits in — { from, caret, typed, query, embed } — or null: no opener on the line,
 			 * already closed or given a heading / alias, or inside inline code. */
@@ -6126,10 +8034,17 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				const at = line.lastIndexOf('[[');
 				if (at < 0) return null;
 				const typed = line.slice(at + 2);
-				if (/[\]\n|#]/u.test(typed)) return null;
+				if (/[\]\n|]/u.test(typed)) return null;
 				const ticks = (line.slice(0, at).match(/`+/gu) ?? []).join('').length;
 				if (ticks % 2 === 1) return null; // inside inline code
-				return { from: lineStart + at, caret, typed, query: typed.trim(), embed: at > 0 && line.charAt(at - 1) === '!' };
+				const split = typed.indexOf('#');
+				const suffix = text.slice(caret, caret + 2) === ']]' ? ']]' : '';
+				return {
+					from: lineStart + at, caret, end: caret + suffix.length, suffix, typed,
+					query: (split < 0 ? typed : typed.slice(split + 1)).trim(),
+					target: split < 0 ? null : typed.slice(0, split).trim(),
+					embed: at > 0 && line.charAt(at - 1) === '!',
+				};
 			}
 			/** Where the caret is on screen: a hidden mirror of the textarea lays the text out to the caret. */
 			function drCaretPoint(el) {
@@ -6194,24 +8109,6 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			const stripFrontMatter = (markdown) => String(markdown ?? '').replace(/^\uFEFF?---[^\n]*\r?\n[\s\S]*?\r?\n---[^\n]*(\r?\n|$)/u, '');
 			/** The section under a heading of `markdown`: from the heading to the next one of the same or a
 			 * higher level. The heading is matched by its text or its slug, as a jump would. */
-			function drSectionOf(markdown, heading) {
-				const lines = String(markdown ?? '').split('\n');
-				const want = String(heading ?? '').trim().toLowerCase();
-				let at = -1;
-				let level = 0;
-				for (let k = 0; k < lines.length; k += 1) {
-					const m = /^(#{1,6})[ \t]+(.+?)\r?$/u.exec(lines[k].replace(/[ \t]*#+[ \t]*$/u, (s) => (/\s/u.test(s) ? '' : s)));
-					if (!m) continue;
-					if (m[2].trim().toLowerCase() === want || slugify(m[2].trim(), new Map()) === slugify(heading, new Map())) { at = k; level = m[1].length; break; }
-				}
-				if (at < 0) return null;
-				let end = lines.length;
-				for (let k = at + 1; k < lines.length; k += 1) {
-					const m = /^(#{1,6})[ \t]+/u.exec(lines[k]);
-					if (m && m[1].length <= level) { end = k; break; }
-				}
-				return lines.slice(at + 1, end).join('\n').replace(/^\n+|\n+$/gu, '');
-			}
 			/** The text with every embed whose part is known put in place, rendered. Parts still unknown stay the
 			 * references they are (a chip that opens the target). Pure: `parts` grows as the requests answer.
 			 * The marker carries a random nonce: a document that literally contains "@@DREMBED0@@" is not
@@ -6269,8 +8166,9 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				let notePath = '';
 				let noteDir = '';
 				if (!target) {
-					markdown = heading ? drSectionOf(hostMarkdown, heading) : null;
-					if (markdown === null) return null;
+					const match = drNoteAnchorMatch(drNoteAnchors(hostMarkdown), heading);
+					markdown = drNoteAnchorExcerpt(hostMarkdown, match);
+					if (markdown === null) return opts.maxChars ? { reason: drLinkIssue(match.status) } : null;
 					notePath = fromPath ?? '';
 					noteDir = notePath.slice(0, notePath.lastIndexOf('/')) || '/';
 				} else {
@@ -6279,6 +8177,12 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					if (cached && Date.now() - cached.at < DR_EMBED_CACHE_MS) return cached.part;
 					const res = await drEmbedFetch(EMBED_URL(target, heading, fromPath), signal); // v1.0.104: bounded concurrency + a deadline
 					const data = await res.json().catch(() => ({}));
+					if (data?.status === 'anchorAmbiguous' || data?.status === 'anchorMissing') {
+						return opts.maxChars ? { reason: drLinkIssue(data.status === 'anchorAmbiguous' ? 'ambiguous' : 'missing') } : null;
+					}
+					if (data?.ambiguous || data?.status === 'ambiguous' || data?.status === 'incomplete') {
+						return opts.maxChars ? { reason: data.status === 'incomplete' ? 'panel.wikiIncomplete' : 'panel.wikiAmbiguous' } : null;
+					}
 					if (!res.ok) return null;
 					const file = String(data.path ?? '');
 					const name = file.slice(file.lastIndexOf('/') + 1);
@@ -6310,7 +8214,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				const seq = (drEmbedPart.seq = (drEmbedPart.seq ?? 0) + 1);
 				const body = inner.html.replace(/\sid="([^"]*)"/gu, (_m0, id) => ` id="dr-embed-${seq}-${id}"`).replace(/href="#([^"]*)"/gu, (_m0, id) => ` href="#dr-embed-${seq}-${id}"`); // its headings get ids of their own
 				const title = notePath ? notePath.slice(notePath.lastIndexOf('/') + 1).replace(/\.(md|markdown)$/iu, '') : '';
-				return { html: `<div class="dr-embed"><a class="dr-embed-title" href="#" data-dr-open-path="${escapeHtmlText(notePath)}">${escapeHtmlText(title)}${heading ? ` › ${escapeHtmlText(heading)}` : ''}</a><div class="dr-embed-body">${body}</div></div>`, truncated };
+				return { html: `<div class="dr-embed"><a class="dr-embed-title" href="#" data-dr-open-path="${escapeHtmlText(notePath)}"${heading ? ` data-dr-open-anchor="${escapeHtmlText(heading)}"` : ''}>${escapeHtmlText(title)}${heading ? ` › ${escapeHtmlText(heading)}` : ''}</a><div class="dr-embed-body">${body}</div></div>`, truncated };
 			}
 				// ---------- hover preview (v1.0.107, Obsidian's page preview): resting on a link shows the note ----------
 		const drPreview = { current: null }; // the preview's API, filled while a Markdown document is shown
@@ -6326,7 +8230,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			}
 			const anchor = el.closest?.('a[href]');
 			const href = anchor?.getAttribute('href') || '';
-			if (!href || docUrlKind(href) !== 'relative' || !dir) return null;
+			if (!href || readerHasSourceLink(href) || docUrlKind(href) !== 'relative' || !dir) return null;
 			const resolved = joinDir(dir, href);
 			return resolved && kindOf(resolved) === 'markdown' ? { kind: 'file', path: resolved } : null;
 		}
@@ -6374,7 +8278,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 						if (what.kind === 'wiki') {
 							const part = await drEmbedPart(md, what.target, what.heading, path, hostText, 0, new Set([path]), { dir, outline: [], occurrences: new Map(), doc: true }, signal, { maxChars: DR_PREVIEW_MAX_CHARS });
 							if (my !== seq) return;
-							html = part?.html ? part.html + (part.truncated ? status('panel.previewTruncated') : '') : status('panel.previewMissing');
+							html = part?.html ? part.html + (part.truncated ? status('panel.previewTruncated') : '') : status(part?.reason || 'panel.previewMissing');
 						} else {
 							const raw = await fetchFile(what.path, 'text', signal);
 							if (my !== seq) return;
@@ -6408,7 +8312,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 						host.textContent = t('panel.previewLoading');
 						host.onmouseenter = () => clearTimeout(grace);
 						host.onmouseleave = () => dismiss();
-						host.onclick = (e) => { const byPath = e.target.closest('[data-dr-open-path]'); if (byPath) { e.preventDefault(); onOpen?.(byPath.getAttribute('data-dr-open-path')); dismiss(); } };
+						host.onclick = (e) => { const byPath = e.target.closest('[data-dr-open-path]'); if (byPath) { e.preventDefault(); const anchor = byPath.getAttribute('data-dr-open-anchor'); onOpen?.(byPath.getAttribute('data-dr-open-path'), anchor ? { anchor } : undefined); } };
 						document.body.appendChild(host);
 						document.addEventListener('keydown', onKey, true);
 						window.addEventListener('scroll', onScroll, true);
@@ -6429,34 +8333,67 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 		 * the nearest item still open above it is that item's child (CommonMark's rule, a tab counts as 4). Rows of a
 		 * quote / callout (a leading ">"), fenced code and non-item lines are no items; a non-blank line outside every
 		 * open item ends the list. */
-		const drIndentWidth = (ws) => ws.replace(/\t/gu, '    ').length;
-		const DR_ITEM_LINE = /^([ \t]*)([-*+]|\d{1,9}[.)])([ \t]+)(.*)$/u;
-		function drTaskItems(lines) {
-			const items = [];
-			const open = [];
-			let fence = null;
-			for (let k = 0; k < lines.length; k += 1) {
-				const line = lines[k];
-				const f = /^ {0,3}(`{3,}|~{3,})/u.exec(line);
-				if (fence) { if (f && f[1].charAt(0) === fence.c && f[1].length >= fence.n && line.slice(f[0].length).trim() === '') fence = null; continue; }
-				if (f) { fence = { c: f[1].charAt(0), n: f[1].length }; continue; }
-				if (/^[ \t]*>/u.test(line)) continue;
-				const m = DR_ITEM_LINE.exec(line);
-				if (!m) {
-					if (line.trim() !== '') { const width = drIndentWidth(/^[ \t]*/u.exec(line)[0]); while (open.length && open[open.length - 1].col > width) open.pop(); }
+		const DR_ITEM_LINE = /^([ \t]*)([-*+]|\d{1,9}[.)])([ \t]+)(.*)$/su;
+		// Use the same fence/comment and list indentation rules as the Host
+		// task index. An apparent "- [ ]" in an example is not a descendant.
+		// Keep this map when adding markers: turning preceding prose into a list
+		// must not make an originally indented code sample eligible for a cascade.
+		function drTaskStructure(lines, original = null) {
+			const { rows } = drNoteAnchorSource(lines.join('\n'));
+			const protectedLines = new Uint8Array(lines.length);
+			const items = new Map();
+			const stack = [];
+			let table = false;
+			let front = -1;
+			if (/^\uFEFF?---[ \t]*$/u.test(lines[0] ?? '')) {
+				let first = '';
+				for (let i = 1; i < lines.length; i++) {
+					const val = lines[i].trim();
+					if (val === '---') {
+						if (/^(?:["'][^"']+["']\s*:|[^\s:#][^:]*:|-\s)/u.test(first)) front = i;
+						break;
+					}
+					if (!first && val && !val.startsWith('#')) first = val;
+				}
+			}
+			const columns = (ws, start = 0) => {
+				let width = start;
+				for (const ch of ws) width += ch === '\t' ? 4 - width % 4 : 1;
+				return width;
+			};
+			for (let i = 0; i < lines.length; i++) {
+				const line = lines[i];
+				const row = rows[i];
+				const ws = /^[ \t]*/u.exec(line)[0];
+				const indent = columns(ws);
+				const blank = line.trim() === '';
+				if (!blank) while (stack.length && stack.at(-1).col > indent) stack.pop();
+				if (i <= front || original?.[i] || row?.blocked) {
+					protectedLines[i] = 1;
+					table = false;
 					continue;
 				}
-				const indent = drIndentWidth(m[1]);
-				const col = indent + m[2].length + drIndentWidth(m[3]);
-				while (open.length && open[open.length - 1].col > indent) open.pop();
-				const parent = open.length ? open[open.length - 1] : null;
-				const item = { line: k, indent, col, task: WW_TASK_PREFIX.test(m[4]), done: /^\[[xX]\]/u.test(m[4]), parent, children: [] };
+				if (!line.includes('|')) table = false;
+				else if (i + 1 < lines.length && !rows[i + 1]?.blocked && drIsTableSep(lines[i + 1])) table = true;
+				if (table) { protectedLines[i] = 1; continue; }
+				if (blank || row?.quote) continue;
+				const parent = stack.at(-1);
+				const marker = DR_ITEM_LINE.exec(line);
+				const after = marker ? indent + marker[2].length : indent;
+				const col = marker ? columns(marker[3], after) : 0;
+				if (indent >= (parent?.col ?? 0) + 4 || (marker && col > after + 4) || (!marker && indent >= 4)) {
+					protectedLines[i] = 1;
+					continue;
+				}
+				if (!marker || WW_THEMATIC_RE.test(line)) continue;
+				const item = { line: i, col, task: WW_TASK_PREFIX.test(marker[4]), parent, children: [] };
 				if (parent) parent.children.push(item);
-				open.push(item);
-				items.push(item);
+				stack.push(item);
+				items.set(i, item);
 			}
-			return items;
+			return { items, protectedLines };
 		}
+
 		const drTaskBracket = (line) => { const m = /^[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+\[/u.exec(line); return m ? m[0].length - 1 : -1; }; // v1.0.129: where the bracket starts — read from the line, not counted from the marker's end ("-  [x]", two spaces, was rebuilt as "- [x]]")
 		const drTaskIsDone = (line) => { const at = drTaskBracket(line); return at >= 0 && line.charAt(at + 1) !== ' '; };
 		/** v1.0.108: parent and child tasks, after the item on line `k` was toggled (Obsidian's "automatic
@@ -6465,14 +8402,19 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 		 * Only `[ ]` ⇄ `[x]` change, in place: the lines keep their width, nothing else in the document moves.
 		 * Returns the lines that changed (the toggled one is not among them). */
 		function drTaskCascade(lines, k, items = null) {
-			items = items ?? drTaskItems(lines); // v1.0.129: a caller that cascades many lines of ONE change hands the tree in — the toggles only flip `[ ]` / `[x]`, so the structure does not move under them (4000 toggled lines: 3.8 s → one parse)
-			const target = items.find((it) => it.line === k);
+			const target = (items ?? drTaskStructure(lines).items).get(k);
 			if (!target) return [];
 			const changed = [];
 			const set = (it, done) => { const l = lines[it.line]; const at = drTaskBracket(l); if (at < 0) return; lines[it.line] = l.slice(0, at) + '[' + (done ? 'x' : ' ') + ']' + l.slice(at + 3); changed.push(it.line); };
 			const done = drTaskIsDone(lines[k]);
-			const walk = (it) => { for (const c of it.children) { if (c.task && drTaskIsDone(lines[c.line]) !== done) set(c, done); walk(c); } };
-			if (target.task) walk(target); // the toggled item's descendants follow it
+			if (target.task) {
+				const todo = target.children.slice();
+				for (let i = 0; i < todo.length; i++) {
+					const child = todo[i];
+					if (child.task && drTaskIsDone(lines[child.line]) !== done) set(child, done);
+					for (const sub of child.children) todo.push(sub);
+				}
+			}
 			for (let p = target.parent; p; p = p.parent) {
 				const kids = p.children.filter((c) => c.task);
 				if (!kids.length || !p.task) continue;
@@ -6521,17 +8463,36 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 	/** ⌘⇧9 in the source editor: every selected line (the caret's line when nothing is selected) has its
 		 * task state cycled; the selection follows the first and the last line's change of length. */
 		function drTaskPlan(value, a, b) {
-			const s = Math.min(a, b);
-			const e = Math.max(a, b);
-			const { lines, i, j } = drSelLines(value, a, b);
-			const outs = lines.map((l, k) => (k >= i && k <= j && !(/^[ \t]{4,}\S/u.test(l) && wwParseItem(l) === null) ? drTaskLine(l) : l)); // v1.0.129: an indented code line is not made a task (it is no list and no paragraph — the same refusal as the heading command)
-			if (outs.every((l, k) => l === lines[k])) return null;
-			const taskTree = drTaskItems(outs);
-			for (let k = i; k <= j; k += 1) if (outs[k] !== lines[k]) drTaskCascade(outs, k, taskTree); // v1.0.108: the parent / child rules follow every toggled line; markers keep their width, so the selection arithmetic below holds
-			const lead = (k) => outs[k].length - lines[k].length;
-			const off = (k) => lines.slice(0, k).reduce((n, l) => n + l.length + 1, 0);
-			return { start: 0, end: value.length, text: outs.join('\n'), selStart: Math.max(0, s + (s >= off(i) ? lead(i) : 0)), selEnd: Math.max(0, e + (e >= off(j) ? lead(j) : 0)) };
+			const start = Math.min(a, b), end = Math.max(a, b);
+			const selection = drSelLines(value, a, b);
+			const { lines } = selection;
+			// A caret can occupy the empty row after the final LF. Only a
+			// nonempty range ending there should stop on the preceding row.
+			const trailing = start === end && start === value.length && value.endsWith('\n');
+			const i = trailing ? lines.length - 1 : selection.i;
+			const j = trailing ? i : selection.j;
+			const { items, protectedLines } = drTaskStructure(lines);
+			const outs = lines.slice();
+			let delta = 0, structureChanged = false, changed = false;
+			for (let k = i; k <= j; k++) {
+				// This also guards both selection endpoints, including fence
+				// delimiters. Keep blank separators in a multi-line selection.
+				if (protectedLines[k] || (i !== j && !lines[k].trim())) continue;
+				outs[k] = drTaskLine(lines[k]);
+				if (outs[k] === lines[k]) continue;
+				changed = true;
+				if (outs[k].length !== lines[k].length) {
+					structureChanged = true;
+					delta += outs[k].length - lines[k].length;
+				}
+			}
+			if (!changed) return null;
+			const tree = structureChanged ? drTaskStructure(outs, protectedLines).items : items;
+			for (let k = i; k <= j; k++) if (outs[k] !== lines[k]) drTaskCascade(outs, k, tree);
+			return { start: 0, end: value.length, text: outs.join('\n'),
+				selStart: Math.max(0, start + outs[i].length - lines[i].length), selEnd: Math.max(0, end + delta) };
 		}
+
 		function drTrimSel(value, s, e) {
 			while (s < e && /\s/u.test(value[s])) s += 1;
 			while (e > s && /\s/u.test(value[e - 1])) e -= 1;
@@ -6584,8 +8545,8 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			const s = Math.min(selA, selB), e = Math.max(selA, selB);
 			const whole = /^\[([^\]]*)\]\(([^()]*)\)$/u.exec(value.slice(s, e));
 			if (whole) return { start: s, end: e, text: whole[1], selStart: s, selEnd: s + whole[1].length };
-			const at = e + 3;
 			const target = url && /[()]/u.test(url) && !/^(?:[^()]|\([^()]*\))*$/u.test(url) ? `<${url}>` : url; // v1.0.129: an unbalanced parenthesis in the address — wrapped in <…>, the link would not parse (the same wrap as the paste's, v1.0.104)
+			const at = e + 3 + (target !== url ? 1 : 0);
 			return { start: s, end: e, text: `[${value.slice(s, e)}](${target})`, selStart: at, selEnd: at + url.length };
 		}
 		/** A line that must not be given a heading marker: structural (table, rule, fence, setext),
@@ -6871,8 +8832,28 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			// `\p{L}`, so "2026年12月01日" matched as ONE run and counted as one word — the run stops at every CJK character.
 			// v1.0.129 (the fourth review): counted in two passes, each one `match` — the alternation under `exec` made one
 			// match object per Han character (300,000 for 512K of Chinese: 17–28 ms after every typing pause).
-			const words = (text.match(DR_WORD_CJK_RE) ?? []).length + (text.match(DR_WORD_RUN_RE) ?? []).length;
-			const chars = text.length - (text.match(/\s/gu) ?? []).length; // v1.0.104: one pass (512 KB: 14 ms → 2 ms)
+			// Bound both the RegExp stack for a single very long word and the
+			// temporary match arrays for a document made mostly of CJK or spaces.
+			let words = 0, chars = text.length;
+			for (let start = 0; start < text.length; ) {
+				let end = Math.min(start + 32768, text.length);
+				if (end < text.length && /[\uD800-\uDBFF]/u.test(text[end - 1]) && /[\uDC00-\uDFFF]/u.test(text[end])) end--;
+				const part = text.slice(start, end);
+				if (/^[\x00-\x7f]*$/u.test(part)) {
+					words += (part.match(/[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+)*/g) ?? []).length;
+				} else {
+					words += (part.match(DR_WORD_CJK_RE) ?? []).length + (part.match(DR_WORD_RUN_RE) ?? []).length;
+				}
+				chars -= (part.match(/\s/gu) ?? []).length;
+				if (end < text.length) {
+					// Only a non-CJK word can span two chunks. Three UTF-16 units
+					// on either side cover a supplementary letter and a decimal dot.
+					for (const run of text.slice(end - 3, end + 3).matchAll(DR_WORD_RUN_RE)) {
+						if (run.index < 3 && run.index + run[0].length > 3) { words--; break; }
+					}
+				}
+				start = end;
+			}
 			return { words, chars };
 		}
 		/** v1.0.129: a value computed on first use and kept — for work a render hands on but only a key press needs. */
@@ -8447,7 +10428,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 		 * pushed its text to the right — user report 2026-11-23.) `line` is the caret's
 		 * line; the pane moves it through `pending` + caretNonce (arrow hops, clicks on a
 		 * rendered row) and gestures re-land through splitUnit the same way. */
-		function WWItemLines({ u, it, lines, editorProps, renderSubs, lineHtml }) {
+		function WWItemLines({ u, it, lines, foldButton, editorProps, renderSubs, lineHtml }) {
 			const [line, setLine] = useState(() => wwLineAt(lines, editorProps.pending?.current?.rel));
 			const k = Math.max(0, Math.min(lines.length - 1, line)); // the unit lost lines under the caret: keep the last one
 			useEffect(() => { if (line !== k) setLine(k); }, [line, k]);
@@ -8458,7 +10439,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 						const taskBox0 = taskOf0 ? h('input', { key: taskOf0.charAt(1) !== ' ' ? 'b1' : 'b0', type: 'checkbox', className: 'dr-task-box', defaultChecked: taskOf0.charAt(1) !== ' ', readOnly: true, tabIndex: -1, 'aria-hidden': 'true', style: { alignSelf: 'center' } }) : null; // keyed by its state: the row persists across renders, and a checkbox React only sets at mount must be remounted to show a toggle made from another line (real-Chromium finding, v1.0.99) // level with its line: the row aligns to the top and a checkbox is shorter than the line (v1.0.99)
 						const boxInMarker0 = !!taskOf0 && mIt !== null && !mIt.ordered; // v1.0.114: a bullet task's checkbox takes the marker column — level with an ordered sibling's number, the texts start at the same column (a reader's request)
 						const markerShown0 = boxInMarker0 ? taskBox0 : markerCore;
-			return h('li', { 'data-ww-unit': u.flat, className: 'dr-ww-item-active' + (wwTaskClass(lines[0]) ? ' ' + wwTaskClass(lines[0]) : ''), style: { display: 'list-item', marginLeft: '-1.6em' } },
+			return h('li', { 'data-dr-list-closed': foldButton?.props['aria-expanded'] === false ? '1' : undefined, 'data-ww-unit': u.flat, className: 'dr-ww-item-active' + (wwTaskClass(lines[0]) ? ' ' + wwTaskClass(lines[0]) : ''), style: { display: 'list-item', marginLeft: '-1.6em' } },
 				lines.map((ln, i) => {
 					if (i === k) {
 						// the EDITED row always reserves the marker slot (empty on a continuation
@@ -8486,10 +10467,11 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				// unit is active its lines may already parse as a nested list ("2. 8" + the empty
 				// "1. " that just became "1. x") — that list IS the unit's second line, shown as its
 				// row: rendering it here too drew the line twice (found in the browser harness)
-				h('div', { key: 'sub', className: 'dr-ww-sub', style: { marginLeft: '1.6em' } }, it.children.filter((ch) => ch.k !== 'run' && (ch.items?.[0]?.line ?? Infinity) >= u.line + lines.length).map((ch, s2) => renderSubs(ch, s2))));
+				h('div', { key: 'sub', className: 'dr-ww-sub', style: { marginLeft: '1.6em' } }, it.children.filter((ch) => ch.k !== 'run' && (ch.items?.[0]?.line ?? Infinity) >= u.line + lines.length).map((ch, s2) => renderSubs(ch, s2))), foldButton);
 		}
 
 		function WWListGroup({ md, text, dir, gid, items, active, editorProps, onSelect, onWholeEdit, fallbackHtml, renderVirt, lineHtml }) {
+		const folding = useContext(FoldListContext);
 		const itemsRef = useRef(items); itemsRef.current = items; // items identity changes every pane render; only its CONTENT matters and that is stable while text is unchanged
 		// v1.0.71: the VIRTUAL unit (the blank line the caret parked on inside
 		// this loose list) is a MEMBER of the group, so the list stays ONE list.
@@ -8560,12 +10542,14 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					let u = byLine.get(it.line);
 					if (u != null && ancLines.includes(it.line)) u = undefined;
 					const isActive = u != null && u.flat === active;
+					const foldButton = wwFoldButton(folding, it, u);
+					const foldAttrs = foldButton?.props['aria-expanded'] === false ? { 'data-dr-list-closed': '1' } : {};
 					const own = ancLines === EMPTY_LINES ? [it.line] : [...ancLines, it.line]; // this item encloses everything rendered below it
 					if (isActive) {
 						// v1.0.72: a multi-line item is edited one line at a time (see WWItemLines)
 						const lineRows = wwLineRowsActive(u, it);
 						if (lineRows) {
-							return h(WWItemLines, { key: `${keyBase}i${k2}`, u, it, lines: lineRows, editorProps, lineHtml,
+							return h(WWItemLines, { foldButton, key: `${keyBase}i${k2}`, u, it, lines: lineRows, editorProps, lineHtml,
 								renderSubs: (ch, s2) => renderNodes([ch], `${keyBase}i${k2}a${s2}-`, own) }); // v1.0.68: the nested lists stay rendered below the rows
 						}
 						// v1.0.50: the marker renders as its own fixed-width
@@ -8592,14 +10576,14 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 						// as siblings of the editor row, exactly like the idle branch.
 						const subsA = [];
 						for (const ch of it.children) if (ch.k !== 'run') subsA.push(ch);
-						return h('li', { key: `${keyBase}i${k2}`, 'data-ww-unit': u.flat, className: 'dr-ww-item-active' + (wwTaskClass(u.display) ? ' ' + wwTaskClass(u.display) : ''),
+						return h('li', { ...foldAttrs, key: `${keyBase}i${k2}`, 'data-ww-unit': u.flat, className: 'dr-ww-item-active' + (wwTaskClass(u.display) ? ' ' + wwTaskClass(u.display) : ''),
 								style: { display: 'list-item', marginLeft: '-1.6em' } },
 							h('div', { key: 'r', className: 'dr-ww-item-row', style: { display: 'flex', alignItems: 'flex-start' } },
 								h('span', { key: 'm', className: 'dr-ww-item-marker', 'aria-hidden': 'true',
 									style: WW_MARKER_STYLE }, markerShown0),
 																	boxInMarker0 ? null : taskBox0,
 								h(WWBlockEditor, { key: 'e', text: u.display, unitKind: 'item', ...editorProps, onChange: u.commit, onSplit: u.split, onExit: u.exit, onDeleteLine: u.del, tabWin: u.tabWin })),
-							h('div', { key: 'sub', className: 'dr-ww-sub', style: { marginLeft: '1.6em' } }, subsA.map((ch, s2) => renderNodes([ch], `${keyBase}i${k2}a${s2}-`, own))));
+							h('div', { key: 'sub', className: 'dr-ww-sub', style: { marginLeft: '1.6em' } }, subsA.map((ch, s2) => renderNodes([ch], `${keyBase}i${k2}a${s2}-`, own))), foldButton);
 					}
 					// the item's OWN line (its runs) wraps in one box; nested
 					// lists become siblings of that box — the hover pill and the
@@ -8612,16 +10596,16 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					const lineRows = wwLineRows(u, it);
 					if (lineRows) {
 						const wrap = (html) => (it.lines.loose ? `<p>${html}</p>` : html);
-						return h('li', { key: `${keyBase}i${k2}`, 'data-ww-unit': u.flat, className: wwTaskClass(u.display) },
+						return h('li', { ...foldAttrs, key: `${keyBase}i${k2}`, 'data-ww-unit': u.flat, className: wwTaskClass(u.display) },
 							lineRows.map((_, i) => h('div', { key: `ln${i}`, className: 'dr-ww-line', 'data-ww-line': i }, h(WWRunView, { key: 'r', html: wrap(it.lines.html[i]) }))),
-							it.children.filter((ch) => ch.k !== 'run').map((ch, s2) => renderNodes([ch], `${keyBase}i${k2}s${s2}-`, own)));
+							it.children.filter((ch) => ch.k !== 'run').map((ch, s2) => renderNodes([ch], `${keyBase}i${k2}s${s2}-`, own)), foldButton);
 					}
 					const runs = [];
 					const subs = [];
 					for (const ch of it.children) (ch.k === 'run' ? runs : subs).push(ch);
-					return h('li', { key: `${keyBase}i${k2}`, 'data-ww-unit': u != null ? u.flat : undefined, className: wwTaskClass(u?.display) },
+					return h('li', { ...foldAttrs, key: `${keyBase}i${k2}`, 'data-ww-unit': u != null ? u.flat : undefined, className: wwTaskClass(u?.display) },
 						h('div', { key: 'ln', className: 'dr-ww-line' }, runs.map((ch, r2) => h(WWRunView, { key: `lnr${r2}`, html: ch.html }))),
-						subs.map((ch, s2) => renderNodes([ch], `${keyBase}i${k2}s${s2}-`, own)));
+						subs.map((ch, s2) => renderNodes([ch], `${keyBase}i${k2}s${s2}-`, own)), foldButton);
 			});
 			// v1.0.71: the virtual's row sits right before the <li> of the unit that follows it
 			const vAt = virt && !vPlaced ? nd.items.findIndex((it) => it.line === vNextLine) : -1;
@@ -8808,6 +10792,112 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 
 		const wwMoveOrdered = /^([ \t]*)(\d{1,9})([.)])(?=[ \t]|$)/u;
 
+		const drHasBlockMarker = value => /(?:^|[ \t\n])\^[a-zA-Z0-9-]{1,64}[ \t]*(?=\r?$)/mu.test(value);
+		// A standalone ID belongs to the previous Markdown structure. Keep it
+		// in the same source chunk, not a second independently draggable row.
+		function wwAttachBlockIds(text, parsed, blocks, items, lines, byUnit) {
+			if (!drHasBlockMarker(text)) return;
+			const anchors = drNoteAnchors(text).blocks;
+			const starts = new Map(blocks.map(b => [b.spec.a + 1, b]));
+			const itemStarts = new Map();
+			for (const item of items) if (item) itemStarts.set(wwMoveLineAt(parsed.rows, item.start) + 1, item);
+			for (const anchor of anchors) {
+				const owner = starts.get(anchor.line);
+				const item = !anchor.standalone && itemStarts.get(anchor.line);
+				if (item) { item.anchor = anchor; continue; }
+				const marker = starts.get(anchor.markerLine);
+				if (anchor.standalone && marker) marker.movable = false;
+				if (!owner || !owner.movable || owner.spec.b !== anchor.endLine) {
+					if (anchor.standalone && marker) return false;
+					continue;
+				}
+				if (anchor.standalone) {
+					if (!marker || marker.spec.b !== anchor.markerLine || marker.merged) return false;
+					owner.end = marker.end;
+					owner.last = marker.last;
+					marker.attached = true;
+					for (const e of marker.entries) byUnit[e.i] = owner;
+				}
+				owner.anchor = owner.anchor ? { ambiguous: true } : anchor;
+				for (const e of owner.entries) if (lines[e.i]) lines[e.i].movable = false;
+			}
+			let n = 0;
+			for (const block of blocks) if (!block.attached) blocks[n++] = block;
+			blocks.length = n;
+			return true;
+		}
+
+		// A move may preserve all Markdown tokens and still silently reassign a
+		// separate ^id. Check the ownership of the marker after reordering.
+		function wwCheckBlockIds(model, next, lineMap) {
+			if (!drHasBlockMarker(model.text)) return true;
+			const before = drNoteAnchors(model.text).blocks;
+			const after = drNoteAnchors(next).blocks;
+			if (before.length !== after.length) return false;
+			const byLine = new Map(after.map(a => [a.markerLine, a]));
+			for (const old of before) {
+				const mapped = byLine.get(lineMap[old.markerLine - 1] + 1);
+				if (!mapped || old.id !== mapped.id || mapped.standalone !== old.standalone) return false;
+				let first = Infinity, last = -1;
+				for (let i = old.line - 1; i < old.endLine; i++) {
+					if (model.parsed.rows[i]?.blank) continue;
+					first = Math.min(first, lineMap[i] + 1);
+					last = Math.max(last, lineMap[i] + 1);
+				}
+				if (mapped.line !== first || mapped.endLine !== last) return false;
+			}
+			return true;
+		}
+
+		function drBlockLinkPlan(model, source, rel) {
+			if (!rel || rel.length > 512 || /[\[\]#|\\\r\n]/u.test(rel)) return null;
+			const anchor = source.anchor;
+			const value = model.text;
+			if (anchor) return anchor.ambiguous ? null : { link: '[[' + rel + '#^' + anchor.id + ']]' };
+			const id = 'dr-' + Array.from(window.crypto.getRandomValues(new Uint8Array(6)), b => b.toString(16).padStart(2, '0')).join('');
+			const at = source.kind === 'item' ? model.parsed.rows[wwMoveLineAt(model.parsed.rows, source.start)].end : source.end;
+			const inline = source.kind === 'item' || (source.spec.type === 'paragraph_open' && !/[ \t\\]$/u.test(value.slice(source.start,at)) &&
+				!/^\s*!\[\[/u.test(value.slice(source.start, at)));
+			const marker = (inline ? ' ^' : '\n\n^') + id;
+			const text = value.slice(0, at) + marker + value.slice(at);
+			if (text.length > WW_MAX_SIZE) return null;
+			const added = drNoteAnchors(text).blocks.find(b => b.id === id);
+			// Reject ambiguous structures instead of silently giving a different
+			// paragraph or list the new link.
+			if (!added || added.ambiguous || added.line !== wwMoveLineAt(model.parsed.rows, source.start) + 1 ||
+				added.endLine !== wwMoveLineAt(model.parsed.rows, source.end - 1) + 1) return null;
+			return { link: '[[' + rel + '#^' + id + ']]', text, at, delta: marker.length };
+		}
+
+		// Source-mode line shortcuts move raw lines. A standalone marker may
+		// become detached or attach to a different paragraph after the swap.
+		function drSameBlockTargets(before, after) {
+			const targets = text => {
+				const lines = text.split('\n');
+				return drNoteAnchors(text).blocks.map(b => JSON.stringify([b.id, b.standalone,
+					lines.slice(b.line - 1, b.endLine)])).sort();
+			};
+			const from = targets(before), to = targets(after);
+			return from.length === to.length && from.every((item, i) => item === to[i]);
+		}
+
+		// Pasting a referenced block must not create two targets with one ID.
+		// Refuse the paste intact rather than modifying copied code or formulas.
+		function drAnchorCollision(text, start, end, paste) {
+			if (!paste || !drHasBlockMarker(paste)) return false;
+			const before = new Map();
+			for (const b of drNoteAnchors(text).blocks) before.set(b.id, (before.get(b.id) || 0) + 1);
+			const next = text.slice(0, start) + paste + text.slice(end);
+			const counts = new Map();
+			for (const b of drNoteAnchors(next).blocks) {
+				const n = (counts.get(b.id) || 0) + 1;
+				if (n > Math.max(1, before.get(b.id) || 0)) return true;
+				counts.set(b.id, n);
+			}
+			return false;
+		}
+
+
 		function wwMoveModel(text, segs, md) {
 			if (typeof text !== 'string' || !Array.isArray(segs) || typeof md?.parse !== 'function') return null;
 			const parsed = wwMoveRead(text, md);
@@ -8924,6 +11014,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					}
 				}
 			}
+			if (wwAttachBlockIds(text, parsed, blocks, items, lines, byUnit) === false) return null;
 			for (let i = 0; i < blocks.length; i++) blocks[i].ordinal = i;
 			return { text, md, parsed, blocks, byUnit, items, lines };
 		}
@@ -9013,6 +11104,89 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			return true;
 		}
 
+		/** A skipped heading level can leave same-level siblings separated
+		 * by another kind of section. Only exchange contiguous siblings. */
+		function drSectionSiblings(outline, source) {
+			if (!source) return [];
+			const siblings = outline.filter(item => item.level === source.level && item.parentKey === source.parentKey);
+			let first = siblings.indexOf(source);
+			let last = first;
+			while (first > 0 && siblings[first - 1].endLine + 1 === siblings[first].line) first -= 1;
+			while (last + 1 < siblings.length && siblings[last].endLine + 1 === siblings[last + 1].line) last += 1;
+			return siblings.slice(first, last + 1);
+		}
+
+		function drSectionDestination(outline, id, targetId, side) {
+			if (side !== 'before' && side !== 'after') return null;
+			const source = outline.find(item => item.id === id);
+			const siblings = drSectionSiblings(outline, source);
+			const target = siblings.findIndex(item => item.id === targetId);
+			if (target < 0) return null;
+			const index = siblings.indexOf(source);
+			const gap = target + (side === 'after' ? 1 : 0);
+			return gap === index || gap === index + 1 ? null : { siblings, index, gap };
+		}
+
+		function drSectionStep(outline, id, direction) {
+			const source = outline.find(item => item.id === id);
+			const siblings = drSectionSiblings(outline, source);
+			return siblings[siblings.indexOf(source) + direction]?.id ?? null;
+		}
+
+		// Local Markdown links may refer to a generated duplicate heading ID
+		// like #notes-1. Protect the line it names when relocating sections.
+		function wwSectionLinksStable(before, after, lineMap) {
+			const localLinks = new Set();
+			for (const { token } of before.records) {
+				for (const child of token.children ?? []) {
+					if (child.type !== 'link_open') continue;
+					const href = child.attrGet('href');
+					if (!href?.startsWith('#') || href.length < 2) continue;
+					try { localLinks.add(decodeURIComponent(href.slice(1))); }
+					catch { localLinks.add(href.slice(1)); }
+				}
+			}
+			if (!localLinks.size) return true;
+			const ids = parsed => {
+				const headings = new Map();
+				const occurrences = new Map();
+				for (let i = 0; i < parsed.records.length; i++) {
+					const { token, span } = parsed.records[i];
+					if (token.type !== 'heading_open' || !span) continue;
+					const title = parsed.records[i + 1]?.token.content ?? '';
+					const id = slugify(title, occurrences);
+					if (!headings.has(id)) headings.set(id, span.a);
+				}
+				return headings;
+			};
+			const from = ids(before);
+			const to = ids(after);
+			for (const id of localLinks) {
+				const line = from.get(id);
+				if ((line === undefined ? undefined : lineMap[line]) !== to.get(id)) return false;
+			}
+			return true;
+		}
+
+		function drSectionMovePlan(text, outline, sourceId, targetId, side, md, caret = -1, length = 0) {
+			if (!text || text.length > WW_MAX_SIZE || typeof md?.parse !== 'function') return null;
+			const destination = drSectionDestination(outline, sourceId, targetId, side);
+			if (!destination) return null;
+			const parsed = wwMoveRead(text, md);
+			if (!parsed) return null;
+			const headings = new Map(parsed.parts.filter(part => part.kind === 'heading').map(part => [part.a, part]));
+			const { siblings, index, gap } = destination;
+			const blocks = [];
+			for (let ordinal = 0; ordinal < siblings.length; ordinal++) {
+				const section = siblings[ordinal];
+				const spec = headings.get(section.line - 1);
+				const span = wwMoveSpan(parsed.rows, section.line - 1, section.endLine);
+				if (!span || !spec || Number(spec.token.tag.slice(1)) !== section.level) return null;
+				blocks.push({ ...span, spec, ordinal, kind: 'section', movable: true });
+			}
+			return wwMovePlan({ text, md, parsed, blocks }, blocks[index], gap, caret, length);
+		}
+
 		function wwMovePlan(model, source, gap, caret = -1, len = 0) {
 			if (!wwMoveGapAllowed(model, source, gap)) return null;
 			const ranges = source.siblings ?? model.blocks;
@@ -9067,13 +11241,19 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					pos += 1;
 				}
 			}
-			if (!wwMoveProof(model, after, lineMap, source.kind === 'line' ? source : null)) return null;
+			if (!wwMoveProof(model, after, lineMap, source.kind === 'line' ? source : null) || !wwCheckBlockIds(model, next, lineMap)) return null;
+			const sectionMove = source.kind === 'section';
+			if (sectionMove && !wwSectionLinksStable(model.parsed, after, lineMap)) return null;
+			const selection = (at, len) => ({ text: next, caret: at, len, movedAt, ...(sectionMove ? { lineMap } : {}) });
 			if (Number.isInteger(caret) && caret >= 0 && caret <= text.length) {
-				const chunk = chunks.find((c) => c.content && caret >= c.start && caret <= c.end)
+				const end = Math.min(text.length, caret + (Number.isInteger(len) ? Math.max(0, len) : 0));
+				// An insertion point at the end of a moved block follows it.
+				// A selection beginning there starts with the separator itself,
+				// which stays in its original slot.
+				const chunk = (end === caret ? chunks.find(c => c.content && caret >= c.start && caret <= c.end) : null)
 					?? chunks.find((c) => caret >= c.start && caret < c.end)
 					?? chunks[chunks.length - 1];
 				const at = offset(chunk, caret);
-				const end = Math.min(text.length, caret + (Number.isInteger(len) ? Math.max(0, len) : 0));
 				let selected = 0;
 				if (end > caret) {
 					let expected = at;
@@ -9086,14 +11266,14 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					}
 					selected = expected - at;
 				}
-				return { text: next, caret: at, len: selected, movedAt };
+				return selection(at, selected);
 			}
-			return { text: next, caret: -1, len: 0, movedAt };
+			return selection(-1, 0);
 		}
 
 		// The handle lives beside the article. Repainting it must never remount an
 		// active textarea, interfere with a selection or add nodes to the Markdown.
-		function WWMoveLayer({ art, value, segs, md, active, t, onFlash, revision, commit, blocked }) {
+		function WWMoveLayer({ art, value, segs, md, active, t, onFlash, revision, commit, blocked, copyBlock }) {
 			const grip = useRef(null);
 			const menu = useRef(null);
 			const layer = useRef(null);
@@ -9152,9 +11332,9 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				const paragraph = block?.spec.type === 'paragraph_open' && segs[i]?.unit === 'para';
 				const unsafeLine = mode.current === 'line' && line?.movable === false;
 				const onlyItem = item && item.siblings.length === 1 && block?.first === i;
-				const source = whole || onlyItem ? block : item || (mode.current === 'line' && line?.movable ? line : block);
+				const source = whole || (onlyItem && !item?.anchor) ? block : item || (mode.current === 'line' && line?.movable ? line : block);
 				const node = unit(i);
-				if (!source?.movable || !node || !block || (block.kind === 'list' && !item && !whole)) { clear(); return false; }
+				if ((!source?.movable && !(item && block?.movable)) || !node || !block || (block.kind === 'list' && !item && !whole && !block.anchor)) { clear(); return false; }
 				const range = bounds(source);
 				if (!range) { clear(); return false; }
 				const rect = node.getBoundingClientRect();
@@ -9360,6 +11540,12 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				key: cmd, type: 'button', 'data-ww-move': cmd, disabled, 'aria-pressed': pressed,
 				onClick: () => {
 					if (!valid(h0)) { cancel(); return; }
+					if (cmd === 'link') {
+						const range = h0.source.kind === 'line' ? h0.block : h0.source;
+						clear();
+						copyBlock(h0.model, range, h0.revision);
+						return;
+					}
 					if (cmd === 'up' || cmd === 'down') { apply(h0, index + (cmd === 'up' ? -1 : 2), true); return; }
 					if (cmd === 'line' || cmd === 'block') mode.current = cmd;
 					if (cmd === 'line' && h0.line && !h0.line.movable) onFlash(t('panel.moveWhole'));
@@ -9368,7 +11554,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				},
 			}, t('panel.' + name));
 			const sc = open && scroller();
-			const y = open && h0 ? Math.max(sc.scrollTop, Math.min(h0.y, sc.scrollTop + sc.clientHeight - 164)) : 0;
+			const y = open && h0 ? Math.max(sc.scrollTop, Math.min(h0.y, sc.scrollTop + sc.clientHeight - 205)) : 0;
 			return h('div', { className: 'dr-ww-mover', ref: layer },
 				h0 && h('div', { className: 'dr-ww-move-range', style: h0.rect }),
 				h('button', {
@@ -9395,7 +11581,8 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					h0.paragraph && option('line', 'moveByLine', false, mode.current === 'line'),
 					!h0.onlyItem && h0.block.kind === 'list' && h0.block.first === h0.i && (h0.source === h0.block ? option('item', 'moveItem') : option('list', 'moveList')),
 					option('up', 'moveUp', h0.unsafeLine || index <= 0 || !wwMoveGapAllowed(h0.model, h0.source, index - 1)),
-					option('down', 'moveDown', h0.unsafeLine || index + 1 >= siblings(h0).length || !wwMoveGapAllowed(h0.model, h0.source, index + 2))),
+					option('down', 'moveDown', h0.unsafeLine || index + 1 >= siblings(h0).length || !wwMoveGapAllowed(h0.model, h0.source, index + 2)),
+					copyBlock && option('link', 'blockLinkCopy')),
 				preview && h0 && h(React.Fragment, null,
 					preview.drop && h('div', { className: 'dr-ww-move-rule', 'data-ww-drop': preview.drop.gap, style: preview.drop.style }),
 					h('div', { className: 'dr-ww-drag-label', 'data-invalid': !preview.drop, style: { left: preview.x, top: preview.y } },
@@ -9419,7 +11606,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				const rows = [];
 				const seen = new Set();
 				for (const el of art.querySelectorAll('[data-ww-unit]')) {
-					if (el.tagName === 'TEXTAREA') continue; // the active unit's editor carries the unit's number too; its row is the wrapper
+					if (el.tagName === 'TEXTAREA' || el.parentElement?.closest('li[data-dr-list-closed]')) continue; // the active unit's editor carries the unit's number too; its row is the wrapper
 					const i = Number(el.getAttribute('data-ww-unit'));
 					const sg = segsRef.current[i];
 					if (!Number.isInteger(i) || !sg || seen.has(i)) continue;
@@ -9453,7 +11640,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				const part = embeds[drEmbedKey(m[1], m[2])];
 				return part?.html ? h(WWEmbedCard, { key: `e${u.id ?? u.flat}`, flat: u.flat, html: part.html, onPick }) : null;
 			};
-			function WysiwygPane({ value, moveBlocked, onChange, onSave, busy, label, dir, fontSize, listCfg, apiRef, onFlash, t, baseRef, onOpen, readable, onComposition, getConflict, getDraftRevision, showLines = false }) {
+			function WysiwygPane({ value, fold, sectionPreview, showChoices, moveBlocked, onChange, onSave, busy, label, dir, fontSize, listCfg, apiRef, onFlash, t, baseRef, onOpen, readable, onComposition, getConflict, getDraftRevision, showLines = false }) {
 			const BULLET_OK = new Set(['-', '*', '+']);
 			const SUFFIX_OK = new Set(['.', ')']);
 			WW_CFG.bullets = [0, 1, 2, 3, 4, 5].map((k) => (BULLET_OK.has(listCfg?.bullets?.[k]) ? listCfg.bullets[k] : WW_LIST_BULLETS[k]));
@@ -9797,7 +11984,30 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			 * (review S6: type on a new last line, ⌘Z → the editor unmounted and
 			 * the focus fell to <body>). */
 			const selLen = () => { const ta = containerRef.current?.querySelector('.dr-ww-edit'); return ta ? Math.max(0, ta.selectionEnd - ta.selectionStart) : 0; }; // v1.0.90: an undo step brings the selection back too
+			// Native input has already advanced selectionStart by the time
+			// React calls onChange. In particular, the resulting index may be
+			// past the *old* final newline. Record the original range first.
+			const typingRange = useRef(null);
+			useLayoutEffect(() => {
+				const article = containerRef.current;
+				if (!article) return;
+				const capture = event => {
+					const el = event.target;
+					if (!el?.matches?.('textarea.dr-ww-edit')) return;
+					typingRange.current = { el, previous: el.value, text: valueRef.current, caret: caretAbs(), len: selLen() };
+				};
+				const forget = () => { typingRange.current = null; };
+				article.addEventListener('beforeinput', capture, true);
+				article.addEventListener('focusout', forget, true);
+				return () => {
+					article.removeEventListener('beforeinput', capture, true);
+					article.removeEventListener('focusout', forget, true);
+					forget();
+				};
+			}, []);
 			const pushUndo = () => {
+				const range = typingRange.current;
+				typingRange.current = null;
 				const u = undoState.current;
 				const now = Date.now();
 				// v1.0.71: coalesce only while no undo/redo happened since the last
@@ -9805,7 +12015,8 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				// within 800 ms it joined the undone step, one ⌘Z skipped it, and
 				// the stale redo stack then overwrote it)
 				if (u.stack.length && u.seq === u.seqAt && now - u.at < 800) { u.at = now; return; }
-				u.stack.push({ text: valueRef.current, caret: caretAbs(), len: selLen() });
+				const native = range && range.el.isConnected && range.text === valueRef.current && range.previous !== range.el.value;
+				u.stack.push({ text: valueRef.current, caret: native ? range.caret : caretAbs(), len: native ? range.len : selLen() });
 				let chars = u.stack.reduce((n, st) => n + st.text.length, 0);
 				while (u.stack.length > WW_UNDO_MAX_STEPS || (u.stack.length > 1 && chars > WW_UNDO_MAX_CHARS)) {
 					chars -= u.stack.shift().text.length;
@@ -9850,15 +12061,31 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				const u = undoState.current;
 				if (!u.stack.length) return;
 				u.seq += 1;
-				u.redo.push({ text: valueRef.current, caret: caretAbs(), len: selLen() });
-				restoreState(u.stack.pop());
+				const step = u.stack.pop();
+				const inverse = { text: valueRef.current, caret: caretAbs(), len: selLen() };
+				if (step.sectionLines) {
+					const map = [];
+					step.sectionLines.forEach((line, i) => { if (line >= 0) map[line] = i; });
+					drRemapSectionFolds(fold, inverse.text, step.text, map);
+					inverse.sectionLines = map;
+				}
+				u.redo.push(inverse);
+				restoreState(step);
 			};
 			const redo = () => {
 				const u = undoState.current;
 				if (!u.redo.length) return;
 				u.seq += 1;
-				u.stack.push({ text: valueRef.current, caret: caretAbs(), len: selLen() });
-				restoreState(u.redo.pop());
+				const step = u.redo.pop();
+				const inverse = { text: valueRef.current, caret: caretAbs(), len: selLen() };
+				if (step.sectionLines) {
+					const map = [];
+					step.sectionLines.forEach((line, i) => { if (line >= 0) map[line] = i; });
+					drRemapSectionFolds(fold, inverse.text, step.text, map);
+					inverse.sectionLines = map;
+				}
+				u.stack.push(inverse);
+				restoreState(step);
 			};
 			undoFnRef.current = undo;
 			redoFnRef.current = redo;
@@ -10164,12 +12391,15 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					const nl = (text.match(/\n+$/) ?? [''])[0];
 					const lineEnd = text.indexOf('\n') < 0 ? text.length - nl.length : text.indexOf('\n');
 					const line = text.slice(0, lineEnd);
+					const before = t.slice(0, s.start);
+					const row = before.split('\n').length - 1;
+					const structure = drTaskStructure(t.split('\n'));
+					if (structure.protectedLines[row]) return false;
 					let next = drTaskLine(line); // '' → '- [ ] ': the empty line becomes the task
 					if (s.unit === 'row') next = '> ' + drTaskLine(line.replace(/^ {0,3}> ?/u, '')); // v1.0.129 (the fourth review): a quote row keeps its marker — "- [ ] > quoted" flattened the quote and swallowed the paragraph under it
 					const caret0 = caretAbs();
 					const delta = next.length - line.length;
 					let caret = caret0 >= s.start + lineEnd ? caret0 + delta : Math.max(s.start, Math.min(caret0, s.start + next.length));
-					const before = t.slice(0, s.start);
 					let taskLine = 0; // v1.0.123: the new task's own line, when the empty line becomes one — see wwTaskGaps for the blank lines kept around it
 					if (s.start === s.end) {
 					const units = segsRef.current; // the neighbours as the editor holds them: the unit before, and the one that starts right under the empty line
@@ -10185,7 +12415,10 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 						if (gaps.below) next += '\n'; // … and one stays below it
 					} else if (s.unit === 'para' && next !== line && wwTaskGaps('', t.slice(s.start + lineEnd)).below) next += '\n'; // v1.0.129: a paragraph line made a task gets a blank line under it when text follows — the next line was swallowed into the item as its continuation
 					const outLines = (before + next + t.slice(s.start + lineEnd)).split('\n'); // the document after the toggle, by line
-					drTaskCascade(outLines, before.split('\n').length - 1 + taskLine); // v1.0.108: descendants follow, ancestors become done exactly when all their task children are (same-width markers)
+					const protection = structure.protectedLines;
+					const tree = delta === 0 ? structure.items
+						: drTaskStructure(outLines, outLines.length === protection.length ? protection : null).items;
+					drTaskCascade(outLines, row + taskLine, tree); // v1.0.108: descendants follow, ancestors become done exactly when all their task children are (same-width markers)
 					applyDoc(outLines.join('\n'), activeRef.current >= 0 ? caret : -1); // nothing was active: nothing becomes active
 					wwGesture('cmd', { cmd: 'task', unit: s.unit, at: s.start, landed: caret });
 					return true;
@@ -10693,14 +12926,26 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			 * (external → system browser, `#anchor` → scroll, relative document → open). */
 			const openLinkAt = (target) => {
 							const byPath = target?.closest?.('[data-dr-open-path]'); // v1.0.103: an embed's title or file link names its document outright
-														if (byPath) { onOpen?.(byPath.getAttribute('data-dr-open-path')); return true; }
+														if (byPath) { const anchor = byPath.getAttribute('data-dr-open-anchor'); onOpen?.(byPath.getAttribute('data-dr-open-path'), anchor ? { anchor } : undefined); return true; }
 														const wiki = target?.closest?.('.dr-wiki[data-dr-wiki-target], .dr-wiki[data-dr-wiki-heading]'); // v1.0.94: a wikilink resolves through the Host
 							if (wiki) {
-								void drOpenWiki(wiki, dir, onOpen, onFlash, t, (id) => containerRef.current?.querySelector(`[id="${drCssEscape(slugify(id, new Map()))}"]`)?.scrollIntoView?.({ behavior: 'smooth', block: 'start' }), () => !!containerRef.current);
+								void drOpenWiki(wiki, dir, onOpen, onFlash, t, fragment => {
+									const draft = valueRef.current;
+									const match = drNoteAnchorMatch(drNoteAnchors(draft), fragment);
+									if (match.status !== 'ok') { onFlash?.(t(drLinkIssue(match.status))); return; }
+									let at = 0;
+									for (let line = 1; line < match.value.line; line++) at = draft.indexOf('\n', at) + 1;
+									apiRef.current?.focusAt(at, 0);
+								}, () => !!containerRef.current, showChoices);
 								return true;
 							}
-							const href = target?.closest?.('a[href]')?.getAttribute('href') || '';
+							const anchor = target?.closest?.('a[href]');
+				const href = anchor?.getAttribute('href') || '';
 				if (!href) return false;
+				if (readerHasSourceLink(href)) {
+					void openReaderSourceLink(anchor, href, dir, onOpen, onFlash, t);
+					return true;
+				}
 				const kind = docUrlKind(href);
 				if (kind === 'external') { try { window.open(href, '_blank', 'noopener,noreferrer'); } catch { /* blocked */ } return true; }
 				if (kind === 'anchor') {
@@ -10893,7 +13138,22 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				toggleTask: () => toggleTaskLine(activeRef.current), // v1.0.93: the toolbar button
 								insert: (text, opts) => insertAtCaret(text, opts), // v1.0.95: the insert menu
 								applyDoc: (text, at, len = 0, noFocus = false) => applyDoc(text, at, len, noFocus), // noFocus: search & replace keeps the focus in its own field
+					moveSection: plan => {
+						if (moveBlocked || busy) return null;
+						const result = plan(caretAbs(), selLen());
+						if (!result || result.text === valueRef.current) return null;
+						moveEpoch.current += 1;
+						softOffRef.current();
+						applyDoc(result.text, result.caret >= 0 ? result.caret : result.movedAt, result.len);
+						const step = undoState.current.stack.at(-1);
+						if (step) step.sectionLines = result.lineMap;
+						ownStep();
+						return result;
+					},
 					focusAt: (at, len) => {
+						if (foldEditor.current?.reveal(at)) {
+							requestAnimationFrame(() => apiRef.current?.focusAt(at, len)); return;
+						}
 						const s = segsRef.current;
 						let i = s.findIndex((sg) => sg.start <= at && at < sg.end);
 						if (i < 0) i = s.length - 1;
@@ -11085,13 +13345,21 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			const WIN_FREEZE_MS = 400;
 			const WIN_PIN_MS = 3000; // v1.0.104: how long a search / outline jump may hold the window where it needs it
 			const WIN_PIN_TRIES = 40;
-			const [winRows, setWinRows] = useState(null); // null = render all
+			// Do not paint tens of thousands of throwaway rows before measuring
+			// the scroller. Seed a generous first viewport, then refine it in the
+			// existing layout effect. Non-layout environments render all rows.
+			const [winRows, setWinRows] = useState(() => {
+				const height = document.documentElement?.clientHeight;
+				if (!height || segs.length <= WIN_MIN_ROWS) return null;
+				return [0, Math.ceil(height / 12) + WIN_BUFFER * 2];
+			});
 			const winRowsRef = useRef(null);
 			winRowsRef.current = winRows; // the scroll listener keeps the FIRST closure; read through the ref
 			const rowsRef = useRef([]); // this render's flat row list
 			const rowHRef = useRef(new Map()); // unit index -> measured px
 			const winRafRef = useRef(0);
 			const estRowHeight = (r) => {
+				if (r.clipped) return 34;
 				if (r.k === 'b') return 26;
 				let h = 0;
 				for (const u of r.g.items) h += rowHRef.current.get(`u${u.id ?? u.flat}`) ?? 26 * Math.max(1, (u.display.match(/\n/g) ?? []).length + 1);
@@ -11140,7 +13408,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					const i = Number(el.dataset?.wwUnit);
 					if (Number.isInteger(i)) {
 						const hgt = el.getBoundingClientRect?.().height ?? 0;
-						if (hgt > 0) rowHRef.current.set(`u${segsRef.current[i]?.id ?? i}`, hgt);
+						if (hgt > 0 || el.parentElement?.closest('li[data-dr-list-closed]')) rowHRef.current.set(`u${segsRef.current[i]?.id ?? i}`, hgt);
 					}
 				}
 				updateWindowFromScroll();
@@ -11226,7 +13494,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			// windowed assembly: rows outside the window collapse into one
 			// placeholder; the ACTIVE row always renders (the caret may edit
 			// below the fold during searches / jumps)
-			const rows = [];
+			let rows = [];
 			{
 				// v1.0.47 (audit H1): blankRows are keyed by the segment index they
 				// precede — bucket them once instead of scanning every blank for
@@ -11242,6 +13510,51 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				}
 				for (const b of byBefore.get(segs.length) ?? []) rows.push({ k: 'b', b });
 			}
+			const foldEditor = useRef(null);
+			const foldFrame = useMemo(() => drLiveFoldFrame(fold?.frame, value, segs[active]), [value, fold?.frame, active, segs]);
+			if (fold?.closed.size) rows = wwFoldRows(rows, foldFrame, fold.closed, active, value);
+			foldEditor.current = {
+				leave(next) {
+					const index = activeRef.current;
+					const unit = segs[index];
+					if (!unit) return;
+					// Keep an unrelated input mounted, including its selection.
+					const hidden = drClosedSections(foldFrame, next).some(s => unit.start >= s.from && unit.start < s.end);
+					let ancestor = blockAt(index);
+					while (!hidden && (ancestor = ancestor?.parentElement?.closest('li[data-ww-unit]'))) {
+						const parent = segs[Number(ancestor.dataset.wwUnit)];
+						if (parent && next.has(drListFoldKey(lineOf(parent.start), value.slice(parent.start, parent.end).split('\n', 1)[0]))) break;
+					}
+					if (hidden || ancestor) {
+						setActive(-1);
+						softOffRef.current();
+					}
+				},
+				reveal(at) {
+					if (!fold?.closed.size) return false;
+					const next = new Set(fold.closed);
+					for (const section of drClosedSections(foldFrame, next)) if (section.from <= at && at < section.end) next.delete(section.key);
+					if (next.size === fold.closed.size) return false;
+					fold.change(next);
+					return true;
+				},
+			};
+			useLayoutEffect(() => {
+				if (!fold) return;
+				fold.editor.current = foldEditor.current;
+				if (active >= 0 && fold.closed.size) {
+					const sg = segs[active];
+					if (sg) foldEditor.current.reveal(sg.start);
+					let el = blockAt(active);
+					const open = new Set(fold.current());
+					while ((el = el?.parentElement?.closest('li[data-dr-list-closed]'))) {
+						const parent = segs[Number(el.dataset.wwUnit)];
+						if (parent) open.delete(drListFoldKey(lineOf(parent.start), value.slice(parent.start, parent.end).split('\n', 1)[0]));
+					}
+					if (open.size !== fold.current().size) fold.change(open);
+				}
+				return () => { fold.editor.current = null; };
+			});
 			rowsRef.current = rows;
 			// drop cache entries of groups that no longer exist (structure
 			// changed: merges, splits, deletions renumber the group ids);
@@ -11253,8 +13566,10 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			// line — measured from the rendered rows after each render (a row's height depends on wrapping, fonts and width), and
 			// again when the article is resized. The numbers are a layer of their own beside the rows: no unit's DOM is touched.
 			const gutterOn = showLines === true;
-			const lineStarts = useMemo(() => { if (showLines !== true) return [0]; const out = [0]; for (let i = 0; i < value.length; i += 1) if (value.charCodeAt(i) === 10) out.push(i + 1); return out; }, [value, showLines]); // source offsets where a line begins — v1.0.129: built only while the numbers show (it scanned the whole draft on every render, 1.3 ms at 512 KB, with the gutter off by default)
+			const hasList = groups.some(g => g.kind === 'item' && g.items.length > 1);
+			const lineStarts = useMemo(() => { if (!hasList && showLines !== true) return [0]; const out = [0]; for (let i = 0; i < value.length; i += 1) if (value.charCodeAt(i) === 10) out.push(i + 1); return out; }, [value, showLines, hasList]); // Source line offsets for the gutter and nested list controls.
 			const lineOf = useCallback((at) => { let lo = 0; let hi = lineStarts.length - 1; while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (lineStarts[mid] <= at) lo = mid; else hi = mid - 1; } return lo + 1; }, [lineStarts]);
+			const listContext = useMemo(() => fold && hasList ? { fold, t, lineOf } : null, [fold, hasList, t, lineOf]);
 			const nodes = [];
 			let ph = 0;
 			const flushPh = () => { if (ph > 0) { nodes.push(h('div', { key: `ph${nodes.length}`, 'data-ww-ph': '1', style: { height: `${Math.round(ph)}px` } })); ph = 0; } };
@@ -11262,7 +13577,18 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				const activeRow = r.k === 'g' && r.g.items.some((u) => u.flat === active);
 				if (winRows && !activeRow && (idx < winRows[0] || idx > winRows[1])) { ph += estRowHeight(r); return; }
 				flushPh();
-				nodes.push(r.k === 'b' ? blankRow(r.b) : groupNode(r.g));
+				const first = r.g?.items[0];
+				const section = first && foldFrame?.byStart.get(first.start);
+				if (section) nodes.push(h('div', { className: 'dr-fold-row', key: 'fold' + first.id }, drFoldButton(fold, section, t)));
+				if (r.clipped) {
+					nodes.push(h('div', { key: 'clipped' + first.id, className: 'dr-ww-block', 'data-ww-unit': first.flat,
+						onClick: () => {
+							const next = new Set(fold.current());
+							for (const key of r.clipped.keys) next.delete(key);
+							fold.change(next);
+							requestAnimationFrame(() => apiRef.current?.focusAt(first.start, 0));
+						}, dangerouslySetInnerHTML: { __html: htmlFor(r.clipped.text, first.start === 0) } }));
+				} else nodes.push(r.k === 'b' ? blankRow(r.b) : groupNode(r.g));
 			});
 			flushPh();
 			// image paste/drop with NO active unit (v1.0.35): upload to ./assets
@@ -11279,6 +13605,24 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			// v1.0.129 (the fourth review): the layer is a component of its own (WWGutter) and measures after every render of the rows —
 			// what it measured is ITS state: a row that moved (its text re-wrapped) re-renders the layer alone. Holding the numbers here
 			// re-rendered every row a second time on each such keystroke (512 KB: 13 → 18 ms per key).
+			const writeBlockLink = useLatestCopy();
+			const copyBlock = async (model, source, revision) => {
+				const root = readJson(LS.notesRoot, null);
+				if (!insideRoot(label, root)) { onFlash(t('panel.blockLinkLibrary')); return; }
+				const rel = label.slice(root.replace(/\/+$/u, '').length + 1);
+				const plan = drBlockLinkPlan(model, source, rel);
+				if (!plan) { onFlash(t('panel.blockLinkUnsafe')); return; }
+				if (plan.text) {
+					if (!window.confirm(t('panel.blockLinkConfirm') + '\n\n' + plan.link)) return;
+					if (getDraftRevision(model.text) !== revision || getConflict?.() || !containerRef.current) { onFlash(t('panel.moveStale')); return; }
+					const caret = caretAbs();
+					moveEpoch.current++;
+					applyDoc(plan.text, caret > plan.at ? caret + plan.delta : caret, selLen());
+					ownStep();
+				}
+				const ok = await writeBlockLink(plan.link);
+				if (ok != null) onFlash(t(ok ? (plan.text ? 'panel.blockLinkCreated' : 'panel.copied') : (plan.text ? 'panel.blockLinkCopyFailed' : 'panel.copyFailed')));
+			};
 			const commitMove = (model, source, gap) => {
 				const result = wwMovePlan(model, source, gap, caretAbs(), selLen());
 				if (!result || result.text === valueRef.current || result.text.length > WW_MAX_SIZE) return null;
@@ -11288,7 +13632,51 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				ownStep(); // following input cannot coalesce with this move
 				return result.movedAt;
 			};
+			useLayoutEffect(() => {
+				const article = containerRef.current;
+				if (!sectionPreview || !article) return undefined;
+				const highlighted = [];
+				for (const row of article.querySelectorAll('[data-ww-unit]')) {
+					const segment = segs[Number(row.dataset.wwUnit)];
+					if (!segment || segment.start < sectionPreview.lineOffset || segment.start >= sectionPreview.endOffset) continue;
+					row.setAttribute('data-dr-section-highlight', '1');
+					highlighted.push(row);
+				}
+				return () => { for (const row of highlighted) row.removeAttribute('data-dr-section-highlight'); };
+			}, [sectionPreview, segs, nodes]);
 			return h(React.Fragment, null, h('article', {
+				onKeyDownCapture: e => {
+					if (e.nativeEvent?.isComposing || !(e.metaKey || e.altKey || e.ctrlKey) || !e.target.matches?.('textarea.dr-ww-edit')) return;
+					const cmd = drCommandKey(e, false, false);
+					if (!['duplicate-line', 'move-up', 'move-down'].includes(cmd) || !drHasBlockMarker(value)) return;
+					const i = activeRef.current, sg = segs[i];
+					if (!sg) return;
+					const model = wwMoveModel(value, segs, mdRef.current);
+					const block = model?.byUnit[i];
+					if (cmd === 'duplicate-line') {
+						if (!block?.anchor && !model?.items[i]?.anchor) {
+							const at = value.slice(0, sg.start).split('\n').length;
+							const end = at + value.slice(sg.start, sg.end).split('\n').length;
+							if (!drNoteAnchors(value).blocks.some(b => b.markerLine >= at && b.markerLine < end)) return;
+						}
+						e.preventDefault(); e.stopPropagation(); onFlash(t('panel.blockDuplicate')); return;
+					}
+					const other = i + (cmd === 'move-up' ? -1 : 1);
+					if (!block?.anchor && !model?.items[i]?.anchor && !model?.byUnit[other]?.anchor && !model?.items[other]?.anchor) return;
+					e.preventDefault(); e.stopPropagation();
+					const source = model.items[i] || block;
+					const ranges = source.siblings || model.blocks;
+					if (commitMove(model, source, ranges.indexOf(source) + (cmd === 'move-up' ? -1 : 2)) == null) onFlash(t('panel.moveBoundary'));
+				},
+				onPasteCapture: e => {
+					if (!e.target.matches?.('textarea.dr-ww-edit')) return;
+					const pasted = e.clipboardData?.getData?.('text/plain');
+					if (!pasted || !drHasBlockMarker(pasted)) return;
+					const at = caretAbs();
+					if (at >= 0 && drAnchorCollision(value, at, at + selLen(), pasted)) {
+						e.preventDefault(); e.stopPropagation(); onFlash(t('panel.blockDuplicate'));
+					}
+				},
 				ref: containerRef, className: `dr-md dr-ww${softAll ? ' dr-ww-selecting' : ''}${gutterOn ? ' dr-ww-lines' : ''}`, style: { fontSize: `${fontSize ?? 15}px`, '--dr-ww-fs': `${fontSize ?? 15}px` },
 				'data-dr-readable': readable === false ? undefined : '1', // v1.0.90: readable line length (a CSS rule on this attribute)
 				onAuxClick: (e) => { if (e.target.closest?.('a[href]')) e.preventDefault(); }, // v1.0.90: the middle button does not open a link either
@@ -11300,9 +13688,9 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				onDrop: (e) => { if (e.defaultPrevented) return; const files = imageFilesFrom(e.dataTransfer); if (files.length) { e.preventDefault(); appendImages(files); } },
 			},
 				gutterOn ? h(WWGutter, { version: nodes, lineOf, segsRef }) : null, // v1.0.128: the line numbers — a layer of its own beside the rows, nothing inside them
-				nodes.length > 0 ? nodes : h('div', { className: 'dr-ww-block dr-ww-empty', onClick: clickEmpty })),
+				h(FoldListContext.Provider, { value: listContext }, nodes.length > 0 ? nodes : h('div', { className: 'dr-ww-block dr-ww-empty', onClick: clickEmpty }))),
 				h(WWMoveLayer, { art: containerRef, value, segs, md: mdRef.current, active, t, onFlash,
-					revision: getDraftRevision, commit: commitMove, blocked: !!(moveBlocked || busy || softAll) }));
+					revision: getDraftRevision, commit: commitMove, copyBlock, blocked: !!(moveBlocked || busy || softAll) }));
 		}
 
 		/** Shared edit-mode state machine for text/markdown viewers. `readOnly`
@@ -11327,6 +13715,24 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 		const drStashText = (v) => (typeof v === 'string' ? v : v && typeof v === 'object' && typeof v.text === 'string' ? v.text : null);
 		const drStashBase = (v) => (v && typeof v === 'object' && typeof v.base === 'string' ? v.base : null);
 		const drStash = (text, base) => ({ text, base: typeof base === 'string' ? base : null, at: Date.now() });
+		// A successful HTTP status alone does not acknowledge a write. Bound
+		// both response parsing and conflict verification, including bridges
+		// that take an AbortSignal but never settle their promises on abort.
+		async function drSaveDeadline(run) {
+			const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+			let timer;
+			const limit = new Promise((_, reject) => {
+				timer = setTimeout(() => {
+					reject(Object.assign(new Error('timeout'), { name: 'TimeoutError' }));
+					ctrl?.abort();
+				}, DR_SAVE_TIMEOUT_MS.value);
+			});
+			try { return await Promise.race([run(ctrl?.signal), limit]); }
+			finally { clearTimeout(timer); }
+		}
+		const drPendingSaves = new Map();
+		const drDraftId = () => window.crypto?.randomUUID?.() ?? (Date.now().toString(36) + '-' + Math.random().toString(36).slice(2));
+
 		function useEditMode({ path, currentText, onSaved, t, onStatus, autoEdit = false, readOnly = false, onConflict, autosave = false }) {
 			const [editing, setEditing] = useState(false);
 			const [draft, setDraftState] = useState('');
@@ -11354,6 +13760,15 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			const baseRef = useRef('');
 			// v1.0.91: what the disk holds and how it ends its lines. `baseRef` stays LF-normalized like the
 			// draft (the dirty flag compares the two); `rawRef` is the text the Host compares against.
+			const pendingSave = useRef(null);
+			const ownedDraft = useRef(null);
+			const keepDraft = (text, base) => text !== base || (!!pendingSave.current && text !== pendingSave.current.sent);
+			const stash = (text, base) => {
+				const saved = drStash(text, base);
+				if (pendingSave.current) saved.pending = pendingSave.current.id;
+				ownedDraft.current = saved;
+				return saved;
+			};
 			const rawRef = useRef('');
 			const eolRef = useRef('\n');
 			const setBase = (raw) => { // a new baseline straight from the disk (enter, merge, keep-my-draft, reload)
@@ -11374,6 +13789,9 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				const diskLf = baseRef.current;
 				// restore an unsaved draft stashed when the file was switched away
 				const stashed = readJson(LS.draft(path), null);
+				ownedDraft.current = stashed;
+				const previousSave = drPendingSaves.get(path);
+				const rejoining = previousSave && stashed?.pending === previousSave.id;
 				const stText = drStashText(stashed);
 				const stBase = drStashBase(stashed); // null for a bare string of an older build: unknown
 				const stale = !!stashed && typeof stashed === 'object' && typeof stashed.at === 'number' && Date.now() - stashed.at > DR_STASH_TTL;
@@ -11382,7 +13800,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				let changed = false;
 				if (restored) {
 					setDraft(stText);
-					if (stBase === null || stBase !== diskLf) {
+					if ((stBase === null || stBase !== diskLf) && !(rejoining && diskLf === previousSave.sent)) {
 						// v1.0.129: the file changed on disk since the stash was written (or the stash predates its baseline). The draft comes
 						// back WITH the conflict bar: the base stays the stash's own, so the Host answers 409 to a plain save, and merge /
 						// keep mine / reload is the user's decision — never a silent overwrite of what landed on the disk meanwhile
@@ -11393,10 +13811,25 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 						changed = true;
 					}
 				} else setDraft(diskLf);
+				if (rejoining && !changed) {
+					// The same note can reopen before the first editor's POST
+					// finishes. Its draft carries the identity of that exact write.
+					pendingSave.current = previousSave;
+					setBusy(true);
+					previousSave.done.then(ok => {
+						if (!aliveRef.current || livePathRef.current !== path || pendingSave.current !== previousSave) return;
+						pendingSave.current = null;
+						setBusy(false);
+						if (!ok || previousSave.path !== path || baseRef.current !== diskLf) return;
+						ownedDraft.current = previousSave.rebased ?? null;
+						setBase(previousSave.disk);
+						onSaved(previousSave.disk);
+					});
+				}
 				setEditing(true);
 				// v1.0.105: a text over two million characters is slow to edit in the browser's own textarea — said once, on entering
 				onStatus(changed ? t('panel.draftRestoredChanged') : restored ? t('panel.draftRestored') : baseRef.current.length > 2 * 1024 * 1024 ? t('panel.bigTextEdit') : t('panel.editModeHint'));
-			}, [currentText, path, onStatus, t, readOnly]);
+			}, [currentText, path, onStatus, t, readOnly, onSaved]);
 			const exit = useCallback(() => {
 				if (busy) return;
 				if (draft !== baseRef.current && !window.confirm(t('panel.unsavedConfirm'))) return;
@@ -11405,58 +13838,90 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				onStatus('');
 			}, [busy, draft, path, onStatus, t]);
 			const save = useCallback(async (opts) => {
-				if (!editing || busy) return;
+				if (!editing || busy || pendingSave.current) return;
 				if (draft === baseRef.current) { onStatus(t('panel.noChanges')); return; }
-				const sent = draft; // what this save writes — the stash is compared against it below (v1.0.104)
+				if (drPendingSaves.has(path)) { onStatus(t('panel.saving')); return; }
+				const sent = draft;
+				const raw = drToDisk(sent, eolRef.current);
+				const before = rawRef.current;
+				const prior = ownedDraft.current;
+				let finish;
+				const ticket = {
+					id: drDraftId(), sent, path, done: new Promise(resolve => { finish = resolve; }),
+				};
+				pendingSave.current = ticket;
+				drPendingSaves.set(path, ticket);
+				const relevant = () => aliveRef.current && livePathRef.current === path && pendingSave.current === ticket;
+				let committed = false;
 				setBusy(true);
-				let ctrl = null; // v1.0.129 (the fourth review): a Host that never answers used to leave the editor busy for good — the save gives up after 20 s and says so
-				let giveUp = null;
-				try {
-					ctrl = typeof AbortController === 'function' ? new AbortController() : null; // v1.0.129 (the fourth review): a Host that never answers used to leave the editor busy for good — the save gives up after 20 s and says so
-					giveUp = ctrl ? setTimeout(() => ctrl.abort(), DR_SAVE_TIMEOUT_MS.value) : null;
-					const res = await fetch(`${ROUTE}/save`, {
-						method: 'POST',
-						headers: { 'content-type': 'application/json' },
-						body: JSON.stringify({ path, baseContent: rawRef.current, content: drToDisk(sent, eolRef.current) }), ...(ctrl ? { signal: ctrl.signal } : {}), // the disk text as it is, the draft in the file's line endings
-					});
-					const data = await res.json().catch(() => ({}));
-					if (giveUp) clearTimeout(giveUp);
-					if (!res.ok) throw Object.assign(new Error(data.error || `${res.status}`), { status: res.status });
-					rawRef.current = drToDisk(sent, eolRef.current);
-					baseRef.current = sent;
-					if (drStashText(readJson(LS.draft(path), null)) === sent) removeDraft(path); // v1.0.104: a stash written while this save was in flight (the user left the document meanwhile) holds NEWER text — it stays
-					setConflict(false); // v1.0.104: this save went through, so nothing is left to stand back from (the autosave used to stay off for the rest of the edit session)
+				const acknowledge = (disk, warning = false) => {
+					committed = true;
+					ticket.disk = disk;
+					// A switch/unmount can stash newer text *after* the POST.
+					// Update only this request's own copy, never a newer editor's.
+					const key = LS.draft(ticket.path);
+					const stash = readJson(key, null);
+					const ours = stash?.pending === ticket.id;
+					const unchanged = prior != null && prior?.at === stash?.at && drStashText(prior) === drStashText(stash)
+						&& drStashBase(prior) === drStashBase(stash) && prior?.pending === stash?.pending;
+					let stashFailed = false;
+					if (ours || unchanged) {
+						if (unchanged || drStashText(stash) === sent) removeDraft(ticket.path);
+						else if (ours && drStashBase(stash) === drToLf(before)) {
+							const updated = drStash(stash.text, sent);
+							stashFailed = !writeJson(key, updated);
+							if (!stashFailed) ticket.rebased = updated;
+							if (stashFailed && !relevant()) drStashFailedPending = true;
+						}
+					}
+					if (kindOf(ticket.path) === 'markdown' && insideRoot(ticket.path, readJson(LS.notesRoot, null))) invalidateWikiNoteLists(true);
+					if (!relevant()) return;
+					ownedDraft.current = ticket.rebased ?? null;
+					setBase(disk);
 					setAutoPaused(false);
-					onStatus(opts?.auto ? t('panel.autoSaved') : t('panel.saved')); // v1.0.96: autosave says so
-					onSaved(rawRef.current); // the view's text keeps the file's line endings
-				} catch (e) {
-					if (ctrl?.signal.aborted) { onStatus(`${t('panel.saveFailed')}: ${t('panel.saveTimeout')}`); if (opts?.auto) setAutoPaused(true); return; } // v1.0.129: the Host did not answer in time — the draft stays, the editor is free again
-					if (e.status === 409) {
-						// v1.0.90: the disk version is no longer the baseline and the change event was
-						// missed. The baseline used to be swapped in silently, and the next ⌘S wrote the
-						// draft over whatever had landed on disk (an AI edit, another editor). It stays
-						// put now: the conflict bar takes over — diff, merge, reload or keep editing.
-						const fresh = await fetchFile(path, 'text').catch(() => null);
-						if (!aliveRef.current || livePathRef.current !== path) return; // v1.0.104: the document was switched (or the panel left) while this was answered — its conflict is not the next document's
-						if (fresh !== null && drToLf(fresh) === sent) { // the disk already holds this text, whatever its line endings
-							baseRef.current = sent; // the disk already holds this very text: saved
-							setConflict(false); // v1.0.104: the disk holds this text — nothing is left to stand back from
-							if (drStashText(readJson(LS.draft(path), null)) === sent) removeDraft(path);
-							onStatus(opts?.auto ? t('panel.autoSaved') : t('panel.saved'));
-							onSaved(sent);
-						} else {
+					onStatus(t(warning ? 'panel.histWarning' : opts?.auto ? 'panel.autoSaved' : 'panel.saved')
+						+ (stashFailed ? ' · ' + t('panel.draftStashFailed') : ''));
+					onSaved(disk);
+				};
+				try {
+					const data = await drSaveDeadline(async signal => {
+						const res = await fetch(ROUTE + '/save', {
+							method: 'POST', signal,
+							headers: { 'content-type': 'application/json' },
+							body: JSON.stringify({ path, baseContent: before, content: raw, ...(opts?.auto ? { source: 'autosave' } : {}) }),
+						});
+						const body = await res.json().catch(() => null);
+						if (!res.ok) throw Object.assign(new Error(body?.error || String(res.status)), { status: res.status });
+						if (body?.ok !== true) throw new Error(t('panel.saveUnconfirmed'));
+						return body;
+					});
+					acknowledge(raw, data.history?.saved === false || !!data.history?.error);
+				} catch (error) {
+					if (!relevant()) return;
+					if (error.status === 409) {
+						// Treat the disk as authoritative only if its exact normalized
+						// text matches the submitted snapshot. The re-read also has a
+						// deadline, even for a bridge which ignores AbortSignal.
+						const disk = await drSaveDeadline(signal => fetchFile(path, 'text', signal)).catch(() => null);
+						if (!relevant()) return;
+						if (disk !== null && drToLf(disk) === sent) acknowledge(disk);
+						else {
 							setConflict(true);
 							onStatus(t('panel.saveConflict'));
 							onConflictRef.current?.(path);
 						}
 					} else {
-						onStatus(`${t('panel.saveFailed')}: ${e.message}`);
-						if (opts?.auto) setAutoPaused(true); // v1.0.104: a failed autosave used to be retried every two seconds for as long as the document stayed dirty (a deleted file: a 404 every two seconds); the next keystroke lets it try again
+						onStatus(t('panel.saveFailed') + ': ' + (error.name === 'TimeoutError' ? t('panel.saveTimeout') : error.message));
+						if (opts?.auto) setAutoPaused(true);
 					}
 				} finally {
-					setBusy(false);
+					if (relevant()) setBusy(false);
+					if (pendingSave.current === ticket) pendingSave.current = null;
+					if (drPendingSaves.get(path) === ticket) drPendingSaves.delete(path);
+					finish(committed);
 				}
 			}, [editing, busy, draft, path, onSaved, onStatus, t]);
+
 						const saveRef = useRef(save);
 						saveRef.current = save;
 						// v1.0.96: autosave (opt-in) — two seconds after the last keystroke. A save in flight holds the timer
@@ -11474,8 +13939,8 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			useEffect(() => {
 				const prev = lastPathRef.current;
 				lastPathRef.current = path;
-				if (prev !== path && editing && draft !== baseRef.current) {
-					if (!writeJson(LS.draft(prev), drStash(draft, baseRef.current)) && !stashWarnedRef.current) { stashWarnedRef.current = true; onStatus(t('panel.draftStashFailed')); } // v1.0.104: the only crash net when autosave is off — its failure was silent
+				if (prev !== path && editing && keepDraft(draft, baseRef.current)) {
+					if (!writeJson(LS.draft(prev), stash(draft, baseRef.current)) && !stashWarnedRef.current) { stashWarnedRef.current = true; onStatus(t('panel.draftStashFailed')); } // v1.0.104: the only crash net when autosave is off — its failure was silent
 					}
 				setEditing(false);
 				setBusy(false);
@@ -11501,7 +13966,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			useEffect(() => {
 				if (!editing) return undefined;
 				const timer = setTimeout(() => {
-					if (draftRef.current !== baseRef.current && !writeJson(LS.draft(path), drStash(draftRef.current, baseRef.current)) && !stashWarnedRef.current) { stashWarnedRef.current = true; onStatus(t('panel.draftStashFailed')); }
+					if (keepDraft(draftRef.current, baseRef.current) && !writeJson(LS.draft(path), stash(draftRef.current, baseRef.current)) && !stashWarnedRef.current) { stashWarnedRef.current = true; onStatus(t('panel.draftStashFailed')); }
 				}, 800);
 				return () => clearTimeout(timer);
 			}, [editing, path, draft]);
@@ -11516,7 +13981,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			const pathRef = useRef(path);
 			pathRef.current = path;
 			useEffect(() => () => {
-				if (editingRef.current && draftRef.current !== baseRef.current && !writeJson(LS.draft(pathRef.current), drStash(draftRef.current, baseRef.current))) drStashFailedPending = true; // v1.0.129: said at the next mount — the panel is gone here
+				if (editingRef.current && keepDraft(draftRef.current, baseRef.current) && !writeJson(LS.draft(pathRef.current), stash(draftRef.current, baseRef.current))) drStashFailedPending = true; // v1.0.129: said at the next mount — the panel is gone here
 			}, []);
 			// v1.0.79: tell the Host whether this file has unsaved edits ({ path, dirty } on
 			// /active) so a write tool about to touch it can ask the user first. Only the
@@ -11611,80 +14076,203 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				 * (`[[name]]`, or `[[folder/name]]` when the name is not unique; `![[` stays an embed), Esc closes. The
 				 * completion goes in as a keystroke would — setRangeText and an input event — so each editor commits,
 				 * undoes and re-splits it its own way. While it is open the keys are taken before the editors see them. */
-				function WikiAutocomplete({ t }) {
+				function WikiAutocomplete({ t, path, draft }) {
 					const [st, setSt] = useState(null); // { el, from, caret, typed, query, embed, items, index, point }
 					const stRef = useRef(st);
 					stRef.current = st;
+					const live = useRef({ path, draft });
+					live.current = { path, draft };
+					const intent = useRef(0);
+					const pendingEditor = useRef(null);
+					const checking = useRef(null);
+					const remote = useRef(null);
 					const setBoth = (next) => { stRef.current = next; setSt(next); };
-					const show = (el, ctx, trig, list) => {
-						const q = trig.query.toLowerCase();
-						const rank = (n) => (n.name.toLowerCase().startsWith(q) ? 0 : n.name.toLowerCase().includes(q) ? 1 : 2);
-						const items = list
-							.filter((n) => !/[[\]#|]/u.test(n.name)) // v1.0.104: a name with ] | # [ made a link that does not resolve back
-							.filter((n) => !q || n.name.toLowerCase().includes(q) || n.rel.toLowerCase().includes(q))
-							.sort((a, b) => rank(a) - rank(b) || a.rel.length - b.rel.length || (a.rel < b.rel ? -1 : 1))
-							.slice(0, 8);
-						if (items.length === 0) { setBoth(null); return; }
-						setBoth({ el, from: trig.from, caret: trig.caret, typed: trig.typed, query: trig.query, embed: trig.embed, items, index: 0, point: drCaretPoint(el), apply: typeof ctx.apply === 'function' ? ctx.apply : null });
+					const showAnchors = (el, ctx, trig, data) => {
+						const blockMode = trig.query.startsWith('^');
+						const q = drAnchorLabel(blockMode ? trig.query.slice(1) : trig.query);
+						const items = blockMode ? (data.blocks ?? []).map(b => ({
+							path: data.path ?? live.current.path, name: '^' + b.id, context: 'L' + b.line,
+							rel: trig.target + '#^' + b.id, fragment: b.ambiguous ? null : '^' + b.id, anchorLine: b.markerLine,
+						})) : (data.headings ?? []).filter(h => h.text).map(h => ({
+							path: data.path ?? live.current.path, name: h.text, context: h.parents.join(' › ') || ('L' + h.line),
+							rel: trig.target + '#' + (h.fragment || h.text), fragment: h.fragment, anchorLine: h.line,
+						}));
+						const rank = n => drAnchorLabel(n.name).startsWith(q) ? 0 : 1;
+						const choices = items.filter(n => !q || drAnchorLabel(n.name + ' ' + n.context + ' ' + n.rel).includes(q))
+							.sort((a, b) => rank(a) - rank(b) || a.anchorLine - b.anchorLine).slice(0, 8);
+						if (!choices.length) { setBoth(null); return; }
+						setBoth({ ...trig, el, items: choices, anchors: true, index: 0, point: drCaretPoint(el),
+							apply: typeof ctx.apply === 'function' ? ctx.apply : null });
+					};
+					const show = (el, ctx, trig, list, enrich = false) => {
+						const q = findFold(trig.query);
+						const matched = [];
+						for (const note of list ?? []) {
+							if (/[[\]#|\r\n\\]/u.test(note.name) || /[[\]#|\r\n\\]/u.test(note.rel)) continue;
+							const name = findFold(note.name), rel = findFold(note.rel);
+							const rank = name === q ? 0 : name.startsWith(q) ? 2 : name.includes(q) ? 4 : rel.includes(q) ? 6 : Infinity;
+							const alias = matchingAlias(note.aliases, q);
+							const byAlias = alias && alias.rank < rank;
+							if (!byAlias && !Number.isFinite(rank)) continue;
+							matched.push({ note: byAlias ? { ...note, matchedAlias: alias.label } : note, rank: byAlias ? alias.rank : rank });
+						}
+						const items = matched.sort((a, b) => a.rank - b.rank || a.note.rel.length - b.note.rel.length ||
+							(a.note.rel < b.note.rel ? -1 : 1)).slice(0, 8).map(m => m.note);
+						if (!items.length) { setBoth(null); return; }
+						const old = stRef.current;
+						const preserve = enrich && old?.el === el && old.typed === trig.typed && old.navigated;
+						const i = preserve ? items.findIndex(note => note.path === old.items[old.index]?.path) : 0;
+						setBoth({ ...trig, el, items, index: Math.max(0, i), navigated: preserve && i >= 0, point: drCaretPoint(el),
+							apply: typeof ctx.apply === 'function' ? ctx.apply : null });
 					};
 					const update = (el, ctx = {}) => {
+						const id = ++intent.current;
+						checking.current?.abort();
 						if (!el || !el.isConnected || el.disabled) { setBoth(null); return; }
 						const caret = el.selectionStart ?? 0;
 						const trig = el.selectionEnd === caret ? drWikiTrigger(el.value, caret) : null;
+						const focused = document.activeElement === el;
+						const currentPath = live.current.path;
+						pendingEditor.current = trig ? el : null;
 						if (!trig || ctx.code === true) { setBoth(null); return; }
-						wikiNotesLoad().then((list) => {
-							if (stRef.current?.el === el && stRef.current.typed === trig.typed) return; // already showing this
-							if ((el.selectionStart ?? 0) !== caret || el.value.slice(trig.from + 2, trig.caret) !== trig.typed || !el.isConnected) return; // the caret moved on (what was typed sits between the brackets)
-							show(el, ctx, trig, list);
+						const stillTyping = () => id === intent.current && live.current.path === currentPath && el.isConnected
+							&& (!focused || document.activeElement === el) && el.selectionStart === caret && el.selectionEnd === caret
+							&& el.value.slice(trig.from + 2, trig.end) === trig.typed + trig.suffix;
+						if (trig.target === null) {
+							let enriched = false;
+							wikiNotesLoad().then(list => { if (!enriched && stillTyping()) show(el, ctx, trig, list); });
+							if (trig.query) wikiNotesLoad(true).then(list => {
+								if (!list || !stillTyping()) return;
+								enriched = true;
+								show(el, ctx, trig, list, true);
+							});
+							return;
+						}
+						if (!trig.target) {
+							// Re-read the editor's draft after React commits the input.
+							Promise.resolve().then(() => {
+								if (stillTyping()) showAnchors(el, ctx, trig, drNoteAnchors(live.current.draft));
+							});
+							return;
+						}
+						const dir = currentPath?.slice(0, currentPath.lastIndexOf('/')) || '/';
+						const params = new URLSearchParams({ target: trig.target, from: dir });
+						const key = params.toString();
+						if (remote.current?.key !== key || remote.current.expires <= Date.now()) {
+							remote.current?.controller.abort();
+							const controller = new AbortController();
+							const timer = setTimeout(() => controller.abort(), 8000);
+							const promise = fetch(ROUTE + '/wiki-anchors?' + key, { signal: controller.signal })
+								.then(async res => res.ok ? res.json() : null)
+								.catch(() => null).finally(() => clearTimeout(timer));
+							remote.current = { key, promise, controller, expires: Date.now() + 3000 };
+						}
+						remote.current.promise.then(data => {
+							if (stillTyping()) {
+								if (data && Array.isArray(data.headings) && Array.isArray(data.blocks)) showAnchors(el, ctx, trig, data);
+								else setBoth(null);
+							}
 						});
 					};
-					const pick = (i) => {
+					const pick = async (i) => {
 						const s = stRef.current;
-						if (!s || !s.items[i]) return;
-						const n = s.items[i];
+						const choice = s?.items[i];
+						if (!choice || s.pending || (s.anchors && !choice.fragment)) return;
 						const el = s.el;
-						if (!el.isConnected || el.value.slice(s.from + 2, s.caret) !== s.typed) { setBoth(null); return; } // the line changed under the popup
-						const unique = s.items.length === 1 || !wikiNotes.list?.some((x) => x.path !== n.path && x.name.toLowerCase() === n.name.toLowerCase());
-						const text = `${s.embed ? '![[' : '[['}${unique ? n.name : n.rel}]]`;
+						const intact = () => el.isConnected && el.value.slice(s.from + 2, s.end) === s.typed + s.suffix;
+						if (!intact()) { setBoth(null); return; } // the line changed under the popup
+						const library = readJson(LS.notesRoot, null);
+						const indexed = (wikiNotes.fields?.root === library ? wikiNotes.fields?.list : null) ?? wikiNotes.names?.list;
+						const unique = !choice.matchedAlias && !/\.(?:md|markdown)$/iu.test(choice.name) &&
+							!indexed?.some(x => x.path !== choice.path && findFold(x.name) === findFold(choice.name));
+						let target = s.anchors ? choice.rel : unique ? choice.name : choice.rel;
+						if (choice.matchedAlias) {
+							// Another path can shadow even a library-relative link because
+							// existing wikilinks check the current note's folder first.
+							const source = live.current.path;
+							const root = readJson(LS.notesRoot, null);
+							if (!insideRoot(choice.path, root)) return;
+							target = choice.path.slice(root.replace(/\/+$/u, '').length + 1);
+							const from = source?.slice(0, source.lastIndexOf('/')) || '/';
+							const token = ++intent.current;
+							const controller = checking.current = new AbortController();
+							const timeout = setTimeout(() => controller.abort(), 8000);
+							const state = { ...s, index: i, pending: true, issue: null };
+							const valid = () => token === intent.current && intact() && source === live.current.path && root === readJson(LS.notesRoot, null);
+							setBoth(state);
+							try {
+								const params = new URLSearchParams({ target, from, fresh: '1' });
+								const res = await fetch(ROUTE + '/resolve?' + params, { signal: controller.signal });
+								const data = await res.json();
+								if (!valid()) return;
+								if (!res.ok || data.status === 'incomplete' || data.status === 'ambiguous' || data.ambiguous || data.path !== choice.path) {
+									setBoth({ ...state, pending: false, issue: 'wikiAliasConflict' });
+									return;
+								}
+							} catch {
+								if (valid()) setBoth({ ...state, pending: false, issue: 'wikiAliasConflict' });
+								return;
+							} finally {
+								clearTimeout(timeout);
+								if (checking.current === controller) checking.current = null;
+							}
+						}
+						const text = (s.embed ? '![[' : '[[') + target + ']]';
+						++intent.current;
 						setBoth(null);
 						el.focus();
-						if (s.apply) s.apply(s.from - (s.embed ? 1 : 0), s.caret, text); // an embed's `!` is replaced too // the editor's own commit path: undo, dirty state and re-splitting stay its business
-						else { el.setRangeText(text, s.from, s.caret, 'end'); el.dispatchEvent(new Event('input', { bubbles: true })); }
-						wwGesture('autocomplete', { wiki: true, embed: s.embed, path: n.path, unique });
+						if (s.apply) s.apply(s.from - (s.embed ? 1 : 0), s.end, text); // keep the editor's own undo and dirty tracking
+						else { el.setRangeText(text, s.from, s.end, 'end'); el.dispatchEvent(new Event('input', { bubbles: true })); }
+						wwGesture('autocomplete', { wiki: true, embed: s.embed, path: choice.path, unique });
 					};
 					useEffect(() => {
-					drWikiAc.current = { update, close: () => setBoth(null) };
-					return () => { drWikiAc.current = null; };
+					const close = () => { ++intent.current; checking.current?.abort(); setBoth(null); };
+					const invalidate = () => { remote.current?.controller.abort(); remote.current = null; close(); };
+					drWikiAc.current = { update, close };
+					window.addEventListener('dsh-doc-reader:fs-change', invalidate);
+					return () => {
+						++intent.current;
+						checking.current?.abort();
+						remote.current?.controller.abort();
+						window.removeEventListener('dsh-doc-reader:fs-change', invalidate);
+						drWikiAc.current = null;
+					};
 				}, []);
 					useEffect(() => {
-					if (!st) return undefined;
-					const onKey = (e) => {
-						if (e.nativeEvent?.isComposing || e.isComposing || e.keyCode === 229) return undefined; // IME first
-						const s = stRef.current;
-						if (!s) return undefined;
-						if (e.target !== s.el || !s.el.isConnected) { setBoth(null); return undefined; } // v1.0.104: a key pressed anywhere but the popup's own editor (the DSH composer, another field) is none of its business — and the popup goes with the focus
-						if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
-							e.preventDefault();
-							e.stopPropagation();
-							const step = e.key === 'ArrowDown' ? 1 : -1;
-							setBoth({ ...s, index: (s.index + step + s.items.length) % s.items.length });
-						} else if (e.key === 'Enter' || e.key === 'Tab') {
-							e.preventDefault();
-							e.stopPropagation();
-							pick(s.index);
-						} else if (e.key === 'Escape') {
-							e.preventDefault();
-							e.stopPropagation();
-							setBoth(null);
-						}
-						return undefined;
-					};
-					document.addEventListener('keydown', onKey, true);
-					const el = st.el; // v1.0.104: the focus moved elsewhere (a click into the chat composer): the popup goes with it
-					const onBlur = () => setBoth(null);
-					el?.addEventListener?.('blur', onBlur);
-					return () => { document.removeEventListener('keydown', onKey, true); el?.removeEventListener?.('blur', onBlur); };
-				}, [st !== null]);
+						const onKey = (e) => {
+							if (e.nativeEvent?.isComposing || e.isComposing || e.keyCode === 229) return;
+							const s = stRef.current;
+							if (!s) {
+								if (e.key === 'Escape' && e.target === pendingEditor.current) ++intent.current;
+								return;
+							}
+							if (e.target !== s.el || !s.el.isConnected) { ++intent.current; checking.current?.abort(); setBoth(null); return; }
+							if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+								e.preventDefault();
+								e.stopPropagation();
+								const step = e.key === 'ArrowDown' ? 1 : -1;
+								if (!s.pending) setBoth({ ...s, index: (s.index + step + s.items.length) % s.items.length, navigated: true });
+							} else if (e.key === 'Enter' || e.key === 'Tab') {
+								e.preventDefault();
+								e.stopPropagation();
+								pick(s.index);
+							} else if (e.key === 'Escape') {
+								e.preventDefault();
+								e.stopPropagation();
+								++intent.current;
+								checking.current?.abort();
+								setBoth(null);
+							}
+						};
+						document.addEventListener('keydown', onKey, true);
+						return () => document.removeEventListener('keydown', onKey, true);
+					}, []);
+					useEffect(() => {
+						const el = st?.el;
+						const onBlur = () => { ++intent.current; checking.current?.abort(); setBoth(null); };
+						el?.addEventListener('blur', onBlur);
+						return () => el?.removeEventListener('blur', onBlur);
+					}, [st?.el]);
 					if (!st) return null;
 					const viewH = typeof window !== 'undefined' ? window.innerHeight : 800;
 					const viewW = typeof window !== 'undefined' ? window.innerWidth : 1200;
@@ -11693,11 +14281,13 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					return h('div', { className: 'dr-wiki-ac', 'data-doc-reader-overlay': '1', 'data-doc-reader-wiki-ac': st.embed ? 'embed' : 'link', role: 'listbox', 'aria-label': t('panel.wikiAc'),
 						style: { position: 'fixed', left: Math.max(8, Math.min(st.point.x, viewW - 320)), ...(up ? { bottom: viewH - st.point.y + 22 } : { top: st.point.y + 6 }), zIndex: 60 },
 						onMouseDown: (e) => e.preventDefault() }, // the editor keeps the caret
-					st.items.map((n, i) => h('div', { key: n.path, className: `dr-wiki-ac-item${i === st.index ? ' is-active' : ''}`, role: 'option', 'aria-selected': i === st.index, 'data-doc-reader-wiki-ac-item': n.rel,
-						onMouseEnter: () => { if (stRef.current?.index !== i) setBoth({ ...stRef.current, index: i }); },
+					st.items.map((n, i) => h('div', { key: st.anchors ? n.path + '#' + n.anchorLine : n.path, 'aria-disabled': st.anchors && !n.fragment || undefined, className: `dr-wiki-ac-item${i === st.index ? ' is-active' : ''}`, role: 'option', 'aria-selected': i === st.index, 'data-doc-reader-wiki-ac-item': n.rel,
+						onMouseEnter: () => { if (!stRef.current?.pending && stRef.current?.index !== i) setBoth({ ...stRef.current, index: i, navigated: true }); },
 						onMouseDown: (e) => { e.preventDefault(); pick(i); } },
-						h('span', { className: 'dr-wiki-ac-name' }, n.name),
-						n.rel !== n.name ? h('span', { className: 'dr-wiki-ac-rel' }, n.rel.slice(0, n.rel.length - n.name.length).replace(/\/$/u, '')) : null)));
+						h('span', { className: 'dr-wiki-ac-name' }, n.matchedAlias || n.name),
+						n.matchedAlias ? h('span', { className: 'dr-wiki-ac-rel', 'data-doc-reader-wiki-alias': '1' }, n.rel) : st.anchors ? h('span', { className: 'dr-wiki-ac-rel' }, n.context + (n.fragment ? '' : ' · ' + t('panel.wikiAnchorAmbiguous'))) : n.rel !== n.name ? h('span', { className: 'dr-wiki-ac-rel' }, n.rel.slice(0, n.rel.length - n.name.length).replace(/\/$/u, '')) : null)),
+						(st.pending || st.issue) && h('div', { className: 'dr-wiki-ac-issue', role: 'status', 'data-doc-reader-wiki-alias-status': st.pending ? 'checking' : 'conflict' },
+							t(st.pending ? 'panel.loading' : 'panel.' + st.issue)));
 				}
 
 				function EditControls({ t, editing, dirty, busy, onEnter, onExit, onSave }) {
@@ -13057,6 +15647,290 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 								mergeable && h(Btn, { title: t('panel.diffMerge'), 'data-doc-reader-diff-merge': '1', onClick: onMerge }, t('panel.diffMerge'))))));
 		}
 
+		// History is library-scoped. The two read panes must never share an
+		// outstanding request with another selection or the previous library.
+		function historyWarning(data, t) {
+			return data.history?.warning || data.history?.error ? ' · ' + t('panel.histIndexWarning') : '';
+		}
+		async function historyRequest(suffix, options = {}) {
+			const response = await fetch(ROUTE + '/history' + suffix, { cache: 'no-store', ...options });
+			const data = await response.json().catch(() => null);
+			if (!response.ok || !data?.ok) throw Object.assign(new Error('history'), { status: response.status });
+			return data;
+		}
+		function useHistoryRead(suffix, revision) {
+			const [reply, setReply] = useState(null);
+			useEffect(() => {
+				if (suffix == null) return;
+				let alive = true;
+				const ctrl = new AbortController();
+				const timer = setTimeout(() => ctrl.abort(), 20000);
+				historyRequest(suffix, { signal: ctrl.signal })
+					.then(data => { if (alive) setReply({ suffix, revision, data }); })
+					.catch(() => { if (alive) setReply({ suffix, revision, error: true }); })
+					.finally(() => clearTimeout(timer));
+				return () => { alive = false; clearTimeout(timer); ctrl.abort(); };
+			}, [suffix, revision]);
+			return reply?.suffix === suffix && reply?.revision === revision ? reply : null;
+		}
+		function VersionText({ text, other, t }) {
+			const diff = useMemo(() => {
+				if (other == null || other === text) return null;
+				if (text.length + other.length > 300000 || (text.match(/\n/g)?.length || 0) + (other.match(/\n/g)?.length || 0) > 6000) return false;
+				const rows = diffLines(other, text);
+				return rows.length > 4000 ? false : rows;
+			}, [text, other]);
+			if (diff === false) return h(React.Fragment, null,
+				h('div', { className: 'dr-history-hint' }, t('panel.histLarge')),
+				h('div', { className: 'dr-h-split' }, h('pre', null, other), h('pre', null, text)));
+			if (!diff) return h('pre', { 'data-version-text': '1' }, other === text ? t('panel.histSame') : text || t('panel.histNone'));
+			return h(React.Fragment, null, h('div', { className: 'dr-history-hint' }, t('panel.histDirection')),
+				h('pre', { 'data-version-diff': '1' }, diff.map((r, i) =>
+					h('span', { key: i, className: 'dr-h-' + r.type }, (r.type === 'add' ? '+ ' : r.type === 'del' ? '− ' : '  ') + r.text + (r.text.endsWith('\n') ? '' : ' ↵\n')))));
+		}
+		function HistoryCapacity({ busy, setBusy, t }) {
+			const [mode, setMode] = useState('expired');
+			const [revision, setRevision] = useState(0);
+			const [selected, setSelected] = useState(null);
+			const [status, setStatus] = useState(null);
+			const limit = useHistoryRead(mode === 'latest' ? '/capacity?keep=latest' : '/capacity', revision);
+			const { cleanup, usage, limits } = limit?.data ?? {};
+			const sending = useRef(false);
+			const mounted = useRef(false);
+			useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
+			const amount = n => n < 1024 ? n + ' B' : n < 1024 * 1024 ? (n / 1024).toFixed(1) + ' KiB' : (n / 1048576).toFixed(1) + ' MiB';
+			const summary = (key, data) => t('panel.' + key).replace('{n}', String(data.entries)).replace('{size}', amount(data.bytes));
+			const valid = usage && limits && cleanup && typeof cleanup.token === 'string' && !!cleanup.token &&
+				[usage, limits, cleanup].every(record => Number.isSafeInteger(record.entries) && record.entries >= 0 &&
+					Number.isSafeInteger(record.bytes) && record.bytes >= 0) && cleanup.entries <= usage.entries && cleanup.bytes <= usage.bytes;
+			const confirming = valid && selected === cleanup.token;
+			const cancel = useRef(null);
+			const review = useRef(null);
+			const cancelCleanup = () => {
+				setSelected(null);
+				requestAnimationFrame(() => review.current?.focus());
+			};
+			useLayoutEffect(() => {
+				if (confirming) cancel.current?.focus();
+			}, [confirming]);
+			const submit = async () => {
+				if (!confirming || !cleanup.entries || busy || sending.current) return;
+				sending.current = true; setBusy(true); setStatus(null);
+				try {
+					const reply = await drSaveDeadline(signal => historyRequest('/capacity', {
+						method: 'POST', headers: { 'content-type': 'application/json' }, signal,
+						body: JSON.stringify({ token: selected, ...(mode === 'latest' ? { keep: 'latest' } : {}) }),
+					}));
+					if (!mounted.current) return;
+					if (reply.removed?.entries !== cleanup.entries || reply.removed?.bytes !== cleanup.bytes) throw new Error('cleanup');
+					setStatus(summary('histFreed', reply.removed) + (reply.warning ? ' · ' + t('panel.histCleanupPartial') : ''));
+				} catch (error) {
+					if (mounted.current) setStatus(t(error?.status === 409 ? 'panel.histPlanChanged' : 'panel.histCleanupFailed'));
+				} finally {
+					sending.current = false;
+					if (mounted.current) { setSelected(null); setBusy(false); setRevision(n => n + 1); }
+				}
+			};
+			const meter = (label, value, max, format) => h('div', { className: 'dr-cap-meter' },
+				h('div', null, h('span', null, t('panel.' + label)), h('b', null, format(value) + ' / ' + format(max))),
+				h('progress', { value, max, 'aria-label': t('panel.' + label) }));
+			return h('div', { className: 'dr-cap', 'data-history-capacity': '1', onKeyDown: e => {
+				if (e.key === 'Escape' && confirming && !busy) { e.preventDefault(); cancelCleanup(); }
+			} }, h('h3', null, t('panel.histCapacity')),
+			!limit ? h('p', null, t('panel.loading')) : !valid ? h('p', { role: 'alert' }, t('panel.histReadError')) :
+				h(React.Fragment, null,
+					meter('histVersions', usage.entries, limits.entries, String),
+					meter('histStorage', usage.bytes, limits.bytes, amount),
+					h('p', null, t('panel.histLimits').replace('{days}', String(limits.ageDays)).replace('{n}', String(limits.perNote))),
+					h('label', null, t('panel.histCleanupRule'), ' ',
+						h('select', { disabled: busy, value: mode, 'data-history-keep': '1', onChange: e => {
+							setMode(e.target.value); setSelected(null); setStatus(null); setRevision(n => n + 1);
+						} }, h('option', { value: 'expired' }, t('panel.histExpired')), h('option', { value: 'latest' }, t('panel.histLatest')))),
+					h('p', { 'data-history-removable': cleanup.entries }, summary('histReclaim', cleanup)),
+					confirming ? h('div', { className: 'dr-cap-confirm' },
+						h('strong', { role: 'alert' }, summary('histPermanent', cleanup)),
+						h('div', null,
+							h('button', { ref: cancel, className: 'dr-btn', type: 'button', disabled: busy, onClick: cancelCleanup }, t('panel.cancel')),
+							h('button', { className: 'dr-btn', type: 'button', disabled: busy, 'data-history-confirm': '1', onClick: submit },
+								t(busy ? 'panel.histCleaning' : 'panel.histConfirmCleanup')))) :
+						h('button', { ref: review, className: 'dr-btn', type: 'button', disabled: busy || !cleanup.entries, 'data-history-clean': '1',
+							onClick: () => { setSelected(cleanup.token); setStatus(null); } }, t('panel.histCleanup'))),
+			status && h('p', { role: 'status', 'data-history-result': '1' }, status));
+		}
+
+
+		function RetainedDrafts({ root, path, revision, t }) {
+			const [index, pick] = useState(0);
+			const [message, setMessage] = useState('');
+			const [change, refresh] = useState(0);
+			const drafts = useMemo(() => retainedDrafts(root, path), [root, path, revision, change]);
+			const selected = drafts[index] ?? drafts[0];
+			const copy = useLatestCopy();
+			const forget = () => {
+				if (!selected || !window.confirm(t('panel.draftRemoveConfirm') + '\n' + selected.rel)) return;
+				try {
+					const current = readJson(selected.key, null);
+					if (current?.text !== selected.text || current?.path !== selected.path) throw new Error();
+					localStorage.removeItem(selected.key);
+					pick(0); refresh(n => n + 1); setMessage('');
+				} catch { setMessage(t('panel.draftMigrationFailed')); }
+			};
+			return h('div', { className: 'dr-history-body', 'data-retained-drafts': '1' },
+				h('div', { className: 'dr-history-index' }, h('div', null, drafts.map((d, i) => h('button', {
+					key: d.key, type: 'button', className: 'dr-history-entry', 'aria-pressed': selected === d,
+					onClick: () => { pick(i); setMessage(''); },
+				}, h('b', null, d.rel), h('small', null, new Date(d.at).toLocaleString()))))),
+				h('div', { className: 'dr-history-main' },
+					h('div', { className: 'dr-history-hint' }, t(selected ? 'panel.draftRetainedHint' : 'panel.histEmpty')),
+					selected && h(React.Fragment, null,
+						h('div', { className: 'dr-history-tools' },
+							h('button', { type: 'button', className: 'dr-btn', disabled: !selected.text,
+								onClick: async () => {
+									const ok = await copy(selected.text);
+									if (ok != null) setMessage(t(ok ? 'panel.copied' : 'panel.copyFailed'));
+								} }, t('panel.histCopy')),
+							h('button', { type: 'button', className: 'dr-btn', onClick: forget }, t('panel.draftRemove')),
+							h('span', { role: 'status' }, message)),
+						h('pre', { 'data-retained-text': '1' }, selected.text || t('panel.histNone')))));
+		}
+
+
+		function VersionHistory({ path, root, t, onClose, onDone, dirty, onOpen }) {
+			const local = insideRoot(path, root) && kindOf(path) === 'markdown';
+			const [scope, setScope] = useState(local ? 'note' : 'all');
+			const [filter, setFilter] = useState('');
+			const [revision, changeRevision] = useState(0);
+			const [choice, setChoice] = useState(null);
+			const [compare, setCompare] = useState('');
+			const [rel, setRel] = useState('');
+			const [confirming, confirm] = useState(false);
+			const [busy, setBusy] = useState(false);
+			const [message, setMessage] = useState('');
+			const [saved, setSaved] = useState(null);
+			const alive = useRef(false), posting = useRef(false), pane = useRef(null);
+			const copy = useLatestCopy();
+			const latest = useRef(0);
+			const special = scope === 'drafts' || scope === 'capacity';
+			const list = useHistoryRead(special ? null : scope === 'note' ? '?path=' + encodeURIComponent(path) : scope === 'legacy' ? '?legacy=1' : '', revision);
+			const entries = Array.isArray(list?.data?.entries) ? list.data.entries : [];
+			const matches = entries.filter(e => (scope !== 'deleted' || e.deleted) && findFold(e.rel).includes(findFold(filter.trim())));
+			const entry = matches.find(e => e.id === choice) || matches[0];
+			const read = id => '/read?id=' + encodeURIComponent(id);
+			const info = useHistoryRead(entry ? read(entry.id) : null, revision);
+			const reference = useHistoryRead(compare && compare !== 'disk' ? read(compare) : null, revision);
+			const snapshot = info?.data;
+			const ready = !!entry && snapshot?.entry?.id === entry.id && typeof snapshot.text === 'string';
+			const blocked = ready && !!snapshot.path && (snapshot.current?.blocked || dirty(snapshot.path));
+			const warning = saved?.missing || snapshot?.missing || [];
+			const when = e => new Date(e.at).toLocaleString() + '.' + String(e.at % 1000).padStart(3, '0');
+			const reason = e => t('panel.hist_' + e.reason);
+			const reset = () => {
+				latest.current++; confirm(false); setCompare(''); setSaved(null); setMessage(''); setRel('');
+			};
+			const refresh = () => { reset(); changeRevision(n => n + 1); };
+			useLayoutEffect(() => {
+				alive.current = true;
+				const old = document.activeElement;
+				pane.current?.querySelector('select')?.focus();
+				return () => { alive.current = false; if (old?.isConnected) old.focus?.({ preventScroll: true }); };
+			}, []);
+			const write = async mode => {
+				if (!ready || posting.current || saved) return;
+				if (mode === 'restore' && (!confirming || !snapshot.current || !snapshot.path || blocked || dirty(snapshot.path))) { confirm(false); return; }
+				let target;
+				if (entry.legacy) {
+					const file = rel.trim();
+					if (mode !== 'copy' || !/\.(md|markdown|txt)$/iu.test(file) || file.split('/').some(s => !s || s.startsWith('.') || /[\\:]/u.test(s))) {
+						setMessage(t('panel.histDraftPath')); return;
+					}
+					target = root.replace(/\/+$/u, '') + '/' + file;
+					if (dirty(target)) { setMessage(t('panel.histDirty')); return; }
+				}
+				posting.current = true; latest.current++;
+				setBusy(true); setMessage(''); confirm(false);
+				const ctrl = new AbortController();
+				const timeout = setTimeout(() => ctrl.abort(), 30000);
+				try {
+					const data = await historyRequest('/restore', { method: 'POST', signal: ctrl.signal,
+						headers: { 'content-type': 'application/json' },
+						body: JSON.stringify({ id: entry.id, mode, expectedVersion: snapshot.current?.version, path: target }) });
+					if (!alive.current) return;
+					if (!data.path || !insideRoot(data.path, root) || data.path === root ||
+						data.path.split('/').some(part => part === '.' || part === '..' || /[\\\0]/u.test(part))) throw new Error('path');
+					setSaved({ ...data, mode });
+					onDone(data.path, mode);
+				} catch (e) {
+					if (alive.current) setMessage(t(e.status === 409 ? 'panel.histChanged' : 'panel.histWriteError'));
+				} finally {
+					clearTimeout(timeout); posting.current = false;
+					if (alive.current) setBusy(false);
+				}
+			};
+			const error = list?.error || info?.error || reference?.error;
+			const key = e => {
+				e.stopPropagation();
+				if (e.key === 'Escape' && !busy && !e.defaultPrevented) { if (confirming) confirm(false); else onClose(); }
+				if (e.key !== 'Tab') return;
+				const all = [...pane.current.querySelectorAll('button:enabled,select:enabled,input:enabled')];
+				if (!all.length) return;
+				const first = all[0], last = all.at(-1);
+				if ((e.target === first && e.shiftKey) || (e.target === last && !e.shiftKey)) {
+					e.preventDefault(); (e.shiftKey ? last : first).focus();
+				}
+			};
+			const button = (id, label, action, disabled = false, primary = false) => h('button', {
+				type: 'button', 'data-version-action': id, className: 'dr-btn' + (primary ? ' dr-h-go' : ''), disabled: busy || disabled, onClick: action,
+			}, t('panel.' + label));
+			const show = text => h('div', { className: 'dr-history-hint' }, text);
+			const done = saved && (t(saved.mode === 'copy' ? 'panel.histNewDone' : 'panel.histDone') + ' · ' + saved.path.slice(root.replace(/\/+$/, '').length + 1));
+			return h('div', { className: 'dr-overlay', 'data-doc-reader-overlay': '1', onMouseDown: e => { if (!busy && !confirming && e.target === e.currentTarget) onClose(); } },
+				h('section', { className: 'dr-history', role: 'dialog', ref: pane, 'aria-modal': true, 'aria-label': t('panel.versions'), onKeyDown: key },
+					h('header', null, h('strong', null, Glyph.clock(18), t('panel.versions')),
+						h('select', { disabled: busy, 'data-version-scope': '1', 'aria-label': t('panel.versions'), value: scope, onChange: e => {
+							refresh(); setFilter(''); setChoice(null); setScope(e.target.value);
+						} }, [['note','histNote'],['all','histAll'],['deleted','histDeleted'],['legacy','histLegacy'],['drafts','retainedDrafts'],['capacity','histCapacity']].filter(([v]) => v !== 'note' || local)
+							.map(([v,k]) => h('option', { key: v, value: v }, t('panel.' + k)))),
+						button('refresh','blRefresh',refresh), button('close','close',onClose)),
+					scope === 'drafts' ? h(RetainedDrafts, { root, path, revision, t }) :
+					scope === 'capacity' ? h(HistoryCapacity, { key: revision, busy, setBusy, t }) :
+					h('div', { className: 'dr-history-body' },
+						h('div', { className: 'dr-history-index' },
+							h('input', { type: 'search', placeholder: t('panel.histSearch'), value: filter, disabled: busy, onChange: e => { reset(); setFilter(e.target.value); setChoice(null); } }),
+							list?.data?.truncated && show(t('panel.histPartial')),
+							h('div', null, matches.map(e => h('button', { key: e.id, type: 'button', className: 'dr-history-entry', 'data-version-entry': e.id,
+								disabled: busy, 'aria-pressed': e === entry, onClick: () => { reset(); setChoice(e.id); } },
+								h('b', null, e.rel), h('small', null, when(e)), h('small', null, reason(e), ' · ', e.bytes, ' B'))))),
+						h('div', { className: 'dr-history-main' },
+							!list || (entry && !info) ? show(t('panel.loading')) : !entry && !error ? show(t('panel.histEmpty')) : null,
+							error && h('div', { role: 'alert', className: 'dr-history-hint' }, t('panel.histReadError')),
+							ready && h(React.Fragment, null,
+								h('div', { className: 'dr-history-tools' }, t('panel.histCompare'),
+									h('select', { disabled: busy, 'data-version-compare': '1', value: compare, 'aria-label': t('panel.histCompare'), onChange: e => { confirm(false); setCompare(e.target.value); } },
+										h('option', { value: '' }, t('panel.histPreview')),
+										snapshot.current?.exists && h('option', { value: 'disk' }, t('panel.histDisk')),
+										entries.filter(e => e !== entry).map(e => h('option', { value: e.id, key: e.id }, e.rel + ' · ' + when(e) + ' · ' + reason(e))))),
+								entry.legacy && show(t('panel.histLegacyInfo')),
+								warning.length > 0 && show(t('panel.histMissing') + ' · ' + warning.join('、')),
+								compare && compare !== 'disk' && !reference?.data ? !reference?.error && show(t('panel.loading')) :
+									h(VersionText, { key: entry.id + compare, text: snapshot.text, other: compare === 'disk' ? snapshot.current?.text : reference?.data?.text, t })))),
+					!special && h('footer', null,
+						h('div', { className: 'dr-h-message', role: 'status' },
+							done ? done + (saved.warning ? ' · ' + t('panel.histIndexWarning') : '') : message || (busy ? t('panel.saving') : blocked ? t(snapshot.current?.blocked ? 'panel.histUnavailable' : 'panel.histDirty') : confirming ?
+								t(snapshot.current.exists ? 'panel.histPrompt' : 'panel.histRevive') + ' ' + entry.rel : null)),
+						ready && (saved ? button('open', 'open', () => { onClose(); onOpen(saved.path); }) : confirming ?
+							h(React.Fragment, null, button('cancel','cancel',() => confirm(false)), button('confirm','histConfirm',() => write('restore'),blocked,true)) :
+							h(React.Fragment, null,
+								entry.legacy && h('input', { placeholder: t('panel.histDraftPath'), value: rel, disabled: busy, onChange: e => setRel(e.target.value) }),
+								button('copy','histCopy', async () => {
+									const seq = ++latest.current;
+									const ok = await copy(snapshot.text);
+									if (alive.current && seq === latest.current && ok != null) setMessage(t(ok ? 'panel.copied' : 'panel.copyFailed'));
+								}, !snapshot.text),
+								button('new','histNew',() => write('copy'), entry.legacy && !rel.trim()),
+								!entry.legacy && !!snapshot.current && button('restore','histRestore',() => { setMessage(''); confirm(true); }, blocked, true))))));
+		}
+
+
 		// ---------- main panel ----------
 		/** Panel-local translation: honor the language setting when it is not
 		 * "follow DSH" — registered slots (sidebar label etc.) keep following
@@ -13132,6 +16006,8 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				const [browse, setBrowse] = useState(null); // null | { dir? } — the file browser overlay
 				const [settings, setSettings] = useLiveSettings(); // v1.0.129: follows the standard settings page too
 				const localT = useMemo(() => makePanelT(t, settings.lang), [settings.lang]);
+				const [showVersions, setShowVersions] = useState(false);
+				useEffect(() => { setShowVersions(false); }, [path, notesRoot]);
 				const [showSettings, setShowSettings] = useState(false);
 				const [sidebarModel, setSidebarModel] = useState(null);
 				const [contentSideVisible, setContentSideVisible] = useState(() => sessionRef.current.contentSideVisible !== false);
@@ -13177,37 +16053,133 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				const pathRef = useRef(null);
 				pathRef.current = path;
 				const lastOpenPathRef = useRef(null);
-				const open = useCallback(async (p, opts) => {
-					if (!kindOf(p)) { flash(`${localT('panel.error')}: ${localT('panel.unsupported')}`); return; }
-					// verify the file exists before touching the recent list so dead
-					// entries (e.g. pre-rename leftovers) cannot resurrect themselves
-					const seq = ++openSeqRef.current; // a newer open() must win over a slower older probe
+				// Commit history only after a successful open. Stack entries contain
+				// positions and query parameters, never editor text or result pages.
+				const finder = useRef(null);
+				const history = useRef({ back: [], forward: [] });
+				const [, historyChanged] = useState(0);
+				const tripRef = useRef(null);
+				tripRef.current = trip;
+				const sourceRef = useRef(null);
+				const pendingOpen = useRef(null);
+				const scrollToRestore = useRef(undefined);
+				const foldChannel = useRef({ initial: null, capture: null });
+				const foldCache = useRef(new Map());
+				const cancelOpen = useCallback(() => {
+					openSeqRef.current++;
+					pendingOpen.current?.abort();
+					pendingOpen.current = null;
+				}, []);
+				useEffect(() => () => { cancelOpen(); }, [cancelOpen]);
+				const resetHistory = useCallback(() => {
+					cancelOpen();
+					history.current = { back: [], forward: [] };
+					foldCache.current.clear();
+					foldChannel.current.initial = null;
+					setTrip(null);
+					historyChanged(n => n + 1);
+				}, [cancelOpen]);
+				const oldRoot = useRef(notesRoot);
+				useLayoutEffect(() => {
+					if (oldRoot.current && oldRoot.current !== notesRoot) resetHistory();
+					oldRoot.current = notesRoot;
+				}, [notesRoot, resetHistory]);
+				const open = useCallback(async (p, opts = {}) => {
+					wikiIntents.delete(open);
+					cancelOpen();
+					const seq = openSeqRef.current;
+					const stacks = history.current;
+					const direction = opts.nav;
+					const stack = direction && stacks[direction];
+					let at = stack ? stack.length - 1 : -1;
+					let dest = stack?.[at];
+					if (direction && !dest) return false;
+					const valid = () => seq === openSeqRef.current && (!opts.valid || opts.valid());
+					const controller = new AbortController();
+					pendingOpen.current = controller;
+					const timer = setTimeout(() => controller.abort(), 30000);
+					let preloaded = null;
+					let skipped = false;
 					try {
-						const probe = await fetch(FILE_URL(p), { method: 'HEAD' });
-						if (seq !== openSeqRef.current) return;
-						if (!probe.ok) {
-							const detail = await probe.json().catch(() => ({}));
-							flash(`${localT('panel.error')}: ${detail.error || localT('panel.notFound')}`);
-							sessionEditRef.current = false; // v1.0.129 (the fourth review): the restored session's edit flag must not leak into the NEXT document opened
-							return;
+						for (;;) {
+							if (dest) p = dest.path;
+							if (p === null && dest?.search) break;
+							if (!p || !kindOf(p)) throw new Error(localT('panel.unsupported'));
+							const probe = await fetch(FILE_URL(p), { method: 'HEAD', signal: controller.signal });
+							if (!valid()) return false;
+							if (!probe.ok) {
+								if (stack && (probe.status === 404 || probe.status === 410)) {
+									skipped = true;
+									dest = stack[--at];
+									if (dest) continue;
+									stack.length = 0;
+									historyChanged(n => n + 1);
+									flash(localT('panel.navMissing'));
+									return false;
+								}
+								const detail = await probe.json().catch(() => ({}));
+								throw new Error(detail.error || localT('panel.notFound'));
+							}
+							// Do not dismiss a search or move the history cursor if the
+							// Markdown body is unavailable after HEAD.
+							if (kindOf(p) === 'markdown' && (opts.search || dest || opts.backlink || opts.hit || opts.anchor !== undefined)) {
+								preloaded = { path: p, text: await fetchFile(p, 'text', controller.signal) };
+							}
+							break;
 						}
 					} catch (e) {
-						if (seq !== openSeqRef.current) return;
-						flash(`${localT('panel.error')}: ${e.message}`);
-						sessionEditRef.current = false;
-						return;
+						if (valid()) { flash(localT('panel.error') + ': ' + e.message); sessionEditRef.current = false; }
+						return false;
+					} finally {
+						clearTimeout(timer);
+						if (pendingOpen.current === controller) pendingOpen.current = null;
 					}
-					if (opts?.restore) { drRestoreStreak += 1; if (drRestoreStreak > 2) { sessionEditRef.current = false; return; } } else drRestoreStreak = 0; // v1.0.129: a document that crashed the panel twice in a row on reload is not reopened a third time
-					// Commit navigation only after the winning HEAD succeeds.
-					setTrip(opts?.backlink || (opts?.returnTo ? { restore: opts.returnTo } : null));
-					if (opts?.returnTo) { setSideHiddenFor(null); setContentSideVisible(true); }
-					drPendingAnchor = opts?.anchor ? { path: p, id: String(opts.anchor) } : null; // v1.0.94: `[[Note#Heading]]` — the view scrolls once it has rendered
-										pushRecent(p, getSettings().recentLimit);
-										setRecentVersion((v) => v + 1);
-										lastOpenPathRef.current = p;
-										setPath(p);
-										setDraft(p);
-										setSidebarModel(null);
+					if (!valid()) return false;
+					if (opts.restore) { drRestoreStreak++; if (drRestoreStreak > 2) { sessionEditRef.current = false; return false; } } else drRestoreStreak = 0;
+					const old = pathRef.current;
+					const now = {
+						path: old, editing: !!editingRef.current,
+						folds: foldChannel.current.capture?.(),
+						top: contentRef.current?.querySelector('.dr-stage .dr-scroll')?.scrollTop,
+						search: opts.search || finder.current?.snapshot() || null,
+						trip: tripRef.current, restore: opts.backlink || null,
+					};
+					const push = list => {
+						if (!old && !now.search) return;
+						list.push(now);
+						if (list.length > 60) list.shift();
+					};
+					if (stack) {
+						stack.length = at;
+						push(direction === 'back' ? stacks.forward : stacks.back);
+					} else if (!opts.restore && !opts.keepEditing && (old !== p || opts.search || opts.anchor || opts.addSamePathHistory)) {
+						push(stacks.back);
+						stacks.forward.length = 0;
+					}
+					historyChanged(n => n + 1);
+					if (skipped) flash(localT('panel.navMissing'));
+					if (dest?.search) { setShowSide(true); finder.current?.restore(dest.search); }
+					else finder.current?.close();
+					const restore = opts.returnTo || dest?.restore;
+					setTrip(restore ? { restore } : dest?.trip || opts.backlink || (opts.hit ? { hit: opts.hit } : null));
+					if (restore) { setSideHiddenFor(null); setContentSideVisible(true); }
+					scrollToRestore.current = dest?.top;
+					if (old && now.folds) {
+						foldCache.current.delete(old);
+						foldCache.current.set(old, { closed: now.folds.closed });
+						if (foldCache.current.size > 60) foldCache.current.delete(foldCache.current.keys().next().value);
+					}
+					foldChannel.current.initial = dest?.folds
+						? { ...dest.folds, link: dest.search || restore ? null : dest.folds.link }
+						: foldCache.current.get(p) ?? null;
+					sourceRef.current = preloaded;
+					drPendingAnchor = opts.anchor ? { path: p, id: String(opts.anchor) } : null;
+					if (p) { pushRecent(p, getSettings().recentLimit); setRecentVersion(v => v + 1); }
+					lastOpenPathRef.current = p;
+					if (old !== p || dest || opts.hit || opts.anchor) setSidebarModel(null);
+					if (dest) sessionEditRef.current = !!dest.editing;
+					if (old === p && !opts.edit && (dest || opts.hit || opts.anchor)) setReloadKey(k => k + 1);
+
 					// v1.0.88 (rename): the document on screen is about to be replaced by its own
 					// new name while it is being EDITED. The stash only updates 800 ms after the
 					// last keystroke, so the newest words used to stay behind under the old name
@@ -13216,14 +16188,17 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					// edit mode.
 					if (opts?.keepEditing && editingRef.current) {
 						const live = aiEditorRef.current?.getText?.();
-						if (typeof live === 'string' && live !== aiEditorRef.current?.getBase?.()) writeJson(LS.draft(p), drStash(live, aiEditorRef.current?.getBase?.() ?? null));
-						else removeDraft(p);
+						if (typeof live === 'string' && live !== aiEditorRef.current?.getBase?.()) {
+							if (!writeJson(LS.draft(p), drStash(live, aiEditorRef.current?.getBase?.() ?? null))) {
+								flash(localT('panel.draftMigrationFailed')); return false;
+							}
+						} else removeDraft(p);
 						aiEditorRef.current?.discard?.();
 						sessionEditRef.current = true;
 					}
 					if (opts?.carryHiddenFrom) setSideHiddenFor((cur) => (cur === opts.carryHiddenFrom ? p : cur)); // a collapse still in force follows the renamed document
 					setPath(p);
-					setDraft(p);
+					setDraft(p || '');
 					if (opts?.edit) {
 						sessionEditRef.current = true;
 						setSideHiddenFor(p); // brand-new file: start writing at once, the content column out of the way
@@ -13233,7 +16208,24 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 						// Remount explicitly; the [path, reloadKey] effect below retires the flag.
 						if (pathRef.current === p) setReloadKey((k) => k + 1);
 					}
-				}, [flash]);
+					return true;
+				}, [flash, cancelOpen, localT]);
+				const remapHistory = useCallback((from, to) => {
+					if (!from || !to || from === to) return;
+					const shift = p => p === from || p?.startsWith(from + '/') ? to + p.slice(from.length) : p;
+					const update = trip => trip && trip.from ? { ...trip, from: shift(trip.from), to: shift(trip.to) } : trip;
+					for (const stack of Object.values(history.current)) {
+						for (const entry of stack) {
+							entry.path = shift(entry.path);
+							entry.trip = update(entry.trip);
+							entry.restore = update(entry.restore);
+						}
+					}
+					setTrip(update);
+					invalidateWikiNoteLists();
+					embedCache.clear();
+				}, []);
+				const travel = (nav, returnTo) => open(null, { nav, returnTo });
 
 				// consume handoff requests from other panels ("open in reader")
 				const openRef = useRef(open);
@@ -13244,16 +16236,16 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				useEffect(() => {
 					let restoring = false;
 					notifyReaderOpen = () => {
-						const p = pendingReaderOpen;
+						const request = pendingReaderOpen;
 						pendingReaderOpen = null;
-						if (p) void openRef.current(p, restoring ? { restore: true } : undefined);
+						if (request) void openRef.current(request.path, restoring ? { restore: true } : request.options);
 						restoring = false;
 					};
 					// restored session: reopen the last document unless another panel
 					// already requested a handoff (explicit requests always win)
 					if (!pendingReaderOpen) {
 						const last = sessionRef.current.path;
-						if (typeof last === 'string' && kindOf(last)) { pendingReaderOpen = last; restoring = true; }
+						if (typeof last === 'string' && kindOf(last)) { pendingReaderOpen = { path: last }; restoring = true; }
 					}
 					if (drStashFailedPending) { drStashFailedPending = false; setTimeout(() => flash(localT('panel.draftStashFailed')), 500); } // v1.0.129: the stash the last panel could not write
 					notifyReaderOpen(); // pick up a request that arrived before mount
@@ -13318,9 +16310,11 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 						let ev;
 						try { ev = JSON.parse(event.data); } catch { return; }
 						if (!ev || typeof ev.type !== 'string') return;
+						if (ev.type === 'change' && insideRoot(ev.path, readJson(LS.notesRoot, null))) invalidateWikiNoteLists();
 						if (ev.type === 'open' && typeof ev.path === 'string' && ev.path !== pathRef.current) {
 							void openRef.current(ev.path);
 						} else if (ev.type === 'change' && ev.path === pathRef.current) {
+							setRecentVersion(v => v + 1);
 							if (editingRef.current) setExternalChange({ path: ev.path, at: Date.now() });
 							else {
 								setExternalChange(null);
@@ -13335,7 +16329,19 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					};
 					return () => { es.close(); };
 				}, [path, localT, flash]);
-				const reloadFromDisk = (ask = true) => {
+				const reloadFromDisk = async (ask = true) => {
+					const saving = drPendingSaves.get(path);
+					if (saving) {
+						const seq = openSeqRef.current;
+						const owner = aiEditorRef.current?.owner;
+						flash(localT('panel.reloadWaiting'));
+						const success = await saving.done;
+						if (!success || pathRef.current !== path || openSeqRef.current !== seq ||
+							drPendingSaves.has(path) || aiEditorRef.current?.owner !== owner) return;
+						if (aiEditorRef.current?.getText?.() !== saving.sent) {
+							flash(localT('panel.reloadNewDraft')); return;
+						}
+					}
 					// v1.0.90: an unsaved draft is about to be thrown away
 					const live = aiEditorRef.current;
 					if (ask && editingRef.current && live && typeof live.getText === 'function' && live.getText() !== (typeof live.getBase === 'function' ? live.getBase() : live.getText())
@@ -13371,7 +16377,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 							if (editingRef.current) {
 								const editable = activeEditableSelection();
 								const el = editable?.el;
-								if (el && content.contains(el) && editable.text.trim() && editable.text.trim().length <= 4000) {
+								if (el && content.contains(el) && editable.text.trim()) {
 									const box = el.getBoundingClientRect();
 									const point = measureTextareaPoint(el, el.value, el.selectionEnd);
 									if (box && point) {
@@ -13382,10 +16388,9 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 								}
 								setQuoteAt(null); return;
 							}
-							let sel = null;
-							try { sel = window.getSelection(); } catch { sel = null; }
+							const sel = readerDomSelection(content);
 							const text = sel ? String(sel.toString() ?? '') : '';
-							if (!sel || sel.isCollapsed || !text.trim() || text.trim().length > 4000) { setQuoteAt(null); return; }
+							if (!sel || !text.trim()) { setQuoteAt(null); return; }
 							const node = sel.anchorNode;
 							const el = node ? (node.nodeType === 1 ? node : node.parentNode) : null;
 							if (!el || !content.contains(el)) { setQuoteAt(null); return; }
@@ -13404,26 +16409,27 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					document.addEventListener('selectionchange', update);
 					return () => { document.removeEventListener('selectionchange', update); if (timer) clearTimeout(timer); };
 				}, []);
+				const [longQuote, setLongQuote] = useState(null);
+				useEffect(() => { setLongQuote(null); }, [path]);
+				const reportQuote = (key) => flash(localT(key));
 				const quoteNow = async () => {
 					const editable = activeEditableSelection();
-					let sel = null;
-					try { sel = window.getSelection(); } catch { sel = null; }
-					const text = editable ? editable.text : (sel ? String(sel.toString() ?? '') : '');
+					const editorInPanel = editable && contentRef.current?.contains(editable.el);
+					const sel = readerDomSelection(contentRef.current);
+					const text = editorInPanel ? editable.text : String(sel?.toString() ?? '');
 					setQuoteAt(null);
-					if (editable) { try { editable.el.setSelectionRange(editable.el.selectionEnd, editable.el.selectionEnd); } catch { /* fine */ } }
 					if (!text.trim() || typeof path !== 'string') return;
-					const outcome = await quoteSelectionToChat(displayName, text);
-					try { sel?.removeAllRanges?.(); } catch { /* fine */ }
-					flash(outcome === 'chat' ? localT('panel.quotedToChat') : outcome === 'copied' ? localT('panel.quoteCopied') : localT('panel.quoteFailed'));
+					if (editorInPanel) editable.el.setSelectionRange(editable.el.selectionEnd, editable.el.selectionEnd);
+					sel?.removeAllRanges();
+					await quoteSelectionToChat(displayName, text, setLongQuote, reportQuote);
 				};
 
 				// ---------- content context menu ----------
 				const [ctxMenu, setCtxMenu] = useState(null); // { x, y, selection }
 				const openContextMenu = (e) => {
 					if (editingRef.current) { if (e.target.closest?.('a[href]')) e.preventDefault(); return; } // keep the native menu while editing — but not on a link (its "open link" items bypass the whitelist; v1.0.90)
-					let sel = null;
-					try { sel = window.getSelection(); } catch { sel = null; }
-					const selection = (sel ? String(sel.toString() ?? '') : '').trim().slice(0, 2000);
+					const rawSelection = String(readerDomSelection(contentRef.current)?.toString() ?? '');
+					const selection = rawSelection.trim() ? rawSelection : '';
 					e.preventDefault();
 					// v1.0.81: with the host's context-menu service this is the standard menu (its
 					// actions are the contribution registered in apply()). The selection travels in
@@ -13544,7 +16550,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 				// They park a request (requestPanelAction) and this bridge runs the panel's own
 				// function — on mount for a request that arrived earlier, otherwise at once
 				const panelActionsRef = useRef(null);
-				panelActionsRef.current = { searchInDoc, runTranslate, flash };
+				panelActionsRef.current = { searchInDoc, runTranslate, flash, setLongQuote };
 				useEffect(() => {
 					notifyPanelAction = () => {
 						const action = pendingPanelAction;
@@ -13554,6 +16560,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 						if (action.type === 'search' && typeof action.term === 'string' && action.term) live.searchInDoc(action.term);
 						else if (action.type === 'translate' && typeof action.text === 'string' && action.text) live.runTranslate(action.text);
 						else if (action.type === 'flash' && typeof action.message === 'string' && action.message) live.flash(action.message);
+						else if (action.type === 'quote-preview') { setQuoteAt(null); live.setLongQuote(action.preview); }
 					};
 					notifyPanelAction(); // pick up a request that arrived before mount
 					return () => { notifyPanelAction = () => {}; };
@@ -13570,12 +16577,15 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 						});
 						const data = await res.json().catch(() => ({}));
 						if (!res.ok) throw new Error(data.error || `${res.status}`);
-						migratePathKeys(from, data.path); // v1.0.129: the recent list, the position and an unsaved draft
+						remapHistory(from, data.path);
+						const migration = migratePathKeys(from, data.path); // v1.0.129: the recent list, the position and an unsaved draft
 						setRecentVersion((v) => v + 1);
-						flash(`${localT('panel.renameDone')}: ${data.path.slice(data.path.lastIndexOf('/') + 1)}` + drWikiFlash(data.wiki, localT)); // v1.0.102
+						flash(`${localT('panel.renameDone')}: ${data.path.slice(data.path.lastIndexOf('/') + 1)}` + drWikiFlash(data.wiki, localT) + historyWarning(data, localT) + drMigrationNotice(migration, localT)); // v1.0.102
 						// never override a newer explicit open. v1.0.88: an edit session and a collapse
 						// still in force follow the document to its new name
-						if (pathRef.current === from && lastOpenPathRef.current === from) open(data.path, { keepEditing: true, carryHiddenFrom: from });
+						if (!migration.failed && pathRef.current === from && lastOpenPathRef.current === from) {
+							await open(data.path, { keepEditing: true, carryHiddenFrom: from });
+						}
 					} catch (e) {
 						flash(`${localT('panel.renameFailed')}: ${e.message}`);
 					} finally {
@@ -13643,9 +16653,10 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					: null;
 				const viewProps = {
 					path, settings, t: localT, onStatus: flash, onSidebar: setSidebarModel, onOpen: open, onWordCount: setWordCount,
-					externalConflict: externalChange?.path === path,
-					mention: trip?.to === path ? trip.mention : null,
-					returnScroll: trip?.restore?.from === path ? trip.restore.scrollTop : undefined,
+					sourceRef, externalConflict: externalChange?.path === path,
+					mention: trip?.to === path ? trip.mention : trip?.hit || null,
+					foldChannel: foldChannel.current,
+					returnScroll: trip?.restore?.from === path ? trip.restore.scrollTop : scrollToRestore.current,
 					// v1.0.90: a save that found the disk changed raises the conflict bar (diff / merge / reload / keep editing)
 					onConflict: (p) => { if (typeof p === 'string') setExternalChange({ path: p, at: Date.now() }); },
 					autoEdit: sessionEditRef.current,
@@ -13662,8 +16673,13 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					h('style', null, CSS),
 					h('div', { className: 'dr-toolbar' },
 						h('span', { className: 'dr-logo' }, Glyph.logo(16), localT('panel.title')),
+						h('div', { className: 'dr-nav' }, ['back','forward'].map(dir => {
+							const title = localT(dir === 'back' ? 'panel.navBack' : 'panel.navForward');
+							return h('button', { key: dir, type: 'button', className: 'dr-side-toggle', title, 'aria-label': title,
+								'data-dr-nav': dir, disabled: !history.current[dir].length, onClick: () => travel(dir) }, Glyph.chevron(15));
+						})),
 						trip && trip.to === path && h('button', { type: 'button', className: 'dr-btn', 'data-bl-return': '1',
-							onClick: () => open(trip.from, { returnTo: trip }) }, '← ' + localT('panel.blReturn')),
+							onClick: () => history.current.back.at(-1)?.path === trip.from ? travel('back', trip) : open(trip.from, { returnTo: trip }) }, '← ' + localT('panel.blReturn')),
 						typeof path === 'string' && h('span', { className: 'dr-rename' },
 							renameActive
 								? h(RenameInput, {
@@ -13697,6 +16713,8 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 							},
 							...iconHint(localT('panel.copyPath')),
 						}, Glyph.copy(14)),
+						h(Btn, { title: localT('panel.versions'), 'data-open-versions': '1', icon: true, instantTip: true, disabled: !notesRoot,
+							onClick: () => setShowVersions(true), ...iconHint(localT('panel.versions')) }, Glyph.clock(15)),
 						h(Btn, { title: localT('panel.toggleSide'), icon: true, instantTip: true, onClick: () => setShowSide((v) => !v), pressed: showSide, ...iconHint(localT('panel.toggleSide')) }, Glyph.sidebar(14)),
 						h(Btn, { title: localT('panel.settings'), icon: true, instantTip: true, onClick: () => setShowSettings(true), ...iconHint(localT('panel.settings')) }, Glyph.sliders(14))),
 					externalChange && h('div', { className: 'dr-external', role: 'alert' },
@@ -13706,7 +16724,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 						h('button', { className: 'dr-btn', onClick: () => { setExternalChange(null); if (settings?.autosave === true && aiEditorRef.current?.getConflict?.()) flash(localT('panel.autosavePaused')); } }, localT('panel.keepEditing'))), // v1.0.104: the conflict is still there — autosave stands back until it is resolved; it used to go silent for the rest of the session
 					h('div', { className: 'dr-body' },
 						h('div', { className: showSide ? 'dr-side' : 'dr-side-hidden' },
-							h(NotesSidebar, { key: notesRoot ?? 'notes', t: localT, onOpen: open, onFlash: flash, version: recentVersion, settings, onBrowse: openBrowse, root: notesRoot, onCollapse: collapseSide })),
+							h(NotesSidebar, { key: notesRoot ?? 'notes', finder, remap: remapHistory, t: localT, onOpen: open, onFlash: flash, version: recentVersion, settings, onBrowse: openBrowse, root: notesRoot, onCollapse: collapseSide })),
 					h('div', { className: 'dr-content', ref: contentRef, onContextMenu: openContextMenu },
 						h(SideExpandCtx.Provider, { value: !showSide ? expandBtn('') : null },
 						path === null
@@ -13726,7 +16744,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					}),
 					ctxMenu && h('div', { className: 'dr-ctxmenu', style: { left: ctxMenu.x, top: ctxMenu.y }, 'data-doc-reader-menu': '1' },
 						ctxMenu.selection ? h('button', {
-							onClick: () => { const s = ctxMenu.selection; setCtxMenu(null); void quoteSelectionToChat(displayName, s).then((r) => { flash(r === 'chat' ? localT('panel.quotedToChat') : r === 'copied' ? localT('panel.quoteCopied') : localT('panel.quoteFailed')); }); },
+							onClick: () => { const s = ctxMenu.selection; setCtxMenu(null); void quoteSelectionToChat(displayName, s, setLongQuote, reportQuote); },
 						}, localT('panel.quoteToChat')) : null,
 						ctxMenu.selection ? h('button', {
 							onClick: () => { const s = ctxMenu.selection; setCtxMenu(null); void copyText(s).then((ok) => { if (ok !== null) flash(localT(ok ? 'panel.copied' : 'panel.copyFailed')); }); },
@@ -13748,6 +16766,27 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 						// — the webview has a history of serving a stale client.js
 						// across refreshes; one glance answers "old code or real bug"
 						h('span', { className: 'dr-status-ver', style: { opacity: 0.75 } }, `v${CLIENT_VERSION}`)),
+					showVersions && notesRoot && h(VersionHistory, { path, root: notesRoot, t: localT, onClose: () => setShowVersions(false), onOpen: open,
+						dirty: target => {
+							if (typeof drStashText(readJson(LS.draft(target), null)) === 'string') return true;
+							if (pathRef.current !== target || !editingRef.current) return false;
+							const editor = aiEditorRef.current;
+							return !editor || editor.getConflict?.() || editor.getText?.() !== editor.getBase?.();
+						},
+						onDone: (file, mode) => {
+							invalidateWikiNoteLists();
+							embedCache.clear();
+							setRecentVersion(v => v + 1);
+							if (mode !== 'restore' || file !== pathRef.current) return;
+							// The editor could have received input while the write was in flight.
+							const editor = aiEditorRef.current;
+							if (editingRef.current && (!editor || editor.getText?.() !== editor.getBase?.())) {
+								setExternalChange({ path: file, at: Date.now() }); return;
+							}
+							setExternalChange(null);
+							setReloadKey(k => k + 1);
+						} }),
+					longQuote && h(LongQuoteDialog, { state: longQuote, t: localT, dismiss: () => setLongQuote(null), report: reportQuote }),
 					translateState && h(TranslateOverlay, { state: translateState, onClose: () => setTranslateState(null), t: localT, engineLabel: translateState.engineLabel, onRetry: () => { if (lastTranslateTextRef.current) runTranslate(lastTranslateTextRef.current); } }),
 				aiJob && h(AiEditOverlay, { key: aiJob.id, job: aiJob, settings, liveRef: aiEditorRef, pathRef, t: localT, onClose: () => setAiJob(null),
 					onModel: (value) => { const next = { ...settings, aiModel: value }; setSettings(next); writeJson(LS.settings, next); },
@@ -13891,10 +16930,179 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					moveInvalid: 'Cannot move here',
 					moveBoundary: 'This would change the Markdown structure',
 					moveWhole: 'This line depends on another line. Move the paragraph instead.',
+					sectionMove: 'Move section',
+					sectionUp: 'Move section up',
+					sectionDown: 'Move section down',
+					sectionBefore: 'Before {name}',
+					sectionAfter: 'After {name}',
+					sectionDropHint: 'Choose an arrow, or drag to a sibling of the same level.',
+					sectionUnsafe: 'This move would change Markdown structure or a link target.',
+					sectionMoved: 'Section moved in the draft.',
 					moveStale: 'The note changed. Drag again.',
 					moveUpload: 'The attachment was uploaded, but the note moved. Insert the link again.',
 					moveDone: 'Moved. Undo to restore.',
 					moveHint: 'Drag to move or click for options',
+					wikiAmbiguous: 'Multiple notes match. Choose a path.',
+					wikiIncomplete: 'Search incomplete. The linked note could not be verified.',
+					findNotes: 'Find notes', findCustomDir: 'Enter a relative folder path…', findLong: 'Use a phrase of 512 characters or fewer.',
+					findName: 'Name',
+					findBody: 'Contents',
+					findDir: 'All folders',
+					findNameHint: 'Note name, path or alias',
+					findAlias: 'Alias',
+					wikiAliasConflict: 'Could not verify this link. Choose another note or use an exact path.',
+					findFilters: 'Filters',
+					findClearFilters: 'Clear filters',
+					findRefresh: 'Refresh results',
+					findTag: 'Tag',
+					findStatus: 'Status',
+					findAny: 'Any',
+					findDateFrom: 'Date from',
+					findDateTo: 'Date to',
+					findDateOrder: 'Start date must be on or before the end date.',
+					findFieldsUnavailable: 'Properties and aliases are unavailable. Refresh to try again.',
+					findFieldsPartial: 'Properties and aliases were read for part of the library.',
+					findTasks: 'Tasks',
+					findTaskHint: 'Open the note to check off a task',
+					findTaskState: 'Task status',
+					findTaskOpen: 'Open',
+					findTaskDone: 'Completed',
+					findTaskAll: 'All tasks',
+					findTasksCount: '{n} tasks',
+					findTaskParent: 'Parent L{n}',
+					findBodyHint: 'Find an exact phrase',
+					findRecent: 'Recent notes',
+					findNone: 'No matches',
+					findNoRecent: 'No recent notes',
+					findMore: 'Show more',
+					findFailed: 'Could not search the notes folder',
+					findExpired: 'The files changed. Search again.',
+					findPartial: 'Only part of the library was searched',
+					findScanned: 'Scanned {n} notes',
+					findHits: '{n} matching lines',
+					findLimit: 'Search limit reached',
+					findChanged: 'The selected result changed',
+					navBack: 'Back',
+					navForward: 'Forward',
+					navMissing: 'File unavailable. Skipped in history.',
+					findOpenError: 'Could not open this result',
+					findLimitedEmpty: 'No matches in the notes searched',
+					foldClose: 'Collapse',
+					foldExpand: 'Expand',
+					foldAll: 'Expand all',
+					foldLevel: 'Fold level',
+					foldAt: 'Fold H{level}',
+					foldHeading: 'Section',
+					foldList: 'Nested list',
+					saveUnconfirmed: 'No write confirmation received. The draft is still available.',
+					reloadWaiting: 'Waiting for the save before reloading…',
+					reloadNewDraft: 'New edits were made during the save. Reload cancelled.',
+					targetChanged: 'Could not verify this location. Search the note to check the text.',
+					retainedDrafts: 'Recovered drafts',
+					draftRetained: 'An earlier draft was kept in Note history › Recovered drafts.',
+					draftMigrationFailed: 'Draft transfer failed. Check the original draft before leaving.',
+					draftRetainedHint: 'An earlier note at this path had an unsaved draft. Copy it before removing it from this device.',
+					draftRemove: 'Remove draft',
+					draftRemoveConfirm: 'Permanently remove this local draft? The file will stay unchanged.',
+					hist_rewrite: 'Before updating links',
+					histCapacity: 'Manage history',
+					histVersions: 'Versions in this library',
+					histStorage: 'Stored note contents',
+					histLimits: 'Up to {n} versions per note for {days} days. The oldest unprotected versions are removed first at capacity.',
+					histCleanupRule: 'Remove',
+					histExpired: 'Expired and excess versions',
+					histLatest: 'Keep only the latest version per note',
+					histReclaim: 'Selected for removal · {n} versions ({size})',
+					histCleanup: 'Review cleanup',
+					histCleaning: 'Removing versions…',
+					histConfirmCleanup: 'Remove versions permanently',
+					histPermanent: 'Permanently remove {n} versions ({size}) in this library? The current notes will stay unchanged.',
+					histFreed: 'Removed {n} versions ({size}) from history.',
+					histPlanChanged: 'History changed or the preview expired. Check the new estimate before confirming.',
+					histCleanupPartial: 'Some files remain on disk. Cleanup will retry later.',
+					histCleanupFailed: 'Cleanup not confirmed. Refresh before retrying.',
+					outlineRange: 'Heading range',
+					outlinePrev: 'Previous headings',
+					outlineNext: 'Next headings',
+					txtDeleteWarning: 'Text notes (.txt) are permanently deleted without a history snapshot or a trip to the Trash.',
+					versions: 'Note history',
+					histNote: 'Current note',
+					histAll: 'Library history',
+					histDeleted: 'Deleted notes',
+					histLegacy: 'Legacy backups',
+					histLegacyInfo: 'Original location unknown. Choose a new path for the copy.',
+					histSearch: 'Filter by path',
+					histEmpty: 'No saved versions here',
+					histPartial: 'Only the latest entries are shown',
+					histPreview: 'Preview selected version',
+					histCompare: 'Compare with',
+					histDisk: 'Current file on disk',
+					histSame: 'The two versions are identical',
+					histMissing: 'Missing attachments',
+					histCopy: 'Copy text',
+					histNew: 'Save a copy',
+					histRestore: 'Restore in place',
+					histConfirm: 'Restore this version',
+					histPrompt: 'Replace the file with the selected version? The current version will be backed up.',
+					histRevive: 'Recreate the deleted note here? Only text is restored.',
+					histDirty: 'There is an unsaved draft. Save a copy or resolve the draft first.',
+					histDraftPath: 'New relative path, e.g. Archive/Notes.md',
+					histReadError: 'Could not read note history',
+					histChanged: 'File changed. Reload history before restoring.',
+					histWriteError: 'Recovery was not confirmed. Check the file before retrying.',
+					histDone: 'Restored',
+					histNewDone: 'Copy saved',
+					histIndexWarning: 'History metadata needs attention. Refresh to verify.', histUnavailable: 'The original path is occupied or has unsaved edits. Save a copy instead.',
+					histWarning: 'Note saved, but the previous version could not be backed up',
+					hist_save: 'Before save',
+					hist_autosave: 'Before autosave',
+					hist_agent: 'Before AI edit',
+					hist_delete: 'Before deletion',
+					hist_restore: 'Before restore',
+					hist_legacy: 'Legacy backup',
+					histDirection: '− Comparison  /  + Selected version',
+					histNone: 'Empty note',
+					histLarge: 'Large change. Comparison on the left, selected version on the right.',
+					copyHeadingLink: 'Copy section link',
+					copyBlockLink: 'Copy block link',
+					blockLinks: 'Block references',
+					wikiAnchorMissing: 'This section or block could not be found',
+					wikiAnchorAmbiguous: 'This section or block is ambiguous',
+					wikiRequiresLibrary: 'Links require a note in the library',
+					outgoing: 'Outgoing links',
+					outgoingOK: 'Resolved',
+					outgoingAmbiguous: 'Ambiguous',
+					outgoingMissing: 'Missing',
+					outgoingIncomplete: 'Not verified',
+					outgoingEmpty: 'No internal links found',
+					outgoingError: 'Could not inspect links',
+					outgoingLimited: 'Showing the first 200 references',
+					quotePreviewTitle: "Preview a shortened quote",
+					quoteLimitPreview: "This selection exceeds {limit} characters with its title and quote markers. The preview contains {used} characters.",
+					quoteCopyFull: "Copy entire selection",
+					noteSourceTitle: "Save answer with source",
+					noteSourcePickHint: "Choose a note and select up to {limit} characters on one line.",
+					noteSourceFilter: "Filter by library path",
+					noteSourceListFailed: "Could not load the notes library.",
+					noteSourceRefreshNeeded: "The source or answer changed, or the preview expired. Reload the source and select the excerpt again.",
+					noteSourcePreviewFailed: "Could not open the source preview. Choose another note or try again.",
+					noteSourceLimited: "Only part of the library is shown. Filter by path to narrow the list.",
+					noteSourceText: "Source note text",
+					noteSourceRefresh: "Reload source list",
+					noteSourceInclude: "Include this source",
+					noteSourceSave: "Save with source",
+					noteSourceBodyOnly: "Save answer only",
+					noteSourceUnavailable: "Could not locate the source in the notes library.",
+					quoteAcceptCut: "Quote this excerpt",
+					quoteCopyCut: "Copy this excerpt",
+					quoteCopiedCut: "Shortened quote copied",
+					blockLinkCopy: 'Copy block link',
+					blockLinkLibrary: 'Save the note in the library before linking it.',
+					blockLinkUnsafe: 'This block has no unique, safe anchor.',
+					blockLinkConfirm: 'Add a block ID to this draft and copy the link? Save the note to activate it.',
+					blockLinkCreated: 'Link copied. Save the note to activate it.',
+					blockLinkCopyFailed: 'ID added to the draft. Copy failed.',
+					blockDuplicate: 'This would duplicate a block ID. Copy only the text.',
 					relatedSessions: 'Related sessions', backlinks: 'Backlinks', wikiAc: 'Link a note', wikiLinksUpdated: '{n} links updated', wikiLinksMissed: '{n} links could not be updated', autosavePaused: 'Autosave is paused until this conflict is resolved (keep my changes / merge / reload)', draftStashFailed: 'The unsaved-changes stash could not be written (browser storage is full) — save your document', backlinksLoading: 'Looking for links to this note…', crashed: 'The reader ran into an error', reload: 'Reload the reader', backlinksEmpty: 'No note links to this one', backlinksUnavailable: 'Backlinks are unavailable right now', unlinkedMentions: 'Unlinked mentions', relatedLoading: 'Looking up related sessions…', relatedEmpty: 'No session mentions this note', relatedUnavailable: 'Related sessions are unavailable right now', untitledSession: 'Untitled session', relJustNow: 'Just now', relMinutesAgo: '{n} min ago', relHoursAgo: '{n} h ago', relDaysAgo: '{n} d ago', relHits: '{n} hits', settingsRepoTip: 'Project home on GitHub (opens in your browser)', settingsStar: 'Find it useful? Leave a star', settingsDone: 'Done', settingsInstant: 'Changes are saved immediately; the reader panel picks them up the next time it opens.', saving: 'Saving…', cardInvalid: 'The card content is invalid, so it cannot be saved as a note.', cardShowMore: 'Show more', cardShowLess: 'Show less', cardNoReply: 'No answer from the app — check the notes library before retrying.', cardContent: 'Note content', cardDismiss: 'Not now',
 				},
 			},
@@ -13965,10 +17173,179 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					moveInvalid: '此处不能放置',
 					moveBoundary: '会改变原文结构，已取消移动',
 					moveWhole: '存在跨行格式，请移动整段',
+					sectionMove: '移动章节',
+					sectionUp: '上移章节',
+					sectionDown: '下移章节',
+					sectionBefore: '放到「{name}」之前',
+					sectionAfter: '放到「{name}」之后',
+					sectionDropHint: '可用箭头移动，也可拖到同一上级下的同级章节。',
+					sectionUnsafe: '此移动会改变 Markdown 结构或链接目标。',
+					sectionMoved: '章节已在草稿中移动。',
 					moveStale: '笔记已变化，请重新拖动',
 					moveUpload: '附件已上传，笔记顺序已改变，请重新插入链接',
 					moveDone: '已移动，可撤销',
 					moveHint: '拖动调整位置，点击打开菜单',
+					wikiAmbiguous: '匹配到多篇笔记，请选择路径',
+					wikiIncomplete: '笔记库检索不完整，无法确认链接目标',
+					findNotes: '查找笔记', findCustomDir: '输入库内相对目录…', findLong: '请输入不超过 512 个字符的短语',
+					findName: '名称',
+					findBody: '正文',
+					findDir: '全部目录',
+					findNameHint: '输入笔记名、路径或别名',
+					findAlias: '别名',
+					wikiAliasConflict: '无法确认链接指向这篇笔记。请选择其他笔记，或使用明确的路径。',
+					findFilters: '筛选',
+					findClearFilters: '清除筛选',
+					findRefresh: '刷新结果',
+					findTag: '标签',
+					findStatus: '状态',
+					findAny: '不限',
+					findDateFrom: '起始日期',
+					findDateTo: '结束日期',
+					findDateOrder: '起始日期须早于或等于结束日期。',
+					findFieldsUnavailable: '暂时无法获取属性和别名，可刷新重试。',
+					findFieldsPartial: '仅识别了部分笔记的属性和别名。',
+					findTasks: '待办',
+					findTaskHint: '打开原笔记可勾选待办',
+					findTaskState: '待办状态',
+					findTaskOpen: '未完成',
+					findTaskDone: '已完成',
+					findTaskAll: '全部待办',
+					findTasksCount: '已找到 {n} 项待办',
+					findTaskParent: '父项 L{n}',
+					findBodyHint: '输入要查找的原句',
+					findRecent: '最近笔记',
+					findNone: '没有匹配结果',
+					findNoRecent: '暂无最近笔记',
+					findMore: '显示更多',
+					findFailed: '无法检索笔记库',
+					findExpired: '笔记库已变化，请重新搜索',
+					findPartial: '仅检索了部分笔记库',
+					findScanned: '已查 {n} 篇',
+					findHits: '已找到 {n} 行',
+					findLimit: '已达到检索限制',
+					findChanged: '原结果已变动',
+					navBack: '后退',
+					navForward: '前进',
+					navMissing: '文件无法打开，已跳过这条历史记录',
+					findOpenError: '无法打开该结果',
+					findLimitedEmpty: '已检索范围内无匹配',
+					foldClose: '折叠',
+					foldExpand: '展开',
+					foldAll: '全部展开',
+					foldLevel: '按级折叠',
+					foldAt: '折叠 H{level}',
+					foldHeading: '章节',
+					foldList: '子列表',
+					saveUnconfirmed: '未收到写入确认，草稿已保留。',
+					reloadWaiting: '正在等保存完成，再重载磁盘内容…',
+					reloadNewDraft: '保存期间又有编辑，已取消重载。',
+					targetChanged: '无法唯一定位原句，请在文中搜索核对。',
+					retainedDrafts: '保留的草稿',
+					draftRetained: '同路径原有草稿已存到「历史版本 → 保留的草稿」。',
+					draftMigrationFailed: '未能完整转移草稿，请先核对原草稿。',
+					draftRetainedHint: '此路径原有一份未保存草稿。内容只保存在本设备，移除前可先复制正文。',
+					draftRemove: '移除这份草稿',
+					draftRemoveConfirm: '确认永久移除这份本机草稿？磁盘文件保持不变。',
+					hist_rewrite: '更新链接前',
+					histCapacity: '历史空间',
+					histVersions: '当前库版本数',
+					histStorage: '历史正文占用',
+					histLimits: '每篇保留 {days} 天内最近 {n} 版。全库达到上限后，优先移除最旧且未受保护的版本。',
+					histCleanupRule: '整理方式',
+					histExpired: '仅清理过期及超限版本',
+					histLatest: '每篇只留最近一个历史版本',
+					histReclaim: '预计清理 {n} 个版本，共 {size}。',
+					histCleanup: '核对清理范围',
+					histCleaning: '正在清理…',
+					histConfirmCleanup: '确认永久清理',
+					histPermanent: '确定永久清理本库的 {n} 个历史版本（{size}）？无法撤销，当前笔记保持不变。',
+					histFreed: '已从历史清单移除 {n} 个版本，共 {size}。',
+					histPlanChanged: '历史已变化或预览已过期，未执行清理。请重新核对。',
+					histCleanupPartial: '部分文件仍在磁盘上，下次整理时重试。',
+					histCleanupFailed: '清理结果未确认，请刷新后核对。',
+					outlineRange: '大纲范围',
+					outlinePrev: '上一页标题',
+					outlineNext: '下一页标题',
+					txtDeleteWarning: '其中的 .txt 笔记会永久删除，不进入废纸篓，也不保留删除前的历史版本。',
+					versions: '历史版本',
+					histNote: '当前笔记',
+					histAll: '全库历史',
+					histDeleted: '已删除笔记',
+					histLegacy: '旧版备份',
+					histLegacyInfo: '旧备份无法确认原目录，只能指定新路径另存。',
+					histSearch: '按路径筛选',
+					histEmpty: '暂无历史版本',
+					histPartial: '只列出最近的记录',
+					histPreview: '预览选中版本',
+					histCompare: '对比版本',
+					histDisk: '当前磁盘版本',
+					histSame: '两个版本内容一致',
+					histMissing: '缺失附件',
+					histCopy: '复制正文',
+					histNew: '另存副本',
+					histRestore: '恢复到原位置',
+					histConfirm: '确认恢复此版本',
+					histPrompt: '确认用所选版本替换下方文件？恢复前会备份当前内容。',
+					histRevive: '确认在原位置重建已删除的笔记？仅恢复正文。',
+					histDirty: '有未保存草稿，请先处理草稿或另存副本。',
+					histDraftPath: '新路径，如 归档/周报.md',
+					histReadError: '无法读取历史版本',
+					histChanged: '文件已变化，请刷新历史后重新确认。',
+					histWriteError: '未能确认恢复结果，请先检查文件再重试。',
+					histDone: '已恢复',
+					histNewDone: '副本已保存',
+					histIndexWarning: '历史记录未完整更新，请刷新核对。', histUnavailable: '原路径已被占用或有未保存的内容，请另存副本。',
+					histWarning: '正文已保存，上个版本未能备份',
+					hist_save: '保存前',
+					hist_autosave: '自动保存前',
+					hist_agent: 'AI 修改前',
+					hist_delete: '删除前',
+					hist_restore: '恢复前',
+					hist_legacy: '旧版备份',
+					histDirection: '− 对比版本\u3000＋ 所选版本',
+					histNone: '空白笔记',
+					histLarge: '差异较大。左侧为对比版本，右侧为所选版本。',
+					copyHeadingLink: '复制本节链接',
+					copyBlockLink: '复制本块链接',
+					blockLinks: '块引用',
+					wikiAnchorMissing: '找不到该节或块，可搜索原文',
+					wikiAnchorAmbiguous: '匹配到多个同名章节或块，请核对原文',
+					wikiRequiresLibrary: '库内笔记才能复制此链接',
+					outgoing: '本篇引用',
+					outgoingOK: '有效',
+					outgoingAmbiguous: '待选择',
+					outgoingMissing: '缺失',
+					outgoingIncomplete: '未覆盖',
+					outgoingEmpty: '没有发现库内链接',
+					outgoingError: '无法检查本篇引用',
+					outgoingLimited: '最多列出前 200 条引用',
+					quotePreviewTitle: "预览截断后的引用",
+					quoteLimitPreview: "选文连同标题和引用标记超过 {limit} 字符。下方显示将引用的 {used} 字符。",
+					quoteCopyFull: "复制完整选文",
+					noteSourceTitle: "保存回答并附出处",
+					noteSourcePickHint: "选择一篇笔记，然后在同一行内选中不超过 {limit} 字的原句。",
+					noteSourceFilter: "按库内路径筛选",
+					noteSourceListFailed: "无法加载笔记库。",
+					noteSourceRefreshNeeded: "原文或回答已变化，或预览已过期。请重新加载出处并选中原句。",
+					noteSourcePreviewFailed: "无法打开出处预览。请选择其他笔记或重试。",
+					noteSourceLimited: "当前只显示部分笔记，可按路径缩小范围。",
+					noteSourceText: "原文内容",
+					noteSourceRefresh: "重新加载出处清单",
+					noteSourceInclude: "附上此出处",
+					noteSourceSave: "附出处并保存",
+					noteSourceBodyOnly: "仅保存正文",
+					noteSourceUnavailable: "无法在笔记库中定位此出处。",
+					quoteAcceptCut: "引用预览内容",
+					quoteCopyCut: "复制预览内容",
+					quoteCopiedCut: "已复制截断后的引用",
+					blockLinkCopy: '复制块链接',
+					blockLinkLibrary: '请先把笔记放入笔记库。',
+					blockLinkUnsafe: '无法安全识别此块或标识重复，请检查原文。',
+					blockLinkConfirm: '要在当前草稿添加块 ID 并复制链接吗？保存后链接生效。',
+					blockLinkCreated: '块链接已复制，保存笔记后生效。',
+					blockLinkCopyFailed: '已添加块 ID，但链接复制失败。',
+					blockDuplicate: '操作会重复块 ID，请仅复制正文。',
 					relatedSessions: '相关会话', backlinks: '反向链接', wikiAc: '链接到笔记', wikiLinksUpdated: '已更新 {n} 处双链', wikiLinksMissed: '另有 {n} 处链接没能自动更新', autosavePaused: '自动保存已暂停，处理这次冲突后恢复（保留我的修改 / 合并 / 重载）', draftStashFailed: '未保存改动的暂存写不进去（浏览器存储已满），请及时保存', backlinksLoading: '正在查找链接到这里的笔记…', crashed: '阅读器出了错', reload: '重新加载阅读器', backlinksEmpty: '没有笔记链接到这里', backlinksUnavailable: '暂时无法查询反向链接', unlinkedMentions: '未链接的提及', relatedLoading: '正在查找相关会话…', relatedEmpty: '没有提到这篇笔记的会话', relatedUnavailable: '暂时无法查询相关会话', untitledSession: '未命名会话', relJustNow: '刚刚', relMinutesAgo: '{n} 分钟前', relHoursAgo: '{n} 小时前', relDaysAgo: '{n} 天前', relHits: '{n} 处命中', settingsRepoTip: '项目主页（GitHub，在浏览器中打开）', settingsStar: '觉得好用？点个 Star', settingsDone: '完成', settingsInstant: '改动立即保存，阅读器面板重新打开后生效。', saving: '保存中…', cardInvalid: '卡片内容无效，无法存为笔记。', cardShowMore: '展开', cardShowLess: '收起', cardNoReply: '没有收到应用的应答，重试前请先查看笔记库。', cardContent: '笔记内容', cardDismiss: '暂不',
 				},
 			},
@@ -14039,10 +17416,179 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					moveInvalid: '此處不能放置',
 					moveBoundary: '會改變原文結構，已取消移動',
 					moveWhole: '有跨行格式，請移動整段',
+					sectionMove: '移動章節',
+					sectionUp: '上移章節',
+					sectionDown: '下移章節',
+					sectionBefore: '放到「{name}」之前',
+					sectionAfter: '放到「{name}」之後',
+					sectionDropHint: '可用箭頭移動，也可拖到同一上級下的同級章節。',
+					sectionUnsafe: '此移動會改變 Markdown 結構或連結目標。',
+					sectionMoved: '章節已在草稿中移動。',
 					moveStale: '筆記已變更，請重新拖動',
 					moveUpload: '附件已上傳，筆記順序已變更，請重新插入連結',
 					moveDone: '已移動，可復原',
 					moveHint: '拖動調整位置，點擊開啟選單',
+					wikiAmbiguous: '符合多篇筆記，請選擇路徑',
+					wikiIncomplete: '筆記庫檢索不完整，無法確認連結目標',
+					findNotes: '尋找筆記', findCustomDir: '輸入庫內相對目錄…', findLong: '請輸入不超過 512 個字元的短語',
+					findName: '名稱',
+					findBody: '內文',
+					findDir: '全部目錄',
+					findNameHint: '輸入筆記名稱、路徑或別名',
+					findAlias: '別名',
+					wikiAliasConflict: '無法確認連結指向這篇筆記。請選擇其他筆記，或使用明確的路徑。',
+					findFilters: '篩選',
+					findClearFilters: '清除篩選',
+					findRefresh: '重新載入結果',
+					findTag: '標籤',
+					findStatus: '狀態',
+					findAny: '不限',
+					findDateFrom: '起始日期',
+					findDateTo: '結束日期',
+					findDateOrder: '起始日期須早於或等於結束日期。',
+					findFieldsUnavailable: '暫時無法取得屬性與別名，可重新載入。',
+					findFieldsPartial: '僅辨識了部分筆記的屬性與別名。',
+					findTasks: '待辦',
+					findTaskHint: '開啟原筆記可勾選待辦',
+					findTaskState: '待辦狀態',
+					findTaskOpen: '未完成',
+					findTaskDone: '已完成',
+					findTaskAll: '所有待辦',
+					findTasksCount: '已找到 {n} 項待辦',
+					findTaskParent: '父項 L{n}',
+					findBodyHint: '輸入要尋找的原句',
+					findRecent: '最近筆記',
+					findNone: '沒有符合的結果',
+					findNoRecent: '尚無最近筆記',
+					findMore: '顯示更多',
+					findFailed: '無法檢索筆記庫',
+					findExpired: '筆記庫已變更，請重新搜尋',
+					findPartial: '僅檢索了部分筆記庫',
+					findScanned: '已查 {n} 篇',
+					findHits: '已找到 {n} 行',
+					findLimit: '已達到檢索限制',
+					findChanged: '原結果已變動',
+					navBack: '上一頁',
+					navForward: '下一頁',
+					navMissing: '檔案無法開啟，已略過這筆歷史紀錄',
+					findOpenError: '無法開啟此結果',
+					findLimitedEmpty: '已檢索範圍內無符合項目',
+					foldClose: '折疊',
+					foldExpand: '展開',
+					foldAll: '全部展開',
+					foldLevel: '按級折疊',
+					foldAt: '折疊 H{level}',
+					foldHeading: '章節',
+					foldList: '子清單',
+					saveUnconfirmed: '未收到寫入確認，草稿已保留。',
+					reloadWaiting: '正在等儲存完成，再重新載入磁碟內容…',
+					reloadNewDraft: '儲存期間又有編輯，已取消重新載入。',
+					targetChanged: '無法唯一定位原句，請在文中搜尋核對。',
+					retainedDrafts: '保留的草稿',
+					draftRetained: '同路徑原有草稿已存到「歷史版本 → 保留的草稿」。',
+					draftMigrationFailed: '未能完整轉移草稿，請先核對原草稿。',
+					draftRetainedHint: '此路徑原有一份未儲存草稿。內容只保存在本裝置，移除前可先複製內文。',
+					draftRemove: '移除此草稿',
+					draftRemoveConfirm: '確認永久移除此份本機草稿？磁碟檔案保持不變。',
+					hist_rewrite: '更新連結前',
+					histCapacity: '歷史空間',
+					histVersions: '目前庫版本數',
+					histStorage: '歷史內文佔用',
+					histLimits: '每篇保留 {days} 天內最近 {n} 版。全庫達到上限後，優先移除最舊且未受保護的版本。',
+					histCleanupRule: '整理方式',
+					histExpired: '僅清理過期及超限版本',
+					histLatest: '每篇只留最近一個歷史版本',
+					histReclaim: '預計清理 {n} 個版本，共 {size}。',
+					histCleanup: '核對清理範圍',
+					histCleaning: '正在清理…',
+					histConfirmCleanup: '確認永久清理',
+					histPermanent: '確定永久清理本庫的 {n} 個歷史版本（{size}）？無法復原，目前筆記保持不變。',
+					histFreed: '已從歷史清單移除 {n} 個版本，共 {size}。',
+					histPlanChanged: '歷史已變化或預覽已過期，未執行清理。請重新核對。',
+					histCleanupPartial: '部分檔案仍在磁碟上，下次整理時重試。',
+					histCleanupFailed: '清理結果未確認，請重新整理後核對。',
+					outlineRange: '大綱範圍',
+					outlinePrev: '上一頁標題',
+					outlineNext: '下一頁標題',
+					txtDeleteWarning: '其中的 .txt 筆記會永久刪除，不移到垃圾桶，也不保留刪除前的歷史版本。',
+					versions: '歷史版本',
+					histNote: '目前筆記',
+					histAll: '全庫歷史',
+					histDeleted: '已刪除筆記',
+					histLegacy: '舊版備份',
+					histLegacyInfo: '舊備份無法確認原目錄，只能指定新路徑另存。',
+					histSearch: '依路徑篩選',
+					histEmpty: '暫無歷史版本',
+					histPartial: '僅列出最近的記錄',
+					histPreview: '預覽選取版本',
+					histCompare: '比較版本',
+					histDisk: '目前磁碟版本',
+					histSame: '兩個版本內容一致',
+					histMissing: '缺少附件',
+					histCopy: '複製內文',
+					histNew: '另存副本',
+					histRestore: '還原到原位置',
+					histConfirm: '確認還原此版本',
+					histPrompt: '確認以選取版本取代下方檔案？還原前會備份目前內容。',
+					histRevive: '確認在原位置重建已刪除的筆記？僅還原內文。',
+					histDirty: '有未儲存草稿，請先處理草稿或另存副本。',
+					histDraftPath: '新路徑，如 歸檔/週報.md',
+					histReadError: '無法讀取歷史版本',
+					histChanged: '檔案已變更，請重新整理歷史後再次確認。',
+					histWriteError: '未能確認還原結果，請先檢查檔案再重試。',
+					histDone: '已還原',
+					histNewDone: '副本已儲存',
+					histIndexWarning: '歷史記錄未完整更新，請重新整理核對。', histUnavailable: '原路徑已被占用或有未儲存的內容，請另存副本。',
+					histWarning: '內文已儲存，上一個版本無法備份',
+					hist_save: '儲存前',
+					hist_autosave: '自動儲存前',
+					hist_agent: 'AI 修改前',
+					hist_delete: '刪除前',
+					hist_restore: '還原前',
+					hist_legacy: '舊版備份',
+					histDirection: '− 比較版本\u3000＋ 所選版本',
+					histNone: '空白筆記',
+					histLarge: '差異較大。左側為比較版本，右側為所選版本。',
+					copyHeadingLink: '複製本節連結',
+					copyBlockLink: '複製本區塊連結',
+					blockLinks: '區塊引用',
+					wikiAnchorMissing: '找不到該節或區塊，可搜尋原文',
+					wikiAnchorAmbiguous: '符合多個同名章節或區塊，請核對原文',
+					wikiRequiresLibrary: '庫內筆記才能複製此連結',
+					outgoing: '本篇引用',
+					outgoingOK: '有效',
+					outgoingAmbiguous: '待選擇',
+					outgoingMissing: '缺失',
+					outgoingIncomplete: '未涵蓋',
+					outgoingEmpty: '沒有發現庫內連結',
+					outgoingError: '無法檢查本篇引用',
+					outgoingLimited: '最多列出前 200 筆引用',
+					quotePreviewTitle: "預覽截短後的引用",
+					quoteLimitPreview: "選文連同標題及引用標記超過 {limit} 字元。下方顯示將引用的 {used} 字元。",
+					quoteCopyFull: "複製完整選文",
+					noteSourceTitle: "儲存回答並附出處",
+					noteSourcePickHint: "選擇一篇筆記，然後在同一行內選取不超過 {limit} 字的原句。",
+					noteSourceFilter: "按庫內路徑篩選",
+					noteSourceListFailed: "無法載入筆記庫。",
+					noteSourceRefreshNeeded: "原文或回答已變更，或預覽已過期。請重新載入出處並選取原句。",
+					noteSourcePreviewFailed: "無法開啟出處預覽。請選擇其他筆記或重試。",
+					noteSourceLimited: "目前只顯示部分筆記，可按路徑縮小範圍。",
+					noteSourceText: "原文內容",
+					noteSourceRefresh: "重新載入出處清單",
+					noteSourceInclude: "附上此出處",
+					noteSourceSave: "附出處並儲存",
+					noteSourceBodyOnly: "只儲存內文",
+					noteSourceUnavailable: "無法在筆記庫中定位此出處。",
+					quoteAcceptCut: "引用預覽內容",
+					quoteCopyCut: "複製預覽內容",
+					quoteCopiedCut: "已複製截短後的引用",
+					blockLinkCopy: '複製區塊連結',
+					blockLinkLibrary: '請先將筆記放入筆記庫。',
+					blockLinkUnsafe: '無法安全識別此區塊或識別碼重複，請檢查原文。',
+					blockLinkConfirm: '要在目前草稿加入區塊 ID 並複製連結嗎？儲存後連結生效。',
+					blockLinkCreated: '區塊連結已複製，儲存筆記後生效。',
+					blockLinkCopyFailed: '已加入區塊 ID，但連結複製失敗。',
+					blockDuplicate: '操作會重複區塊 ID，請只複製內文。',
 					relatedSessions: '相關會話', backlinks: '反向連結', wikiAc: '連結到筆記', wikiLinksUpdated: '已更新 {n} 處雙鏈', wikiLinksMissed: '另有 {n} 處連結沒能自動更新', autosavePaused: '自動儲存已暫停，處理這次衝突後恢復（保留我的修改 / 合併 / 重新載入）', draftStashFailed: '未儲存變更的暫存寫不進去（瀏覽器儲存已滿），請及時儲存', backlinksLoading: '正在尋找連結到這裡的筆記…', crashed: '閱讀器出了錯', reload: '重新載入閱讀器', backlinksEmpty: '沒有筆記連結到這裡', backlinksUnavailable: '暫時無法查詢反向連結', unlinkedMentions: '未連結的提及', relatedLoading: '正在尋找相關會話…', relatedEmpty: '沒有提到這篇筆記的會話', relatedUnavailable: '暫時無法查詢相關會話', untitledSession: '未命名會話', relJustNow: '剛剛', relMinutesAgo: '{n} 分鐘前', relHoursAgo: '{n} 小時前', relDaysAgo: '{n} 天前', relHits: '{n} 處命中', settingsRepoTip: '專案首頁（GitHub，在瀏覽器中開啟）', settingsStar: '覺得好用？點個 Star', settingsDone: '完成', settingsInstant: '改動立即儲存，閱讀器面板重新開啟後生效。', saving: '儲存中…', cardInvalid: '卡片內容無效，無法存成筆記。', cardShowMore: '展開', cardShowLess: '收合', cardNoReply: '沒有收到應用的回應，重試前請先查看筆記庫。', cardContent: '筆記內容', cardDismiss: '暫不',
 				},
 			},
@@ -14066,8 +17612,8 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 		// consumes it on mount or via the listener when already mounted.
 		let pendingReaderOpen = null;
 		let notifyReaderOpen = () => {};
-		const requestReaderOpen = (path) => {
-			pendingReaderOpen = path;
+		const requestReaderOpen = (path, options) => {
+			pendingReaderOpen = { path, options };
 			notifyReaderOpen();
 		};
 		// v1.0.81: two more requests of the same shape. Both are raised by the official
@@ -14200,7 +17746,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 		}
 		// test seam (tools/client-test.mjs): the pure address helpers, and View for its readOnly behaviour
 		try { window.__docReaderRightTab = { RIGHT_TAB_ID, RIGHT_TAB_KIND, fileAddressFor, parseSessionFileAddress, rightTabTitle, View }; } catch { /* no window */ }
-		try { window.__drPure = { wwMoveModel, wwMovePlan, wwMoveGapAllowed, DR_SAVE_TIMEOUT_MS, migratePathKeys, splitMdUnits, splitMdBlocks, wwRenumberPlan, wwListPlan, wwRenumberLines, drMaskFenced, drTaskPlan, drTaskLine, drCountWords, drHeadingPlan, drLinkPlan, drInFence }; } catch { /* no window */ } // v1.0.129: the suite's seam to the pure text helpers (read-only)
+		try { window.__drPure = { wwFoldRows, drFoldFrame, drLiveFoldFrame, drClosedSections, mentionLine, readerLineHash, drSectionRanges, extractDraftOutline, drSectionMovePlan, drSameBlockTargets, drBlockLinkPlan, drAnchorCollision, prepareReaderQuote, drNoteAnchors, drFormatWikiAnchor, wwMoveModel, wwMovePlan, wwMoveGapAllowed, DR_SAVE_TIMEOUT_MS, migratePathKeys, splitMdUnits, splitMdBlocks, wwRenumberPlan, wwListPlan, wwRenumberLines, drMaskFenced, drTaskPlan, drTaskLine, drCountWords, drHeadingPlan, drLinkPlan, drInFence }; } catch { /* no window */ } // v1.0.129: the suite's seam to the pure text helpers (read-only)
 
 		// Body of the reader's right-sidebar tab, registered under RIGHT_TAB_ID.
 		// Host props: the injected `useTabInfo()` hook (→ { sidebar, panel, tab:
@@ -14255,22 +17801,27 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 					if (!input) { flash(localT('panel.searchUnavailable')); return; }
 					try { input.focus?.(); input.select?.(); } catch { flash(localT('panel.searchUnavailable')); }
 				};
+				const [longQuote, setLongQuote] = useState(null);
+				useEffect(() => { setLongQuote(null); }, [absolutePath, fileAddress?.sessionId]);
+				const reportQuote = key => flash(localT(key));
 				const quote = async () => {
-					let sel = null;
-					let text = '';
-					try { sel = window.getSelection(); text = String(sel?.toString() ?? ''); } catch { text = ''; }
+					const sel = readerDomSelection(contentRef.current);
+					const text = String(sel?.toString() ?? '');
 					if (!text.trim()) { flash(localT('panel.quoteNoSelection')); return; }
-					const outcome = await quoteSelectionToChat(displayName, text);
-					try { sel?.removeAllRanges?.(); } catch { /* fine */ }
-					flash(outcome === 'chat' ? localT('panel.quotedToChat') : outcome === 'copied' ? localT('panel.quoteCopied') : localT('panel.quoteFailed'));
+					sel?.removeAllRanges();
+					await quoteSelectionToChat(displayName, text, setLongQuote, reportQuote);
 				};
+
 				const openInPanel = () => { activateReader(); requestReaderOpen(absolutePath); };
 				// a link to another document stays in the right sidebar, replacing this tab
 				// (the sidebar owns the navigation); without the service it opens in the main
 				// panel like every other handoff
-				const openLinked = (target) => {
-					if (fileAddress?.sessionId && openInRightbar?.(fileAddress.sessionId, target, { replaceTab: tab?.id })) return;
-					activateReader(); requestReaderOpen(target);
+				const openLinked = (target, opts) => {
+					if (!opts?.hit?.excerpt && fileAddress?.sessionId && openInRightbar?.(fileAddress.sessionId, target, { replaceTab: tab?.id })) {
+						if (opts?.anchor) drPendingAnchor = { path: target, id: String(opts.anchor) };
+						return;
+					}
+					activateReader(); requestReaderOpen(target, opts);
 				};
 				// the exit to the built-in preview goes through the navigation controller with an
 				// explicit kind: the tab's own `actions.openResource` cannot carry one, and without
@@ -14300,6 +17851,7 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 										? h('div', { className: 'dr-load', 'data-doc-reader-righttab-state': 'loading' }, localT('panel.loading'))
 										: h('div', { className: 'dr-error', role: 'status', 'data-doc-reader-righttab-state': 'unresolved' }, localT('panel.pathUnresolved')))
 									: h(View, { key: absolutePath, path: absolutePath, settings, t: localT, onStatus: flash, onSidebar: noSidebar, onOpen: openLinked, readOnly: true, onWordCount: setWordCount }))),
+					longQuote && h(LongQuoteDialog, { state: longQuote, t: localT, dismiss: () => setLongQuote(null), report: reportQuote }),
 					h('div', { className: 'dr-status', 'data-doc-reader-righttab-status': '1' },
 						h('span', { className: 'dr-status-msg', 'aria-live': 'polite' }, status),
 						wordCount ? h('span', { className: 'dr-status-words', 'data-doc-reader-words': '1', title: localT('panel.wordCountTitle') }, drWordCountText(wordCount, settings, localT)) : null,
@@ -14355,55 +17907,216 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 		// ---------- conversation.chat.commandview: /doc slash-command card ----------
 		// v0.6.0：与微读插件同款醒目卡片（左侧强调边 + 底色）；结果文本里的绝对
 		// 路径渲染为可点击——点击即激活阅读器面板并打开该文档。
-	/** Chat row action "save as note" (v1.0.76). One icon button in the
-	 * assistant-actions strip of a finalized answer. The answer text is read
+	/** Chat row actions for saving a finalized answer directly or with a
+	 * source the reader confirms. The answer text is read
 	 * from the committed session log ON THE HOST (the client may not have it
 	 * loaded), so the component needs only `sessionId` + `messageId`. Styles
 	 * are self-contained: the reader panel — and with it the panel stylesheet —
 	 * may never have mounted in this page. */
 	const NOTE_ACTION_CSS = '.dr-note-action{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;width:calc(28px + var(--dsh-content-font-delta,0px));height:calc(28px + var(--dsh-content-font-delta,0px));padding:6px;border:none;border-radius:var(--dsw-radius-sm,6px);background:transparent;color:var(--dsw-alias-label-tertiary);cursor:pointer;font-family:inherit}.dr-note-action svg{width:calc(15px + var(--dsh-content-font-delta,0px));height:calc(15px + var(--dsh-content-font-delta,0px))}@media (hover:hover){.dr-note-action:hover{background:var(--dsw-alias-interactive-bg-hover);color:var(--dsw-alias-label-secondary)}}.dr-note-action:disabled{cursor:default;opacity:.4}.dr-note-action[data-saved="1"]{color:var(--dsw-alias-label-primary)}';
+	const ANSWER_SOURCE_LIMIT = 240;
+	const ANSWER_SOURCE_FRAGMENT = '#dsh-source=';
+	const SOURCE_PICKER_CSS = [
+		'.dr-source-filter,.dr-source-text{box-sizing:border-box;width:100%;padding:7px 9px;border:1px solid var(--dsw-alias-border-l2,#ccc);border-radius:6px;background:var(--dsw-alias-bg-layer-2,#f6f6f6);color:inherit;font:inherit}',
+		'.dr-source-list{list-style:none;max-height:24vh;overflow:auto;margin:8px 0;padding:0}',
+		'.dr-source-list button{display:block;width:100%;border:0;text-align:left;overflow-wrap:anywhere}',
+		'.dr-source-list button:hover,.dr-source-list button[aria-pressed="true"]{background:var(--dsw-alias-interactive-bg-hover,#eee)}',
+		'.dr-source-text{resize:vertical;min-height:5em;max-height:28vh;white-space:pre-wrap;overflow-wrap:anywhere}',
+		'.dr-source-preview{margin:10px 0;overflow-wrap:anywhere}.dr-source-preview p{margin:0 0 4px}',
+		'.dr-source-include{display:flex;align-items:center;gap:6px;margin-top:10px}',
+	].join('\n');
+
+	function selectedAnswerSource(note, start, end) {
+		const raw = note.text.slice(start, end);
+		if (!raw || /[\r\n]/u.test(raw)) return null;
+		const excerpt = raw.trim();
+		if (!excerpt || excerpt.length > ANSWER_SOURCE_LIMIT || /[\u0000\uD800-\uDFFF]/u.test(excerpt)) return null;
+		const offset = start + raw.length - raw.trimStart().length;
+		const heading = note.headings.findLast(item => item.offset <= offset)?.title || note.title;
+		return { id: note.id, rel: note.rel, offset, excerpt, heading };
+	}
+
+	function AnswerSourceDialog({ answer, t, close, save, saving, saveError, clearSaveError }) {
+		const [catalog, setCatalog] = useState(null);
+		const [filter, setFilter] = useState('');
+		const [picked, setPicked] = useState(null);
+		const [note, setNote] = useState(null);
+		const [selected, setSelected] = useState(null);
+		const [include, setInclude] = useState(true);
+		const [problem, setProblem] = useState('');
+		const [revision, refreshList] = useState(0);
+		const [reading, setReading] = useState(false);
+		useEffect(() => {
+			const abort = new AbortController();
+			setCatalog(null);
+			setPicked(null);
+			setNote(null);
+			setSelected(null);
+			setProblem('');
+			fetch(ROUTE + '/note-list', { signal: abort.signal })
+				.then(async res => {
+					const data = await res.json();
+					if (!res.ok || data?.ok !== true || typeof data.library !== 'string' || !Array.isArray(data.notes)) throw new Error();
+					if (!abort.signal.aborted) setCatalog(data);
+				})
+				.catch(() => { if (!abort.signal.aborted) setProblem('panel.noteSourceListFailed'); });
+			return () => abort.abort();
+		}, [revision]);
+
+		useEffect(() => {
+			if (!catalog || !picked) return undefined;
+			const abort = new AbortController();
+			setReading(true);
+			fetch(ROUTE + '/notes/source-preview', {
+				method: 'POST', headers: { 'content-type': 'application/json' }, signal: abort.signal,
+				body: JSON.stringify({ ...answer, rel: picked.rel, library: catalog.library }),
+			})
+				.then(async res => {
+					const data = await res.json();
+					if (!res.ok || data?.ok !== true || data.rel !== picked.rel || typeof data.id !== 'string'
+						|| typeof data.text !== 'string' || typeof data.title !== 'string' || !Array.isArray(data.headings)) {
+						throw Object.assign(new Error(), { status: res.status });
+					}
+					if (!abort.signal.aborted) setNote(data);
+				})
+				.catch(error => {
+					if (!abort.signal.aborted) setProblem(error?.status === 409 ? 'panel.noteSourceRefreshNeeded' : 'panel.noteSourcePreviewFailed');
+				})
+				.finally(() => { if (!abort.signal.aborted) setReading(false); });
+			return () => abort.abort();
+		}, [catalog, picked, answer]);
+
+		const pick = (rel) => {
+			clearSaveError('');
+			setSelected(null);
+			setNote(null);
+			setProblem('');
+			setPicked({ rel });
+		};
+		const search = filter.trim().normalize('NFC').toLowerCase();
+		const matches = (catalog?.notes ?? []).filter(item => typeof item.rel === 'string' && item.rel.normalize('NFC').toLowerCase().includes(search));
+		const selection = ({ currentTarget }) => {
+			if (currentTarget.selectionStart !== currentTarget.selectionEnd) {
+				setSelected(selectedAnswerSource(note, currentTarget.selectionStart, currentTarget.selectionEnd));
+			}
+		};
+		return h(ReaderDetailDialog, { title: t('panel.noteSourceTitle'), onClose: close, marker: { 'data-doc-reader-source-picker': '1' } },
+			h('style', null, SOURCE_PICKER_CSS),
+			h('p', null, t('panel.noteSourcePickHint').replace('{limit}', String(ANSWER_SOURCE_LIMIT))),
+			h('input', {
+				type: 'search', className: 'dr-source-filter', value: filter, disabled: saving || !catalog,
+				placeholder: t('panel.noteSourceFilter'), 'aria-label': t('panel.noteSourceFilter'),
+				onChange: e => setFilter(e.target.value),
+			}),
+			(!catalog && !problem) && h('p', { role: 'status' }, t('panel.loading')),
+			catalog && h('ul', { className: 'dr-source-list', 'aria-label': t('panel.noteSourceTitle') },
+				matches.slice(0, 100).map(({ rel }) => h('li', { key: rel },
+					h('button', {
+						type: 'button', 'data-doc-reader-source-option': rel, 'aria-pressed': rel === picked?.rel,
+						disabled: saving, onClick: () => pick(rel),
+					}, rel)))),
+			catalog && matches.length === 0 && h('p', { role: 'status' }, t('panel.noMatches')),
+			(catalog?.truncated || matches.length > 100) && h('p', null, t('panel.noteSourceLimited')),
+			reading && picked && h('p', { role: 'status' }, t('panel.loading')),
+			note && h(React.Fragment, null,
+				h('p', { className: 'dr-source-preview' }, h('strong', null, note.title), ' · ', note.rel),
+				h('textarea', {
+					key: note.id, className: 'dr-source-text', rows: 7, readOnly: true, disabled: saving, value: note.text,
+					'aria-label': t('panel.noteSourceText'), 'data-doc-reader-source-text': '1',
+					onSelect: selection, onMouseUp: selection, onKeyUp: selection,
+				}),
+				selected && h('div', { className: 'dr-source-preview', 'data-doc-reader-source-preview': '1' },
+					h('p', null, selected.rel, ' · ', selected.heading),
+					h('blockquote', { className: 'dr-detail-preview' }, selected.excerpt))),
+			(problem || saveError) && h('p', { className: 'dr-detail-error', role: 'alert' }, t(problem || saveError)),
+			(problem === 'panel.noteSourceListFailed' || problem === 'panel.noteSourceRefreshNeeded' || saveError === 'panel.noteSourceRefreshNeeded')
+				&& h('button', { type: 'button', disabled: saving, onClick: () => { clearSaveError(''); refreshList(n => n + 1); } }, t('panel.noteSourceRefresh')),
+			h('label', { className: 'dr-source-include' },
+				h('input', { type: 'checkbox', checked: include, disabled: saving, onChange: e => setInclude(e.target.checked), 'data-doc-reader-source-include': '1' }),
+				t('panel.noteSourceInclude')),
+			h('div', { className: 'dr-detail-actions' },
+				h('button', { type: 'button', disabled: saving, onClick: close }, t('panel.cancel')),
+				h('button', {
+					type: 'button', disabled: saving || (include && !selected), 'data-doc-reader-source-save': '1',
+					onClick: () => {
+						if (!include) { void save(null); return; }
+						const { id, rel, offset, excerpt } = selected;
+						void save({ id, rel, offset, excerpt });
+					},
+				}, t(saving ? 'panel.noteSaving' : include ? 'panel.noteSourceSave' : 'panel.noteSourceBodyOnly'))));
+	}
+
 	function makeSaveNoteAction(t, activatePanel) {
-		return function SaveNoteAction({ messageId, sessionId }) {
-			const [state, setState] = useState('idle'); // idle | saving | saved | failed
-			const detailRef = useRef(''); // failure text shown while `failed`
-			const savedPathRef = useRef('');
-			const timerRef = useRef(null);
-			const { hoverProps } = useTip('below'); // the tooltip lives at document.body
-			useEffect(() => () => clearTimeout(timerRef.current), []);
-			const run = async () => {
-				if (state === 'saved') {
-					// second click: open the note that was just written
-					if (savedPathRef.current) { activatePanel(); requestReaderOpen(savedPathRef.current); }
-					return;
-				}
-				if (state === 'saving') return;
-				setState('saving');
+		function AnswerNoteActions({ sessionId, messageId }) {
+			const answer = useMemo(() => ({ kind: 'answer', sessionId, messageId }), [sessionId, messageId]);
+			const [settings] = useLiveSettings();
+			const tt = useMemo(() => makePanelT(t, settings.lang), [settings.lang]);
+			const [state, setState] = useState({ action: 'body', phase: 'idle' });
+			const [picker, setPicker] = useState(false);
+			const [saveError, setSaveError] = useState('');
+			const savedPath = useRef('');
+			const timer = useRef(null);
+			const pending = useRef(false);
+			const mounted = useRef(false);
+			const { hoverProps } = useTip('below');
+			useEffect(() => { mounted.current = true; return () => { mounted.current = false; clearTimeout(timer.current); }; }, []);
+			const openSaved = () => { if (savedPath.current) { activatePanel(); requestReaderOpen(savedPath.current); } };
+			const reset = (delay) => {
+				clearTimeout(timer.current);
+				timer.current = setTimeout(() => setState({ action: 'body', phase: 'idle' }), delay);
+			};
+			const save = async (citation, action = 'source') => {
+				if (pending.current) return;
+				pending.current = true;
+				clearTimeout(timer.current);
+				setSaveError('');
+				setState({ action, phase: 'saving' });
 				try {
 					const res = await fetch(NOTES_SAVE_URL, {
 						method: 'POST', headers: { 'content-type': 'application/json' },
-						body: JSON.stringify({ kind: 'answer', sessionId, messageId }),
+						body: JSON.stringify(citation ? { ...answer, citation } : answer),
 					});
 					const data = await res.json().catch(() => ({}));
-					if (!res.ok) throw new Error(data.error || `${res.status}`);
-					savedPathRef.current = String(data.path ?? '');
-					setState('saved');
-					timerRef.current = setTimeout(() => setState('idle'), 8000);
+					if (!res.ok || data?.ok !== true || typeof data.path !== 'string' || !data.path) {
+						throw Object.assign(new Error(data.error || String(res.status)), { status: res.status });
+					}
+					if (!mounted.current) return;
+					savedPath.current = data.path;
+					setPicker(false);
+					setState({ action, phase: 'saved' });
+					reset(8000);
 				} catch (error) {
-					detailRef.current = error?.message ?? String(error);
-					setState('failed');
-					timerRef.current = setTimeout(() => setState('idle'), 3000);
+					if (!mounted.current) return;
+					if (action === 'source') setSaveError(error?.status === 409 ? 'panel.noteSourceRefreshNeeded' : 'panel.noteSaveFailed');
+					setState({ action, phase: 'failed', detail: error?.message || '' });
+					if (action === 'body') reset(3000);
+				} finally {
+					pending.current = false;
 				}
 			};
-			const label = state === 'saved' ? t('panel.noteSavedOpen')
-				: state === 'failed' ? `${t('panel.noteSaveFailed')}: ${detailRef.current}`
-					: state === 'saving' ? t('panel.noteSaving') : t('panel.saveAsNote');
+			const phaseFor = action => state.action === action ? state.phase : 'idle';
+			const button = (action, attr, defaultLabel, glyph, run) => {
+				const phase = phaseFor(action);
+				const label = phase === 'saved' ? tt('panel.noteSavedOpen') : phase === 'saving' ? tt('panel.noteSaving')
+					: phase === 'failed' ? tt('panel.noteSaveFailed') + (state.detail ? ' · ' + state.detail : '') : tt(defaultLabel);
+				return h('button', {
+					type: 'button', className: 'dr-note-action', [attr]: phase,
+					'data-saved': phase === 'saved' ? '1' : undefined, 'aria-label': label, disabled: state.phase === 'saving',
+					'data-action-ongoing': phase === 'saving' || (action === 'source' && picker) ? '1' : undefined,
+					onClick: phase === 'saved' ? openSaved : run, ...hoverProps(label),
+				}, glyph);
+			};
 			return h(React.Fragment, null,
 				h('style', null, NOTE_ACTION_CSS),
-				h('button', {
-					type: 'button', className: 'dr-note-action', 'data-doc-reader-note-action': state,
-					'data-saved': state === 'saved' ? '1' : undefined, 'aria-label': label, disabled: state === 'saving',
-					onClick: () => { void run(); }, ...hoverProps(label),
-				}, Glyph.note()));
+				button('body', 'data-doc-reader-note-action', 'panel.saveAsNote', Glyph.note(), () => { void save(null, 'body'); }),
+				button('source', 'data-doc-reader-note-source-action', 'panel.noteSourceTitle', Glyph.quote(15), () => { setSaveError(''); setPicker(true); }),
+				picker && h(AnswerSourceDialog, {
+					answer, t: tt, close: () => { if (!pending.current) setPicker(false); }, save,
+					saving: state.phase === 'saving', saveError, clearSaveError: setSaveError,
+				}));
+		}
+		return function SaveNoteAction({ sessionId, messageId }) {
+			return h(AnswerNoteActions, { key: JSON.stringify([sessionId, messageId]), sessionId, messageId });
 		};
 	}
 	// ---------- action card body: "save as note" (v1.0.84) ----------
@@ -14720,20 +18433,135 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 			try { await navigator.clipboard.writeText(text); return true; } catch { return false; }
 		}
 
-		/** Quote a selection into the chat composer; returns 'chat' | 'copied' | null. */
-		async function quoteSelectionToChat(displayName, text) {
-			const trimmed = String(text ?? '').trim();
-			if (!trimmed) return null;
-			const quoted = trimmed.split('\n').map((line) => `> ${line}`).join('\n');
-			const withSource = `> 《${displayName}》\n${quoted}`.slice(0, 8000);
-			const actions = quoteBridge.actions;
-			if (actions) {
-				try {
-					if (actions.insertQuote(withSource)) return 'chat';
-				} catch { /* fall back to the clipboard */ }
+		// DSH formats each line when it serializes the draft. Count that final
+		// Markdown here and put unformatted text into the composer's quote node.
+		const READER_QUOTE_LIMIT = 8000;
+		const readerQuoteGraphemes = typeof Intl.Segmenter === 'function'
+			? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null;
+		const quoteLineEndings = text => text.replace(/\r\n?/gu, '\n');
+		const readerQuoteMarkdown = text => '> ' + text.replace(/\n/gu, '\n> ');
+		function readerQuotePrefix(text, budget, linePrefixLength = 0) {
+			let end = 0;
+			let length = 0;
+			const segments = readerQuoteGraphemes?.segment(text) ?? text.matchAll(/\p{Regional_Indicator}{1,2}|[^\n\u200d][\p{Mark}\p{Emoji_Modifier}\u{E0020}-\u{E007F}]*(?:\u200d[^\n\u200d][\p{Mark}\p{Emoji_Modifier}\u{E0020}-\u{E007F}]*)*|[\n\u200d]/gu);
+			for (const part of segments) {
+				const segment = part.segment ?? part[0];
+				length += segment.length + (segment === '\n' ? linePrefixLength : 0);
+				if (length > budget) break;
+				end += segment.length;
 			}
-			return (await copyToClipboard(withSource)) ? 'copied' : null; // v2.0.2: one function decides what a failed copy is
+			return text.slice(0, end);
 		}
+		function prepareReaderQuote(title, original) {
+			const selection = quoteLineEndings(String(original ?? '')).trim();
+			if (!selection) return null;
+			const name = String(title ?? '').replace(/[\u0000-\u001f\u007f]/gu, ' ');
+			// Leave room for content even if a non-file caller supplies a very large label.
+			const header = '《' + readerQuotePrefix(name, READER_QUOTE_LIMIT - 16) + '》\n';
+			const overhead = readerQuoteMarkdown(header).length;
+			let total = overhead + selection.length;
+			for (let i = 0; i < selection.length; i++) if (selection.charCodeAt(i) === 10) total += 2;
+			const truncated = total > READER_QUOTE_LIMIT;
+			const text = header + (truncated ? readerQuotePrefix(selection, READER_QUOTE_LIMIT - overhead, 2) : selection);
+			return { original, text, markdown: readerQuoteMarkdown(text), truncated };
+		}
+
+		function readerDomSelection(content) {
+			try {
+				const sel = window.getSelection();
+				if (!content || !sel || sel.isCollapsed || !sel.rangeCount) return null;
+				const range = sel.getRangeAt(0);
+				return content.contains(range.startContainer) && content.contains(range.endContainer) ? sel : null;
+			} catch { return null; }
+		}
+
+		const READER_DETAIL_DIALOG_CSS = [
+			'.dr-detail-dialog{width:min(600px,calc(100vw - 24px));max-height:calc(100vh - 32px);box-sizing:border-box;padding:20px;border:1px solid var(--dsw-alias-border,#ccc);border-radius:12px;background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#222);font:13px/1.45 system-ui,sans-serif;box-shadow:0 12px 40px #0003;overflow:auto}',
+			'.dr-detail-dialog::backdrop{background:#0005}',
+			'.dr-detail-dialog h2{margin:0 0 10px;font-size:16px}',
+			'.dr-detail-dialog p{margin:0 0 10px}',
+			'.dr-detail-dialog button{padding:5px 10px;border:1px solid var(--dsw-alias-border,#ccc);border-radius:6px;background:transparent;color:inherit;font:inherit;cursor:pointer}',
+			'.dr-detail-dialog button:disabled{opacity:.5;cursor:default}',
+			'.dr-detail-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:8px;margin-top:12px}',
+			'.dr-detail-preview{box-sizing:border-box;width:100%;max-height:35vh;overflow:auto;margin:0;padding:10px;white-space:pre-wrap;overflow-wrap:anywhere;background:var(--dsw-alias-bg-layer-2,#eee);border:0;border-radius:6px;color:inherit}',
+			'.dr-detail-error{color:var(--dsw-alias-state-danger,#bc2535)}',
+		].join('\n');
+		function ReaderDetailDialog({ title, onClose, marker, children }) {
+			const ref = useRef(null);
+			useLayoutEffect(() => {
+				const dialog = ref.current;
+				const previous = document.activeElement;
+				if (!dialog || !dialog.isConnected) return;
+				if (typeof dialog.showModal === 'function') dialog.showModal();
+				else dialog.setAttribute('open', '');
+				return () => {
+					if (dialog.open && typeof dialog.close === 'function') dialog.close();
+					if (previous?.isConnected && (document.activeElement === document.body || dialog.contains(document.activeElement))) previous.focus?.({ preventScroll: true });
+				};
+			}, []);
+			return h(React.Fragment, null, h('style', null, READER_DETAIL_DIALOG_CSS),
+				h('dialog', {
+					ref, className: 'dr-detail-dialog', 'aria-modal': true, 'aria-label': title, 'data-doc-reader-overlay': '1', ...marker,
+					onCancel: e => { e.preventDefault(); onClose(); },
+					onKeyDown: e => {
+						if (e.key === 'Escape' && !e.nativeEvent?.isComposing) {
+							e.preventDefault();
+							e.stopPropagation();
+							onClose();
+						}
+					},
+				}, h('h2', null, title), children));
+		}
+
+		async function deliverReaderQuote(quote, expectedActions) {
+			if (expectedActions && quoteBridge.actions === expectedActions) {
+				try {
+					if (expectedActions.insertQuote(quote.text)) return 'panel.quotedToChat';
+				} catch { /* a composer that refused insertion falls back to copying */ }
+			}
+			if (!await copyToClipboard(quote.markdown)) return 'panel.quoteFailed';
+			return quote.truncated ? 'panel.quoteCopiedCut' : 'panel.quoteCopied';
+		}
+
+		/** Use this for every quote entry. A long quote always needs confirmation. */
+		async function quoteSelectionToChat(title, text, preview, report) {
+			const quote = prepareReaderQuote(title, text);
+			if (!quote) return;
+			const actions = quoteBridge.actions;
+			if (quote.truncated) preview({ quote, actions });
+			else report(await deliverReaderQuote(quote, actions));
+		}
+
+		function LongQuoteDialog({ state, t, dismiss, report }) {
+			const copy = useCopyFeedback(t, t('panel.quoteCopyFull'));
+			const sending = useRef(false);
+			const [busy, setBusy] = useState(false);
+			const [failed, setFailed] = useState(false);
+			const quote = state.quote;
+			const submit = async () => {
+				if (sending.current) return;
+				sending.current = true;
+				setBusy(true);
+				setFailed(false);
+				try {
+					const outcome = await deliverReaderQuote(quote, state.actions);
+					if (outcome === 'panel.quoteFailed') setFailed(true);
+					else { dismiss(); report(outcome); }
+				} finally {
+					sending.current = false;
+					setBusy(false);
+				}
+			};
+			return h(ReaderDetailDialog, { title: t('panel.quotePreviewTitle'), marker: { 'data-doc-reader-quote-preview': '1' }, onClose: () => { if (!sending.current) dismiss(); } },
+				h('p', null, t('panel.quoteLimitPreview').replace('{used}', String(quote.markdown.length)).replace('{limit}', String(READER_QUOTE_LIMIT))),
+				h('pre', { className: 'dr-detail-preview', tabIndex: 0, 'data-doc-reader-quote-preview-text': '1' }, quote.markdown),
+				(copy.failure || failed) && h('p', { className: 'dr-detail-error', role: 'alert' }, copy.failure || t('panel.quoteFailed')),
+				h('div', { className: 'dr-detail-actions' },
+					h('button', { type: 'button', disabled: busy, onClick: dismiss }, t('panel.cancel')),
+					h('button', { type: 'button', disabled: busy, 'data-doc-reader-quote-copy-full': '1', onClick: () => copy.copy(quote.original) }, copy.label),
+					h('button', { type: 'button', disabled: busy, 'data-doc-reader-quote-confirm': '1', onClick: submit }, t(state.actions ? 'panel.quoteAcceptCut' : 'panel.quoteCopyCut'))));
+		}
+
 
 		// ---------- input-trigger source: "@doc" recent-documents references ----------
 		// Same registration contract the official ui-reference source uses
@@ -14968,8 +18796,9 @@ function EpubView({ path, settings, t, onStatus, onSidebar, sidebar, onOpen }) {
 							if (text) {
 								actions.push(
 									{ id: 'quote', label: label('panel.quoteToChat'), run: async () => {
-										const outcome = await quoteSelectionToChat(name, text);
-										requestPanelAction({ type: 'flash', message: label(outcome === 'chat' ? 'panel.quotedToChat' : outcome === 'copied' ? 'panel.quoteCopied' : 'panel.quoteFailed') });
+										await quoteSelectionToChat(name, text,
+											preview => requestPanelAction({ type: 'quote-preview', preview }),
+											key => requestPanelAction({ type: 'flash', message: label(key) }));
 									} },
 									{ id: 'copy', label: label('panel.menuCopy'), run: async () => { // v2.0.2: the note in the panel follows the clipboard — it said "Copied" whatever writeText did
 										const id = ++copyTicket.seq;

@@ -1,65 +1,81 @@
-name: CI
+name: Reader CI
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
-  test:
+  check:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [host, client, editor]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 22
-      - name: Syntax-check plugin sources
+      - name: Check the plugin and its package layout
         run: |
-          for f in index.js client.js client.vendor.js client.pdfjs.js client.katex.js; do
-            node --check "$f"
+          if [ -f doc-reader-bundle/package.json ]; then
+            cd doc-reader-bundle
+          fi
+          echo "PLUGIN_ROOT=$PWD" >> "$GITHUB_ENV"
+          for file in index.js client.js client.vendor.js client.pdfjs.js client.katex.js; do
+            node --check "$file"
           done
-      - name: Validate package manifest and declared files
-        run: |
-          node --input-type=module -e "
+          node --input-type=module <<'JS'
+          import assert from 'node:assert/strict';
           import { readFileSync } from 'node:fs';
-          const pkg = JSON.parse(readFileSync('package.json', 'utf8'));
-          if (!pkg.dsh?.bundle?.patch) throw new Error('dsh.bundle.patch missing');
-          for (const f of pkg.files) {
-            if (f.includes('*')) continue;
-            readFileSync(f);
-          }
-          console.log('manifest OK (' + pkg.name + '@' + pkg.version + ')');
-          "
-      - name: Install runtime dependency (pdfjs-dist) for the Host suite
-        run: npm install --no-audit --no-fund --ignore-scripts
-      - name: Host regression suite
-        run: node tools/host-test.mjs
-      - name: Client test vendor environment (jsdom + react + jszip + markdown-it)
+          const pkg = JSON.parse(readFileSync('package.json'));
+          assert(pkg.dsh?.bundle?.patch);
+          for (const f of pkg.files) if (!f.includes('*')) readFileSync(f);
+          assert(readFileSync('client.js', 'utf8').includes("const CLIENT_VERSION = '" + pkg.version + "'"));
+          assert.equal(JSON.parse(readFileSync('package-lock.json')).version, pkg.version);
+          JS
+      - name: Run Host routes tests
+        if: matrix.suite == 'host'
         run: |
-          mkdir -p /tmp/vendor && cd /tmp/vendor
-          npm init -y >/dev/null
-          npm i jsdom@24 react@18 react-dom@18 jszip markdown-it@14.1.1 >/dev/null
-      - name: Client regression suite
-        run: cd /tmp/vendor && node "$GITHUB_WORKSPACE/tools/client-test.mjs"
-      - name: Smoke suite
-        run: cd /tmp/vendor && node "$GITHUB_WORKSPACE/tools/smoke-test.mjs"
-      - name: Move fuzz (seeded edit / undo / redo / reopen rounds)
+          (cd "$PLUGIN_ROOT" && npm ci --ignore-scripts --no-audit --no-fund)
+          node tools/host-test.mjs
+          (cd "$PLUGIN_ROOT" && npm pack --ignore-scripts --dry-run)
+      - name: Validate a release market index with its official parser
+        if: matrix.suite == 'host' && hashFiles('index.json') != ''
         run: |
-          cd /tmp/vendor
-          node "$GITHUB_WORKSPACE/tools/v1090-fuzz.mjs" --move 24 20261218
-          node "$GITHUB_WORKSPACE/tools/v1090-fuzz.mjs" --move 24 93420351
-      - name: Validate the market index with the official validator
-        run: |
-          mkdir /tmp/idx && cd /tmp/idx
-          npm init -y >/dev/null
-          npm i @deepseek-ai/dsh-plugin-market-index >/dev/null
-          node --input-type=module -e "
+          mkdir -p "$RUNNER_TEMP/market-check"
+          cd "$RUNNER_TEMP/market-check"
+          npm install --ignore-scripts --no-audit --no-fund @deepseek-ai/dsh-plugin-market-index@0.2.1-alpha.4
+          node --input-type=module <<'JS'
           import { parseMarketIndex } from '@deepseek-ai/dsh-plugin-market-index';
           import { readFileSync } from 'node:fs';
-          const doc = JSON.parse(readFileSync('$GITHUB_WORKSPACE/index.json', 'utf8'));
-          const parsed = parseMarketIndex(doc, 'https://example.com/index.json');
-          if (!parsed.plugins.length) throw new Error('index lists no plugins');
-          console.log('index OK:', parsed.plugins.map((p) => p.name).join(', '));
-          "
-      - name: Build the npm tarball (dry run)
-        run: npm pack --dry-run
+          const raw = JSON.parse(readFileSync(process.env.GITHUB_WORKSPACE + '/index.json'));
+          if (!parseMarketIndex(raw, 'https://example.org/index.json').plugins.length) throw new Error('Empty market index');
+          JS
+      - name: Prepare isolated client dependencies
+        if: matrix.suite != 'host'
+        run: |
+          mkdir -p "$RUNNER_TEMP/reader-vendor"
+          cd "$RUNNER_TEMP/reader-vendor"
+          npm init -y >/dev/null
+          npm install --ignore-scripts --no-audit --no-fund jsdom@24.1.3 react@18.3.1 react-dom@18.3.1 jszip@3 markdown-it@14.1.1
+      - name: Run components and panel smoke tests
+        if: matrix.suite == 'client'
+        run: |
+          cd "$RUNNER_TEMP/reader-vendor"
+          node "$GITHUB_WORKSPACE/tools/client-test.mjs"
+          node "$GITHUB_WORKSPACE/tools/smoke-test.mjs"
+      - name: Exercise reordering and editing commands
+        if: matrix.suite == 'editor'
+        run: |
+          cd "$RUNNER_TEMP/reader-vendor"
+          for seed in 20261221 20261218 93420351; do
+            node "$GITHUB_WORKSPACE/tools/v1090-fuzz.mjs" --move 24 "$seed"
+          done
+          node "$GITHUB_WORKSPACE/tools/v1090-fuzz.mjs" 300 12345
